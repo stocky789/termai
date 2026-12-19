@@ -141,6 +141,23 @@ pub fn elapsed_label(secs: f64) -> String {
 pub fn bar_status(ui: &mut egui::Ui, s: &Session, max_w: f32, acts: &mut Vec<Act>) -> bool {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
+    if let Some(r) = s.remote.as_ref().filter(|_| s.cred.is_none()) {
+        // Another thread's agent has this shell: who, what, how long, and Stop.
+        let (m, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+        ap::spinner(ui.painter(), m.center(), 5.0, style::AI_FG, now);
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        let head = crate::term::chain_head(&r.command).0;
+        let t = format!("{} from “{}”  ·  {}  ·  {}", r.peer.agent, r.peer.thread, head, elapsed_label(now - r.began));
+        let w = (max_w - 70.0).max(40.0);
+        let resp = ui.add(egui::Label::new(RichText::new(style::elide(ui, &t, style::ui_font(style::TS_MICRO), w)).size(style::TS_MICRO).color(style::TEXT_SECONDARY)).sense(Sense::click()));
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to that thread").clicked() {
+            acts.push(Act::ShowThread(r.peer.sid));
+        }
+        if quiet_link(ui, "Stop", "Stop this command").clicked() {
+            acts.push(Act::StopRemote);
+        }
+        return true;
+    }
     let Some(text) = live_status(s, now) else { return false };
     if s.cred.is_some() {
         // A command waits for a password: the key, and a click (or Enter in the AI

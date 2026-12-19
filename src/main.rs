@@ -17,6 +17,7 @@ mod completer;
 mod cred_app;
 mod cred_ui;
 mod credentials;
+mod crosstalk;
 mod danger;
 mod editor;
 mod focus;

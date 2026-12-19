@@ -133,6 +133,8 @@ enum Kind {
     Thinking,
     /// The secure credential card (a command waits for a password; cred_ui.rs).
     Credential,
+    /// What another thread's agent did here (crosstalk.rs): dotted border.
+    Remote,
 }
 
 /// One card of the timeline.
@@ -200,15 +202,20 @@ fn segments(s: &Session, info: &PanelInfo, owned: &[u64]) -> Vec<Seg> {
                 continue;
             }
             let is_p = is_prompt(c);
+            let peer = remote_peer(c);
             let kind = if is_p {
                 Kind::Prompt
             } else if waits {
                 Kind::Attention
+            } else if peer.is_some() {
+                Kind::Remote
             } else {
                 Kind::Reply
             };
-            if kind == Kind::Reply {
-                if let Some(l) = out.last_mut().filter(|l| l.kind == Kind::Reply && l.live == live && joins(s, owned, l.anchor, anchor)) {
+            if matches!(kind, Kind::Reply | Kind::Remote) {
+                // One card per run of the AI's items, and per run of one visiting agent's.
+                let same = |l: &Seg| l.kind == kind && l.live == live && joins(s, owned, l.anchor, anchor) && (kind == Kind::Reply || l.items.first().and_then(|j| remote_peer(&list[*j])) == peer);
+                if let Some(l) = out.last_mut().filter(|l| same(l)) {
                     l.items.push(i);
                     l.anchor = anchor;
                     continue;
@@ -217,8 +224,10 @@ fn segments(s: &Session, info: &PanelInfo, owned: &[u64]) -> Vec<Seg> {
             if is_p {
                 prompt = Some(i);
             }
-            let header = (!is_p && turn_start).then(|| name.clone());
-            turn_start = is_p;
+            let header = (kind != Kind::Remote && !is_p && turn_start).then(|| name.clone());
+            if kind != Kind::Remote {
+                turn_start = is_p;
+            }
             let key = if live { i as u64 } else { ARCHIVED | i as u64 };
             out.push(Seg { key, live, items: vec![i], kind, anchor, header, prompt: if is_p { None } else { prompt }, working: false });
         }
@@ -263,6 +272,30 @@ fn segments(s: &Session, info: &PanelInfo, owned: &[u64]) -> Vec<Seg> {
     out
 }
 
+/// Who a chat item is from when another thread's agent did it here: (agent, thread).
+fn remote_peer(c: &crate::app::ChatItem) -> Option<(&str, &str)> {
+    match &c.kind {
+        ItemKind::Remote(r) => Some((r.peer.agent.as_str(), r.peer.thread.as_str())),
+        _ => None,
+    }
+}
+
+/// The dotted border of a card another thread is behind: Some(marching) for what its
+/// agent did here and for a prompt it sent; None for the thread's own cards.
+fn visiting(s: &Session, seg: &Seg) -> Option<bool> {
+    let list = if seg.live { &s.chat } else { &s.chat_archive };
+    match seg.kind {
+        Kind::Remote => Some(seg.live && seg.items.iter().any(|i| matches!(&list[*i].kind, ItemKind::Remote(r) if r.state == crate::crosstalk::RState::Working))),
+        Kind::Prompt => {
+            let i = *seg.items.first()?;
+            list[i].via.as_ref()?;
+            // Marching while the AI here is still on what it was asked.
+            Some(seg.live && crate::ai_bar::busy(s) && s.chat.iter().rposition(is_prompt) == Some(i))
+        }
+        _ => None,
+    }
+}
+
 /// What a card's measured height depends on besides its width.
 fn signature(s: &Session, seg: &Seg) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -284,8 +317,10 @@ fn signature(s: &Session, seg: &Seg) -> u64 {
             ItemKind::Tool { status, detail, terminal, .. } => (status, detail.len(), terminal.is_some()).hash(&mut h),
             ItemKind::Permission { answered, .. } => answered.is_some().hash(&mut h),
             ItemKind::Plan(e) => e.hash(&mut h),
+            ItemKind::Remote(r) => (r.state, r.output.len(), r.exit).hash(&mut h),
             _ => {}
         }
+        c.via.is_some().hash(&mut h);
     }
     h.finish()
 }
@@ -337,9 +372,46 @@ enum Avatar {
     Brand(crate::agent_icons::Brand),
 }
 
+/// The header of a card another thread's agent is behind: its avatar and name, then
+/// "from ‹thread›", which goes to that thread.
+fn peer_header(ui: &mut egui::Ui, peer: &crate::crosstalk::Peer, chips: &[String], live: bool, acts: &mut Vec<Act>) {
+    let avatar = if peer.agent == "TermAI" { None } else { crate::agent_icons::for_text(&peer.agent) };
+    let go = live && peer.sid != 0;
+    if header_row_from(ui, avatar.map(Avatar::Brand).unwrap_or(Avatar::Sparkle), &peer.agent, chips, Some((&peer.thread, go))) {
+        acts.push(Act::ShowThread(peer.sid));
+    }
+}
+
 /// A card's header row: avatar, name, and quiet pill chips on the right.
 fn header_row(ui: &mut egui::Ui, avatar: Avatar, name: &str, chips: &[String]) {
+    header_row_from(ui, avatar, name, chips, None);
+}
+
+/// [`header_row`], with the thread it came from after the name (and whether a click
+/// goes there); true when that was clicked.
+fn header_row_from(ui: &mut egui::Ui, avatar: Avatar, name: &str, chips: &[String], from: Option<(&str, bool)>) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), AVATAR), Sense::hover());
+    let mut clicked = false;
+    let mut from_w = 0.0;
+    if let Some((thread, go)) = from {
+        let font = st::ui_font(st::TS_SMALL);
+        let name_w = ui.painter().layout_no_wrap(name.to_string(), st::ui_font(12.5), st::TEXT_SECONDARY).size().x;
+        let x0 = rect.left() + AVATAR + 8.0 + name_w + 8.0;
+        let room = (rect.right() - x0 - 90.0).clamp(40.0, 320.0);
+        let label = st::elide(ui, &format!("from {thread}"), font.clone(), room - 16.0);
+        let g = ui.painter().layout_no_wrap(label, font, st::AI_FG);
+        let link = Rect::from_min_size(pos2(x0, rect.center().y - 9.0), vec2(g.size().x + 26.0, 18.0));
+        from_w = link.width() + 8.0;
+        let resp = ui.interact(link, ui.make_persistent_id("from_thread"), if go { Sense::click() } else { Sense::hover() });
+        let t = if go { st::hover_t(ui, &resp) } else { 0.0 };
+        let p = ui.painter();
+        p.rect_filled(link, CornerRadius::same(9), st::mix(st::ai_soft_bg(), st::AI_FG.gamma_multiply(0.28), t));
+        st::paint_icon(p, Rect::from_center_size(pos2(link.left() + 11.0, link.center().y), vec2(10.0, 10.0)), Icon::ArrowUpRight, st::AI_FG);
+        p.galley(pos2(link.left() + 19.0, link.center().y - g.size().y / 2.0), g, st::AI_FG);
+        if go {
+            clicked = resp.on_hover_text(format!("Go to “{thread}”")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        }
+    }
     let p = ui.painter();
     let av = Rect::from_min_size(rect.min, vec2(AVATAR, AVATAR));
     match avatar {
@@ -360,7 +432,7 @@ fn header_row(ui: &mut egui::Ui, avatar: Avatar, name: &str, chips: &[String]) {
     let name_w = name_g.size().x;
     p.galley(pos2(av.right() + 8.0, rect.center().y - name_g.size().y / 2.0), name_g, st::TEXT_SECONDARY);
     let mut x = rect.right();
-    let min_x = av.right() + 8.0 + name_w + 12.0;
+    let min_x = av.right() + 8.0 + name_w + 12.0 + from_w;
     for c in chips.iter().rev() {
         let g = p.layout_no_wrap(c.clone(), st::ui_font(st::TS_MICRO), st::TEXT_TERTIARY);
         let w = g.size().x + 14.0;
@@ -373,6 +445,7 @@ fn header_row(ui: &mut egui::Ui, avatar: Avatar, name: &str, chips: &[String]) {
         x -= w + 6.0;
     }
     ui.add_space(HEADER_GAP);
+    clicked
 }
 
 /// A horizontal gradient through `stops` (position 0..1, colour) over `rect`.
@@ -469,8 +542,19 @@ fn content(ui: &mut egui::Ui, s: &Session, info: &PanelInfo, seg: &Seg, enter_ap
     let now = ui.input(|i| i.time);
     match seg.kind {
         Kind::Prompt => {
-            let chip = seg.items.first().and_then(|i| ago(list[*i].at));
-            header_row(ui, Avatar::Letter(initial()), "You", &chip.into_iter().collect::<Vec<_>>());
+            let chip: Vec<String> = seg.items.first().and_then(|i| ago(list[*i].at)).into_iter().collect();
+            match seg.items.first().and_then(|i| list[*i].via.as_ref()) {
+                Some(peer) => peer_header(ui, peer, &chip, seg.live, acts),
+                None => header_row(ui, Avatar::Letter(initial()), "You", &chip),
+            }
+            ap::card_items(ui, s, list, &seg.items, seg.live, None, info, false, acts);
+        }
+        Kind::Remote => {
+            let first = seg.items.first().map(|i| &list[*i]);
+            if let Some(ItemKind::Remote(r)) = first.map(|c| &c.kind) {
+                let chip: Vec<String> = first.and_then(|c| ago(c.at)).into_iter().collect();
+                peer_header(ui, &r.peer, &chip, seg.live, acts);
+            }
             ap::card_items(ui, s, list, &seg.items, seg.live, None, info, false, acts);
         }
         _ => {
@@ -600,7 +684,12 @@ pub fn paint(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, segs: &[Seg],
         if srect.is_positive() && !flat {
             p.add(sh.as_shape(srect, CornerRadius::same(RADIUS)));
         }
-        p.rect(frame, CornerRadius::same(RADIUS), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        // A card another thread is behind: dots in place of the hairline.
+        let dotted = visiting(s, seg);
+        p.rect(frame, CornerRadius::same(RADIUS), fill, if dotted.is_some() { Stroke::NONE } else { Stroke::new(1.0, border) }, egui::StrokeKind::Inside);
+        if let Some(marching) = dotted {
+            crate::chrome::ants(&p, frame.shrink(1.0), RADIUS as f32 - 1.0, st::AI_FG, marching.then(|| ui.input(|i| i.time)));
+        }
         if !flat {
             p.hline(frame.left() + RADIUS as f32..=frame.right() - RADIUS as f32, frame.top() + 1.5, Stroke::new(1.0, st::CARD_HIGHLIGHT));
         }

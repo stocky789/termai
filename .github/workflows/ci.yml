@@ -18,6 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   LINUX_DEPS: pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+  LINUX_PKG_DEPS: librsvg2-bin dpkg-dev rpm zstd
 
 jobs:
   # Only dev is merged into main; everything else goes to dev first.
@@ -67,10 +68,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_DEPS
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_DEPS $LINUX_PKG_DEPS
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-deb --locked
+          rm -rf target/dist
+          bash packaging/linux/package.sh all
+          ls -lh target/dist/
+          dpkg-deb --info target/dist/*.deb
+          rpm -qpi target/dist/*.rpm
+          tar --zstd -tf target/dist/*.pkg.tar.zst
+          tar -tzf target/dist/*.tar.gz
+          test -x target/dist/*.AppImage

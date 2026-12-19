@@ -239,6 +239,8 @@ pub struct AiSettings {
     /// description), so the model picker can list them before the agent starts.
     #[serde(default)]
     pub acp_models: std::collections::BTreeMap<String, Vec<(String, String, String)>>,
+    /// Agents may look into and work in the other threads (crosstalk.rs).
+    pub cross_threads: bool,
 }
 
 /// A short name for an OpenAI-compatible endpoint: its host without "www.", or
@@ -439,6 +441,7 @@ impl Default for AiSettings {
             show_thinking: true,
             acp_choices: Default::default(),
             acp_models: Default::default(),
+            cross_threads: true,
         }
     }
 }

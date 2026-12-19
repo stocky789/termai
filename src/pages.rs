@@ -1996,6 +1996,11 @@ impl App {
                 style::toggle(ui, &mut ai.show_thinking, "");
             });
         });
+        group(ui, "Threads", |ui| {
+            srow(ui, "Agents work across threads", "An agent can read your other threads, run commands in them and message their agents. Commands follow Permissions.", |ui| {
+                style::toggle(ui, &mut ai.cross_threads, "");
+            });
+        });
         group(ui, "Privacy", |ui| {
             srow(ui, "Tell the AI the host's name", "Otherwise it only hears “a remote server”.", |ui| {
                 style::toggle(ui, &mut ai.send_host_details, "");

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds the Linux release packages into target/dist/.
 #
-#   packaging/linux/package.sh [tar|deb|appimage|all]     (default: all)
+#   packaging/linux/package.sh [tar|deb|rpm|arch|appimage|all]   (default: all)
 #
 #   tar       termai-<version>-linux-x86_64.tar.gz   (unpack, then ./install.sh)
 #   deb       termai_<version>-1_amd64.deb           (needs cargo-deb)
+#   rpm       termai-<version>-1.x86_64.rpm          (uses $NFPM, nfpm on PATH, or downloads nfpm)
+#   arch      termai-<version>-1-x86_64.pkg.tar.zst  (uses $NFPM, nfpm on PATH, or downloads nfpm)
 #   appimage  TermAI-<version>-x86_64.AppImage       (uses $APPIMAGETOOL, or downloads appimagetool)
 #
 # Needs: cargo, rsvg-convert (librsvg2-bin). Each target can be run on its own.
@@ -18,6 +20,9 @@ SMALL_MAX=32
 ICONS="target/linux-icons/hicolor"
 DIST="target/dist"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+NFPM_VERSION="2.49.2"
+NFPM_URL="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+NFPM_SHA256="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
 
 die() {
     echo "package.sh: $*" >&2
@@ -25,7 +30,7 @@ die() {
 }
 
 usage() {
-    echo "Usage: package.sh [tar|deb|appimage|all]" >&2
+    echo "Usage: package.sh [tar|deb|rpm|arch|appimage|all]" >&2
     exit 2
 }
 
@@ -37,7 +42,7 @@ need() {
 [ "$#" -le 1 ] || usage
 TARGET="${1:-all}"
 case "$TARGET" in
-    tar | deb | appimage | all) ;;
+    tar | deb | rpm | arch | appimage | all) ;;
     *) usage ;;
 esac
 
@@ -45,7 +50,7 @@ esac
 [ "$(uname -m)" = "x86_64" ] || die "only x86_64 is packaged; this machine is $(uname -m)"
 [ -f Cargo.toml ] || die "Cargo.toml not found in $PWD"
 
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+VERSION="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
 [ -n "$VERSION" ] || die "couldn't read the version from Cargo.toml"
 
 BUILT=0
@@ -90,11 +95,14 @@ package_tar() {
     local stage="target/linux-stage"
     local out="$DIST/termai-$VERSION-linux-x86_64.tar.gz"
     rm -rf "$stage"
-    mkdir -p "$stage/$name/icons" "$DIST"
+    mkdir -p "$stage/$name/icons" "$stage/$name/licenses" "$DIST"
     install -m 755 "target/release/termai" "$stage/$name/termai"
     install -m 644 "packaging/linux/termai.desktop" "$stage/$name/termai.desktop"
     install -m 755 "packaging/linux/install.sh" "$stage/$name/install.sh"
     install -m 644 "LICENSE" "$stage/$name/LICENSE"
+    install -m 644 "assets/fonts/Inter-OFL.txt" "$stage/$name/licenses/Inter-OFL.txt"
+    install -m 644 "assets/fonts/JetBrainsMono-OFL.txt" "$stage/$name/licenses/JetBrainsMono-OFL.txt"
+    install -m 644 "assets/agent_icons/LICENSE.txt" "$stage/$name/licenses/agent-icons-LICENSE.txt"
     cp -R "$ICONS" "$stage/$name/icons/hicolor"
     # The sources may come from a Windows checkout: make the modes right whatever they were.
     find "$stage/$name/icons" -type d -exec chmod 755 {} +
@@ -118,6 +126,72 @@ package_deb() {
     echo "Wrote the .deb to $DIST/"
 }
 
+download_file() {
+    local url="$1" dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 -o "$dest" "$url" >&2 || die "couldn't download $url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O "$dest" "$url" >&2 || die "couldn't download $url"
+    else
+        die "curl or wget is needed to download $url"
+    fi
+}
+
+# Prints the path of nfpm, using $NFPM, nfpm on PATH, or downloading a pinned release.
+nfpm_bin() {
+    if [ -n "${NFPM:-}" ]; then
+        [ -x "$NFPM" ] || die "NFPM=$NFPM isn't an executable file"
+        echo "$NFPM"
+        return 0
+    fi
+    if command -v nfpm >/dev/null 2>&1; then
+        command -v nfpm
+        return 0
+    fi
+    local tool="target/tools/nfpm-${NFPM_VERSION}"
+    if [ ! -x "$tool" ]; then
+        need tar "Install it with: sudo apt install tar"
+        need sha256sum "Install coreutils"
+        mkdir -p "target/tools"
+        local archive="target/tools/nfpm-${NFPM_VERSION}.tar.gz.part"
+        echo "Downloading nfpm v${NFPM_VERSION}..." >&2
+        download_file "$NFPM_URL" "$archive"
+        local actual
+        actual="$(sha256sum "$archive" | awk '{print $1}')"
+        if [ "$actual" != "$NFPM_SHA256" ]; then
+            rm -f "$archive"
+            die "nfpm checksum mismatch (got $actual, expected $NFPM_SHA256)"
+        fi
+        tar -xzf "$archive" -C "target/tools" nfpm
+        rm -f "$archive"
+        mv "target/tools/nfpm" "$tool"
+        chmod +x "$tool"
+    fi
+    echo "$tool"
+}
+
+package_nfpm() {
+    local format="$1"
+    build
+    icons
+    [ -f LICENSE ] || die "LICENSE is missing"
+    [ -f packaging/linux/nfpm.yaml ] || die "packaging/linux/nfpm.yaml is missing"
+
+    mkdir -p "$DIST"
+    local tool
+    tool="$(nfpm_bin)"
+    VERSION="$VERSION" "$tool" package --config packaging/linux/nfpm.yaml --packager "$format" --target "$DIST/"
+    echo "Wrote the $format package to $DIST/"
+}
+
+package_rpm() {
+    package_nfpm rpm
+}
+
+package_arch() {
+    package_nfpm archlinux
+}
+
 # Prints the path of appimagetool, downloading it when $APPIMAGETOOL isn't set.
 appimagetool() {
     if [ -n "${APPIMAGETOOL:-}" ]; then
@@ -129,13 +203,7 @@ appimagetool() {
     if [ ! -x "$tool" ]; then
         mkdir -p "target/tools"
         echo "Downloading appimagetool..." >&2
-        if command -v curl >/dev/null 2>&1; then
-            curl -fL --retry 3 -o "$tool.part" "$APPIMAGETOOL_URL" >&2 || die "couldn't download $APPIMAGETOOL_URL"
-        elif command -v wget >/dev/null 2>&1; then
-            wget -O "$tool.part" "$APPIMAGETOOL_URL" >&2 || die "couldn't download $APPIMAGETOOL_URL"
-        else
-            die "curl or wget is needed to download appimagetool (or set APPIMAGETOOL to an existing one)"
-        fi
+        download_file "$APPIMAGETOOL_URL" "$tool.part"
         mv "$tool.part" "$tool"
         chmod +x "$tool"
     fi
@@ -169,10 +237,14 @@ package_appimage() {
 case "$TARGET" in
     tar) package_tar ;;
     deb) package_deb ;;
+    rpm) package_rpm ;;
+    arch) package_arch ;;
     appimage) package_appimage ;;
     all)
         package_tar
         package_deb
+        package_rpm
+        package_arch
         package_appimage
         ;;
 esac

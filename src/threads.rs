@@ -107,6 +107,8 @@ pub enum Queued {
     Prompt(String),
     /// To the shell.
     Command(String),
+    /// To the AI, from another thread's agent (crosstalk.rs).
+    From(crate::crosstalk::Peer, String),
 }
 
 /// What the New thread screen holds until it is sent.
@@ -154,6 +156,8 @@ pub struct Item {
     pub at: u64,
     pub turn: Option<Turn>,
     pub kind: Kind,
+    /// A prompt that came from another thread's agent: (its thread, the agent).
+    pub via: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -194,6 +198,9 @@ pub enum Kind {
     Notice,
     Nudge,
     Step { call: Call, state: String, result: Option<String>, output: String, secs: f64, exit: Option<i32> },
+    /// Something another thread's agent did here (crosstalk.rs): `what` is "run",
+    /// "input" or "read".
+    Remote { thread: String, agent: String, what: String, text: String, state: String, output: String, secs: f64, exit: Option<i32> },
 }
 
 fn to_ms(t: Option<SystemTime>) -> u64 {
@@ -283,6 +290,23 @@ fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
             file: file.as_ref().map(call_out),
         },
         ItemKind::Plan(p) => Kind::Plan { entries: p.clone() },
+        ItemKind::Remote(r) => {
+            use crate::crosstalk::{RState, What};
+            let what = match r.what {
+                What::Run => "run",
+                What::Input => "input",
+                What::Read => "read",
+                What::Copy => "copy",
+            };
+            let state = match r.state {
+                RState::Working => "working",
+                RState::Done => "done",
+                RState::Failed => "failed",
+                RState::StillRunning => "still_running",
+                RState::Stopped => "stopped",
+            };
+            Kind::Remote { thread: r.peer.thread.clone(), agent: r.peer.agent.clone(), what: what.into(), text: r.text.clone(), state: state.into(), output: clip(&r.output), secs: r.secs, exit: r.exit }
+        }
         ItemKind::Step(st) => Kind::Step {
             call: call_out(&st.call),
             state: state_name(st.state).into(),
@@ -300,12 +324,13 @@ fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
         at: to_ms(c.at),
         turn: c.turn.as_ref().map(|t| Turn { model: t.model.clone(), secs: t.secs, tokens: t.tokens }),
         kind,
+        via: c.via.as_ref().map(|p| (p.thread.clone(), p.agent.clone())),
     }
 }
 
 /// A saved item back as a chat item. Whatever still waited for the person or was
 /// running is closed: the agent that asked is gone.
-fn item_in(it: Item) -> ChatItem {
+pub(crate) fn item_in(it: Item) -> ChatItem {
     let kind = match it.kind {
         Kind::Message => ItemKind::Message,
         Kind::Thought => ItemKind::Thought,
@@ -323,6 +348,23 @@ fn item_in(it: Item) -> ChatItem {
             answered: Some(answered.unwrap_or_else(|| "Not answered".into())),
             file: file.map(call_in),
         },
+        Kind::Remote { thread, agent, what, text, state, output, secs, exit } => {
+            use crate::crosstalk::{Peer, RState, Remote, What};
+            let what = match what.as_str() {
+                "input" => What::Input,
+                "read" => What::Read,
+                "copy" => What::Copy,
+                _ => What::Run,
+            };
+            let state = match state.as_str() {
+                "done" => RState::Done,
+                "failed" => RState::Failed,
+                "still_running" => RState::StillRunning,
+                // Nothing is in progress any more.
+                _ => RState::Stopped,
+            };
+            ItemKind::Remote(Box::new(Remote { op: 0, peer: Peer { sid: 0, thread, agent }, what, text, state, output, exit, secs }))
+        }
         // Nothing is in progress any more.
         Kind::Plan { entries } => ItemKind::Plan(entries.into_iter().map(|(t, s)| (t, if s == "in_progress" { "pending".into() } else { s })).collect()),
         Kind::Step { call, state, result, output, secs, exit } => {
@@ -352,6 +394,7 @@ fn item_in(it: Item) -> ChatItem {
         }
     }
     c.at = from_ms(it.at).or(c.at);
+    c.via = it.via.map(|(thread, agent)| crate::crosstalk::Peer { sid: 0, thread, agent });
     c.turn = it.turn.map(|t| TurnInfo { model: t.model, started: None, secs: t.secs, tokens: t.tokens });
     c
 }
@@ -493,6 +536,7 @@ fn fingerprint(s: &Session) -> u64 {
             }
             ItemKind::Permission { answered, .. } => answered.hash(&mut h),
             ItemKind::Plan(p) => p.hash(&mut h),
+            ItemKind::Remote(r) => (r.state, r.output.len(), r.exit).hash(&mut h),
             _ => {}
         }
     }
@@ -542,6 +586,20 @@ fn restored_output(text: &str, when: &str, live: bool) -> Vec<u8> {
 /// The earlier conversation, for a coding agent that starts without it (TermAI was
 /// closed, the thread resumed, or the agent restarted). Empty when nothing was said.
 pub fn recap(chat: &[ChatItem], max: usize) -> String {
+    let body = story(chat, "You", max);
+    if body.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<context>\nThis conversation started earlier, before you were (re)started, so you don't have its history. \
+         What was said and done so far, oldest first (the terminal may have changed since; check before relying on it):\n\n{body}\n</context>\n\n"
+    )
+}
+
+/// What was said and done in a conversation, oldest first, with the AI called `ai`
+/// ("You" for the agent itself, "Its agent" for another thread reading it). Empty when
+/// nothing was said.
+pub fn story(chat: &[ChatItem], ai: &str, max: usize) -> String {
     if !chat.iter().any(|c| c.is_message() && !c.text.trim().is_empty()) {
         return String::new();
     }
@@ -550,7 +608,11 @@ pub fn recap(chat: &[ChatItem], max: usize) -> String {
         match &c.kind {
             ItemKind::Message if c.text.trim().is_empty() => {}
             ItemKind::Message => {
-                let who = if c.role == Role::User { "Person" } else { "You" };
+                let who = match (&c.via, c.role) {
+                    (Some(p), _) => format!("{} (the agent of thread “{}”)", p.agent, p.thread),
+                    (None, Role::User) => "Person".to_string(),
+                    _ => ai.to_string(),
+                };
                 lines.push(format!("{who}: {}", c.text.trim()));
             }
             ItemKind::Step(st) => {
@@ -560,20 +622,23 @@ pub fn recap(chat: &[ChatItem], max: usize) -> String {
                     (StepState::Failed, _) => " (failed)".into(),
                     _ => String::new(),
                 };
-                lines.push(format!("You used {}: `{}`{how}", st.call.name, st.subject()));
+                lines.push(format!("{ai} used {}: `{}`{how}", st.call.name, st.subject()));
             }
-            ItemKind::Tool { tool, status, .. } => lines.push(format!("You used a tool ({tool}, {status}): {}", headline(&c.text, 200))),
-            ItemKind::Command { command, .. } => lines.push(format!("You ran: `{}`", headline(command, 300))),
-            ItemKind::Plan(p) => lines.push(format!("Your plan: {}", p.iter().map(|(t, s)| format!("[{s}] {t}")).collect::<Vec<_>>().join("; "))),
-            ItemKind::Permission { title, answered, .. } => lines.push(format!("You asked permission: {title} → {}", answered.as_deref().unwrap_or("no answer"))),
+            ItemKind::Tool { tool, status, .. } => lines.push(format!("{ai} used a tool ({tool}, {status}): {}", headline(&c.text, 200))),
+            ItemKind::Command { command, .. } => lines.push(format!("{ai} ran: `{}`", headline(command, 300))),
+            ItemKind::Plan(p) => lines.push(format!("{ai} planned: {}", p.iter().map(|(t, s)| format!("[{s}] {t}")).collect::<Vec<_>>().join("; "))),
+            ItemKind::Permission { title, answered, .. } => lines.push(format!("{ai} asked permission: {title} → {}", answered.as_deref().unwrap_or("no answer"))),
+            ItemKind::Remote(r) if r.what == crate::crosstalk::What::Copy => {
+                lines.push(format!("{} (the agent of thread “{}”) copied a file: {}", r.peer.agent, r.peer.thread, headline(&r.text, 300)));
+            }
+            ItemKind::Remote(r) if r.what != crate::crosstalk::What::Read => {
+                let how = r.exit.map(|c| format!(" (exit {c})")).unwrap_or_default();
+                lines.push(format!("{} (the agent of thread “{}”) ran here: `{}`{how}", r.peer.agent, r.peer.thread, headline(&r.text, 300)));
+            }
             _ => {}
         }
     }
-    let body = crate::app::clip_middle(&lines.join("\n\n"), max);
-    format!(
-        "<context>\nThis conversation started earlier, before you were (re)started, so you don't have its history. \
-         What was said and done so far, oldest first (the terminal may have changed since; check before relying on it):\n\n{body}\n</context>\n\n"
-    )
+    crate::app::clip_middle(&lines.join("\n\n"), max)
 }
 
 /// The thread as Markdown (History › Copy as Markdown).
@@ -954,6 +1019,7 @@ impl App {
                     }
                     self.send_chat(sid, text, ctx);
                 }
+                Queued::From(peer, text) => self.send_chat_via(sid, text, Some(peer), ctx),
                 Queued::Command(cmd) => self.run_command(sid, &cmd),
             }
         }

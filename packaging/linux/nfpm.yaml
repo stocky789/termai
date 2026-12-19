@@ -1,0 +1,117 @@
+# Package metadata for RPM (.rpm) and Arch Linux (.pkg.tar.zst) builds.
+# Invoked by packaging/linux/package.sh with VERSION set in the environment.
+name: termai
+arch: amd64
+platform: linux
+version: "${VERSION}"
+release: "1"
+section: net
+priority: optional
+maintainer: "The TermAI contributors"
+vendor: "The TermAI contributors"
+homepage: "https://github.com/stocky789/termai"
+license: "GPL-3.0-or-later"
+description: "TermAI - an open-source SSH client and terminal with built-in AI help"
+
+rpm:
+  summary: "Open-source SSH client and terminal with built-in AI help"
+  group: "Applications/Internet"
+  compression: zstd
+  packager: "The TermAI contributors"
+
+archlinux:
+  packager: "The TermAI contributors"
+
+contents:
+  - src: target/release/termai
+    dst: /usr/bin/termai
+    file_info:
+      mode: 0755
+  - src: packaging/linux/termai.desktop
+    dst: /usr/share/applications/termai.desktop
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/scalable/apps/termai.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/termai.svg
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/16x16/apps/termai.png
+    dst: /usr/share/icons/hicolor/16x16/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/24x24/apps/termai.png
+    dst: /usr/share/icons/hicolor/24x24/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/32x32/apps/termai.png
+    dst: /usr/share/icons/hicolor/32x32/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/48x48/apps/termai.png
+    dst: /usr/share/icons/hicolor/48x48/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/64x64/apps/termai.png
+    dst: /usr/share/icons/hicolor/64x64/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/128x128/apps/termai.png
+    dst: /usr/share/icons/hicolor/128x128/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/256x256/apps/termai.png
+    dst: /usr/share/icons/hicolor/256x256/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: target/linux-icons/hicolor/512x512/apps/termai.png
+    dst: /usr/share/icons/hicolor/512x512/apps/termai.png
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/licenses/termai/LICENSE
+    file_info:
+      mode: 0644
+  - src: assets/fonts/Inter-OFL.txt
+    dst: /usr/share/licenses/termai/Inter-OFL.txt
+    file_info:
+      mode: 0644
+  - src: assets/fonts/JetBrainsMono-OFL.txt
+    dst: /usr/share/licenses/termai/JetBrainsMono-OFL.txt
+    file_info:
+      mode: 0644
+  - src: assets/agent_icons/LICENSE.txt
+    dst: /usr/share/licenses/termai/agent-icons-LICENSE.txt
+    file_info:
+      mode: 0644
+
+overrides:
+  rpm:
+    # SONAME capabilities work across Fedora, RHEL/Rocky/AlmaLinux and openSUSE,
+    # even where package names differ. OpenGL/EGL/XKB/Wayland/X11 are loaded via dlopen.
+    depends:
+      - "libdbus-1.so.3()(64bit)"
+      - "libGL.so.1()(64bit)"
+      - "libEGL.so.1()(64bit)"
+      - "libxkbcommon.so.0()(64bit)"
+      - "libxkbcommon-x11.so.0()(64bit)"
+      - "libwayland-client.so.0()(64bit)"
+      - "libwayland-egl.so.1()(64bit)"
+      - "libX11.so.6()(64bit)"
+    recommends:
+      - gnome-keyring
+      - xdg-desktop-portal
+
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - dbus
+      - libglvnd
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - libx11
+      - hicolor-icon-theme
+    recommends:
+      - "gnome-keyring: store passwords and API keys in the system keyring"
+      - "xdg-desktop-portal: native file dialogs"
