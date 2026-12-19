@@ -17,6 +17,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Release builds may update themselves; the run number tells rebuilds of one version apart
+  # (src/update.rs).
+  TERMAI_RELEASE: "1"
+  TERMAI_BUILD: ${{ github.run_number }}
   LINUX_DEPS: pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
   LINUX_PKG_DEPS: librsvg2-bin dpkg-dev rpm zstd
 
@@ -56,26 +60,50 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain
         shell: bash
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --target aarch64-pc-windows-msvc --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - name: Package
+      - run: cargo build --release --locked --target aarch64-pc-windows-msvc
+      - name: Package the zips
         shell: pwsh
         run: |
-          $name = "termai-$env:VERSION-windows-x86_64"
-          New-Item -ItemType Directory -Force "dist/$name/licenses" | Out-Null
-          Copy-Item target/release/termai.exe, LICENSE "dist/$name/"
-          Copy-Item assets/fonts/Inter-OFL.txt, assets/fonts/JetBrainsMono-OFL.txt "dist/$name/licenses/"
-          Copy-Item assets/agent_icons/LICENSE.txt "dist/$name/licenses/agent-icons-LICENSE.txt"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -Encoding ascii -NoNewline "dist/$name.zip.sha256"
+          $builds = @{ 'x86_64' = 'target/release/termai.exe'; 'aarch64' = 'target/aarch64-pc-windows-msvc/release/termai.exe' }
+          foreach ($arch in $builds.Keys) {
+            $name = "termai-$env:VERSION-windows-$arch"
+            New-Item -ItemType Directory -Force "dist/$name/licenses" | Out-Null
+            Copy-Item $builds[$arch], LICENSE "dist/$name/"
+            Copy-Item assets/fonts/Inter-OFL.txt, assets/fonts/JetBrainsMono-OFL.txt "dist/$name/licenses/"
+            Copy-Item assets/agent_icons/LICENSE.txt "dist/$name/licenses/agent-icons-LICENSE.txt"
+            Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+            $files = @("$name.zip")
+            if ($arch -eq 'x86_64') {
+              # The bare exe: what the in-app updater and install.ps1 download.
+              Copy-Item $builds[$arch] "dist/$name.exe"
+              $files += "$name.exe"
+            }
+            foreach ($f in $files) {
+              $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+              "$hash  $f" | Out-File -Encoding ascii -NoNewline "dist/$f.sha256"
+            }
+          }
+      - name: Cache the Mesa download
+        uses: actions/cache@v4
+        with:
+          path: target/msi-cache
+          key: mesa-${{ hashFiles('packaging/windows/build-msi.ps1') }}
+      - name: Build the MSIs
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-msi.ps1 -Arch x64 -Version $env:VERSION -OutDir dist
+          ./packaging/windows/build-msi.ps1 -Arch arm64 -Version $env:VERSION -OutDir dist
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/*.zip
+            dist/*.exe
+            dist/*.msi
             dist/*.sha256
           if-no-files-found: error
 
@@ -99,6 +127,8 @@ jobs:
         run: |
           rm -rf target/dist
           bash packaging/linux/package.sh all
+          # The bare program: what the in-app updater downloads for a tarball install.
+          install -m 755 target/release/termai "target/dist/termai-$VERSION-linux-x86_64"
       - name: Verify packages
         run: |
           ls -lh target/dist/
@@ -111,7 +141,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd target/dist
-          for f in *.AppImage *.deb *.rpm *.pkg.tar.zst *.tar.gz; do
+          for f in *.AppImage *.deb *.rpm *.pkg.tar.zst *.tar.gz "termai-$VERSION-linux-x86_64"; do
             sha256sum "$f" > "$f.sha256"
           done
       - uses: actions/upload-artifact@v4
@@ -123,6 +153,7 @@ jobs:
             target/dist/*.rpm
             target/dist/*.pkg.tar.zst
             target/dist/*.tar.gz
+            target/dist/termai-*-linux-x86_64
             target/dist/*.sha256
           if-no-files-found: error
 
@@ -141,6 +172,30 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # latest.json tells the app and the install scripts what the newest release is;
+      # latest.json.sig is its Ed25519 signature, checked by the app against the key in
+      # src/update.rs. Without the UPDATE_SIGNING_KEY secret the app won't install updates.
+      - name: Write and sign the update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          bash ci/version.sh notes "$VERSION" > notes.md
+          python3 ci/manifest.py dist "$VERSION" "$TERMAI_BUILD" notes.md "$GITHUB_REPOSITORY" > dist/latest.json
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::warning::UPDATE_SIGNING_KEY is not set: latest.json is unsigned and the app won't install this release."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
+          want=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update.rs)
+          have=$(openssl pkey -in "$RUNNER_TEMP/update-key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)
+          if [ "$want" != "$have" ]; then
+            echo "::error::UPDATE_SIGNING_KEY doesn't match PUBLIC_KEY in src/update.rs."
+            exit 1
+          fi
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/update-key.pem" -rawin -in dist/latest.json | base64 -w0 > dist/latest.json.sig
+          rm -f "$RUNNER_TEMP/update-key.pem"
+          echo "latest.json signed."
       - name: Create or replace the tag and the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -151,7 +206,17 @@ jobs:
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           fi
           if gh release view "v$VERSION" > /dev/null 2>&1; then
-            gh release upload "v$VERSION" dist/* --clobber
+            # Files first, then the manifest, then its signature right after, so a client
+            # never reads a manifest that points at files not yet replaced.
+            files=()
+            for f in dist/*; do
+              case "$f" in dist/latest.json|dist/latest.json.sig) ;; *) files+=("$f") ;; esac
+            done
+            gh release upload "v$VERSION" "${files[@]}" --clobber
+            # An unsigned rebuild must not keep the previous build's signature.
+            [ -f dist/latest.json.sig ] || gh release delete-asset "v$VERSION" latest.json.sig -y 2>/dev/null || true
+            gh release upload "v$VERSION" dist/latest.json --clobber
+            [ ! -f dist/latest.json.sig ] || gh release upload "v$VERSION" dist/latest.json.sig --clobber
             gh release edit "v$VERSION" --title "TermAI v$VERSION" --notes-file notes.md
           else
             gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "TermAI v$VERSION" --notes-file notes.md
@@ -163,3 +228,39 @@ jobs:
         run: |
           git fetch --quiet --force origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
           git push --force "https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git" "refs/tags/v$VERSION"
+
+  # Opens a winget-pkgs pull request for the new version. Needs a WINGET_TOKEN secret (a classic
+  # GitHub token with public_repo) and a first submission made from packaging/windows/winget/.
+  winget:
+    needs: [plan, publish]
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      PACKAGE_ID: TermAI.TermAI
+    steps:
+      - name: Submit the new version to winget
+        shell: pwsh
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            Write-Host "WINGET_TOKEN isn't set; skipping winget."
+            exit 0
+          }
+          $manifests = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/t/TermAI/TermAI"
+          $headers = @{ Authorization = "Bearer $env:WINGET_TOKEN" }
+          try {
+            $published = (Invoke-RestMethod -Headers $headers $manifests).name
+          } catch {
+            Write-Host "$env:PACKAGE_ID isn't in winget-pkgs yet; make the first submission from packaging/windows/winget/. Skipping."
+            exit 0
+          }
+          if ($published -contains $env:VERSION) {
+            Write-Host "winget already has $env:PACKAGE_ID $env:VERSION; skipping."
+            exit 0
+          }
+          $base = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION"
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          ./wingetcreate.exe update $env:PACKAGE_ID --version $env:VERSION `
+            --urls "$base/termai-$env:VERSION-windows-x86_64.msi|x64" "$base/termai-$env:VERSION-windows-aarch64.msi|arm64" `
+            --token $env:WINGET_TOKEN --submit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

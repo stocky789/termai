@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: TermAI.TermAI
+PackageVersion: {VERSION}
+PackageLocale: en-US
+Publisher: The TermAI contributors
+PublisherUrl: https://github.com/stocky789/termai
+PublisherSupportUrl: https://github.com/stocky789/termai/issues
+PackageName: TermAI
+PackageUrl: https://github.com/stocky789/termai
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/stocky789/termai/blob/main/LICENSE
+Copyright: Copyright (c) The TermAI contributors
+ShortDescription: An open-source SSH client and terminal with built-in AI help.
+Description: |-
+  A fast, native terminal and SSH client with AI built in. Ask a question, have it explain a failed
+  command, or hand an agent a goal and approve each step. Switch the AI off and TermAI is a plain
+  terminal. Includes saved hosts, port forwarding and a two-pane SFTP file manager.
+Moniker: termai
+Tags:
+  - ai
+  - sftp
+  - ssh
+  - ssh-client
+  - terminal
+  - terminal-emulator
+ReleaseNotesUrl: https://github.com/stocky789/termai/releases/tag/v{VERSION}
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

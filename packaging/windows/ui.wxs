@@ -1,0 +1,227 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  TermAI's installer UI: WixUI's dialogs plus four of our own.
+
+  Install:   Welcome > License > Scope > Folder > Options > Policies (everyone installs) > Ready
+  Modify:    Maintenance welcome > Change > Options > Ready
+  Remove:    Maintenance welcome > Remove > Remove options (PURGEDATA) > Ready
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <UI Id="TermAI_UI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchTermAI" Order="998" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="ScopeDlg" Condition="LicenseAccepted = &quot;1&quot;" />
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="ScopeDlg" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="CheckTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="OptionsDlg" Order="4" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+
+      <Publish Dialog="BrowseDlg" Control="OK" Event="CheckTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SetTargetPath" Value="[_BrowseProperty]" Order="3" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="EndDialog" Value="Return" Order="4" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="PoliciesDlg" Order="1" Condition="NOT Installed AND ALLUSERS = 1" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="OptionsDlg" Order="2" Condition="NOT Installed AND NOT (ALLUSERS = 1)" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="OptionsDlg" Order="3" Condition="Installed AND WixUI_InstallMode = &quot;Change&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="4" Condition="Installed AND WixUI_InstallMode = &quot;Repair&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="RemoveOptionsDlg" Order="5" Condition="Installed AND WixUI_InstallMode = &quot;Remove&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="6" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+
+      <Publish Dialog="MaintenanceTypeDlg" Control="ChangeButton" Event="NewDialog" Value="OptionsDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="RemoveOptionsDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+      <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch TermAI" />
+      <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+
+    <!-- The scope the folders were resolved for, and the one picked in ScopeDlg. -->
+    <Property Id="TERMAI_SCOPE" Value="perUser" />
+    <Property Id="TERMAI_SCOPE_RESOLVED" Value="perUser" />
+    <SetProperty Id="TERMAI_SCOPE" Value="perMachine" After="CostFinalize" Sequence="ui" Condition="ALLUSERS = 1" />
+    <SetProperty Id="TERMAI_SCOPE_RESOLVED" Value="perMachine" After="CostFinalize" Sequence="ui" Condition="ALLUSERS = 1" />
+
+    <!-- On Modify and on upgrades, tick the options that are (or were) installed. Clearing a
+         property means setting it to an undefined one, which formats to nothing. -->
+    <SetProperty Action="TickDesktopShortcut" Id="DESKTOPSHORTCUT" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !DesktopShortcut = 3) OR (WIX_UPGRADE_DETECTED AND &amp;DesktopShortcut = 3)" />
+    <SetProperty Action="UntickDesktopShortcut" Id="DESKTOPSHORTCUT" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !DesktopShortcut = 2) OR (WIX_UPGRADE_DETECTED AND &amp;DesktopShortcut = 2)" />
+    <SetProperty Action="TickAddToPath" Id="ADDTOPATH" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !AddToPath = 3) OR (WIX_UPGRADE_DETECTED AND &amp;AddToPath = 3)" />
+    <SetProperty Action="UntickAddToPath" Id="ADDTOPATH" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !AddToPath = 2) OR (WIX_UPGRADE_DETECTED AND &amp;AddToPath = 2)" />
+    <SetProperty Action="TickContextMenu" Id="CONTEXTMENU" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !ContextMenu = 3) OR (WIX_UPGRADE_DETECTED AND &amp;ContextMenu = 3)" />
+    <SetProperty Action="UntickContextMenu" Id="CONTEXTMENU" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !ContextMenu = 2) OR (WIX_UPGRADE_DETECTED AND &amp;ContextMenu = 2)" />
+    <SetProperty Action="TickSshProtocol" Id="SSHPROTOCOL" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !SshProtocol = 3) OR (WIX_UPGRADE_DETECTED AND &amp;SshProtocol = 3)" />
+    <SetProperty Action="UntickSshProtocol" Id="SSHPROTOCOL" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !SshProtocol = 2) OR (WIX_UPGRADE_DETECTED AND &amp;SshProtocol = 2)" />
+    <SetProperty Action="TickDefaultTerminal" Id="DEFAULT_TERMINAL" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !DefaultTerminal = 3) OR (WIX_UPGRADE_DETECTED AND &amp;DefaultTerminal = 3)" />
+    <SetProperty Action="UntickDefaultTerminal" Id="DEFAULT_TERMINAL" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !DefaultTerminal = 2) OR (WIX_UPGRADE_DETECTED AND &amp;DefaultTerminal = 2)" />
+<?if $(var.SoftwareRendering) = 1 ?>
+    <SetProperty Action="TickSoftwareRendering" Id="SOFTWARE_RENDERING" Value="1" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !SoftwareRendering = 3) OR (WIX_UPGRADE_DETECTED AND &amp;SoftwareRendering = 3)" />
+    <SetProperty Action="UntickSoftwareRendering" Id="SOFTWARE_RENDERING" Value="[TERMAI_UNSET]" After="MigrateFeatureStates" Sequence="ui" Condition="(Installed AND !SoftwareRendering = 2) OR (WIX_UPGRADE_DETECTED AND &amp;SoftwareRendering = 2)" />
+<?endif?>
+  </Fragment>
+
+  <Fragment>
+    <UI>
+      <Dialog Id="ScopeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Installation scope" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose who can use TermAI on this computer." />
+        <Control Id="Scope" Type="RadioButtonGroup" X="20" Y="58" Width="330" Height="130" Property="TERMAI_SCOPE">
+          <RadioButtonGroup Property="TERMAI_SCOPE">
+            <RadioButton Value="perUser" X="0" Y="0" Width="320" Height="16" Text="Just for &amp;me" />
+            <RadioButton Value="perMachine" X="0" Y="62" Width="320" Height="16" Text="&amp;Everyone who uses this computer" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="PerUserText" Type="Text" X="33" Y="76" Width="315" Height="36" NoPrefix="yes" Text="Installs into your user profile (%LOCALAPPDATA%\Programs\TermAI). No administrator rights needed." />
+        <Control Id="PerMachineText" Type="Text" X="33" Y="138" Width="315" Height="44" NoPrefix="yes" Text="Installs into Program Files for every user. Needs administrator rights. Also offers machine-wide AI policies and starting the Windows SSH agent." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <!-- The folders were resolved for the starting scope; point INSTALLDIR at the new one's. -->
+          <Publish Property="INSTALLDIR" Value="[%ProgramW6432]\TermAI\" Order="1" Condition="TERMAI_SCOPE = &quot;perMachine&quot; AND TERMAI_SCOPE_RESOLVED &lt;&gt; &quot;perMachine&quot;" />
+          <Publish Property="INSTALLDIR" Value="[LocalAppDataFolder]Programs\TermAI\" Order="2" Condition="TERMAI_SCOPE = &quot;perUser&quot; AND TERMAI_SCOPE_RESOLVED &lt;&gt; &quot;perUser&quot;" />
+          <Publish Property="TERMAI_SCOPE_RESOLVED" Value="[TERMAI_SCOPE]" Order="3" />
+          <Publish Property="ALLUSERS" Value="1" Order="4" Condition="TERMAI_SCOPE = &quot;perMachine&quot;" />
+          <Publish Property="MSIINSTALLPERUSER" Value="{}" Order="5" Condition="TERMAI_SCOPE = &quot;perMachine&quot;" />
+          <Publish Property="ALLUSERS" Value="2" Order="6" Condition="TERMAI_SCOPE = &quot;perUser&quot;" />
+          <Publish Property="MSIINSTALLPERUSER" Value="1" Order="7" Condition="TERMAI_SCOPE = &quot;perUser&quot;" />
+          <Publish Event="NewDialog" Value="InstallDirDlg" Order="8" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+
+  <Fragment>
+    <UI>
+      <Dialog Id="OptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose what TermAI adds to Windows. Modify in Installed apps changes these later." />
+        <Control Id="DesktopShortcut" Type="CheckBox" X="20" Y="54" Width="330" Height="18" Property="DESKTOPSHORTCUT" CheckBoxValue="1" Text="Create a &amp;desktop shortcut" />
+        <Control Id="AddToPath" Type="CheckBox" X="20" Y="73" Width="330" Height="18" Property="ADDTOPATH" CheckBoxValue="1" Text="Add TermAI to the &amp;PATH so termai starts from any command prompt" />
+        <Control Id="ContextMenu" Type="CheckBox" X="20" Y="92" Width="330" Height="18" Property="CONTEXTMENU" CheckBoxValue="1" Text="Add &quot;Open TermAI &amp;here&quot; to the folder right-click menu" />
+        <Control Id="SshProtocol" Type="CheckBox" X="20" Y="111" Width="330" Height="18" Property="SSHPROTOCOL" CheckBoxValue="1" Text="Open &amp;ssh:// links with TermAI" />
+        <Control Id="DefaultTerminal" Type="CheckBox" X="20" Y="130" Width="330" Height="26" Property="DEFAULT_TERMINAL" CheckBoxValue="1" Text="Make TermAI the default &amp;terminal app (Windows 11 with Windows Terminal installed)" />
+<?if $(var.SoftwareRendering) = 1 ?>
+        <Control Id="SoftwareRendering" Type="CheckBox" X="20" Y="158" Width="330" Height="26" Property="SOFTWARE_RENDERING" CheckBoxValue="1" Text="Software &amp;rendering (Mesa llvmpipe), for virtual machines and remote desktops without a working OpenGL driver" />
+<?endif?>
+        <Control Id="EnableSshAgent" Type="CheckBox" X="20" Y="186" Width="330" Height="26" Property="ENABLE_SSH_AGENT" CheckBoxValue="1" Text="Start the Windows OpenSSH &amp;Authentication Agent automatically (everyone installs only)" HideCondition="Installed" DisableCondition="NOT (ALLUSERS = 1)" EnableCondition="ALLUSERS = 1" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="AddLocal" Value="DesktopShortcut" Order="1" Condition="DESKTOPSHORTCUT = &quot;1&quot;" />
+          <Publish Event="Remove" Value="DesktopShortcut" Order="1" Condition="NOT (DESKTOPSHORTCUT = &quot;1&quot;)" />
+          <Publish Event="AddLocal" Value="AddToPath" Order="2" Condition="ADDTOPATH = &quot;1&quot;" />
+          <Publish Event="Remove" Value="AddToPath" Order="2" Condition="NOT (ADDTOPATH = &quot;1&quot;)" />
+          <Publish Event="AddLocal" Value="ContextMenu" Order="3" Condition="CONTEXTMENU = &quot;1&quot;" />
+          <Publish Event="Remove" Value="ContextMenu" Order="3" Condition="NOT (CONTEXTMENU = &quot;1&quot;)" />
+          <Publish Event="AddLocal" Value="SshProtocol" Order="4" Condition="SSHPROTOCOL = &quot;1&quot;" />
+          <Publish Event="Remove" Value="SshProtocol" Order="4" Condition="NOT (SSHPROTOCOL = &quot;1&quot;)" />
+          <Publish Event="AddLocal" Value="DefaultTerminal" Order="5" Condition="DEFAULT_TERMINAL = &quot;1&quot;" />
+          <Publish Event="Remove" Value="DefaultTerminal" Order="5" Condition="NOT (DEFAULT_TERMINAL = &quot;1&quot;)" />
+<?if $(var.SoftwareRendering) = 1 ?>
+          <Publish Event="AddLocal" Value="SoftwareRendering" Order="6" Condition="SOFTWARE_RENDERING = &quot;1&quot;" />
+          <Publish Event="Remove" Value="SoftwareRendering" Order="6" Condition="NOT (SOFTWARE_RENDERING = &quot;1&quot;)" />
+<?endif?>
+          <Publish Event="NewDialog" Value="PoliciesDlg" Order="7" Condition="NOT Installed AND ALLUSERS = 1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="7" Condition="Installed OR NOT (ALLUSERS = 1)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+
+  <Fragment>
+    <UI>
+      <Dialog Id="PoliciesDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}AI policies" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Optional. Anything left blank stays each user's choice." />
+        <Control Id="DisableAI" Type="CheckBox" X="20" Y="56" Width="330" Height="18" Property="DISABLE_AI" CheckBoxValue="1" Text="&amp;Turn off TermAI's AI features for everyone" />
+        <Control Id="EndpointLabel" Type="Text" X="20" Y="82" Width="330" Height="12" Text="AI &amp;endpoint (OpenAI-compatible base URL, for example https://ai.example.com/v1):" />
+        <Control Id="Endpoint" Type="Edit" X="20" Y="96" Width="330" Height="18" Property="AI_ENDPOINT" Text="{512}" />
+        <Control Id="ModelLabel" Type="Text" X="20" Y="122" Width="330" Height="12" Text="AI &amp;model:" />
+        <Control Id="Model" Type="Edit" X="20" Y="136" Width="330" Height="18" Property="AI_MODEL" Text="{256}" />
+        <Control Id="Note" Type="Text" X="20" Y="166" Width="330" Height="40" NoPrefix="yes" Text="These are saved as policies in HKLM\Software\Policies\TermAI, so users can't change them in TermAI. Upgrades keep them." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="OptionsDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+
+  <Fragment>
+    <UI>
+      <Dialog Id="RemoveOptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Remove TermAI" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="Choose whether to keep your TermAI data." />
+        <Control Id="Info" Type="Text" X="20" Y="58" Width="330" Height="36" NoPrefix="yes" Text="The program, its shortcuts and its Windows integration are removed. Your settings, saved hosts and stored passwords are kept unless you tick the box below." />
+        <Control Id="PurgeData" Type="CheckBox" X="20" Y="100" Width="330" Height="18" Property="PURGEDATA" CheckBoxValue="1" Text="Also &amp;delete my TermAI settings, saved hosts and stored passwords" />
+        <Control Id="PurgeNote" Type="Text" X="33" Y="120" Width="317" Height="24" NoPrefix="yes" Text="This applies to the Windows account running the uninstall." />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+</Wix>

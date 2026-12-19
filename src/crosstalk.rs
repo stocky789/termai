@@ -1162,7 +1162,8 @@ impl App {
                     return self.cross_end(op, false, why, now, ctx);
                 }
                 let mark = s.term.mark();
-                let (suffix, marker) = crate::shell_integration::agent_marker(&s.term, s.is_local, &s.os_hint, command);
+                // A handed-over console program isn't PowerShell: no marker.
+                let (suffix, marker) = if s.handoff { (None, false) } else { crate::shell_integration::agent_marker(&s.term, s.is_local, &s.os_hint, command) };
                 // The live prompt's block becomes the command's (drawn in the card once it finished).
                 let block = s.term.blocks.last().filter(|b| b.output.is_none() && s.term.integration).map(|b| b.id);
                 if block.is_some() {

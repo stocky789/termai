@@ -272,6 +272,10 @@ pub struct Session {
     pub host_id: Option<String>,
     pub os_hint: String,
     pub is_local: bool,
+    /// A console program Windows handed over (handoff.rs): local, but not TermAI's own
+    /// PowerShell, so no shell hooks or finished-marker go into it, and it can't be
+    /// reconnected.
+    pub handoff: bool,
     pub handle: SessionHandle,
     pub term: Terminal,
     pub status: Status,
@@ -485,6 +489,8 @@ pub struct App {
     agent_test: Option<AgentTest>,
     /// What agents have going on in other threads (crosstalk.rs).
     pub(crate) cross: crate::crosstalk::Hub,
+    /// Built-in updates (update.rs, update_ui.rs).
+    pub updater: crate::update::Updater,
 }
 
 /// One toast notification.
@@ -582,7 +588,9 @@ impl App {
             backdrop_window: crate::glass::window(cc),
             glass_applied: None,
             popup_was_open: false,
+            updater: crate::update::Updater::new(&cc.egui_ctx, !demo),
         };
+        app.after_update(&cc.egui_ctx);
         // Demos show the vault's pages unless they open something else.
         if opts.demo.is_some() {
             app.active = Active::Vault;
@@ -669,6 +677,18 @@ impl App {
             }
             Some("connect") => app.open_demo_connect(),
             Some("settings") => app.page = Page::Settings,
+            // The title bar's update chip with its popover open: update-available,
+            // update-downloading, update-ready, update-failed (update_ui.rs).
+            Some(d) if d.starts_with("update-") => {
+                app.updater.demo(d);
+                app.demo_open = Some("update".into());
+            }
+            // Settings › Updates with a release waiting (settings-updates) or none (-none).
+            Some(d @ ("settings-updates" | "settings-updates-none")) => {
+                app.updater.demo(if d.ends_with("none") { "update-none" } else { "update-ready" });
+                app.page = Page::Settings;
+                crate::pages::select_settings_section(&cc.egui_ctx, "updates");
+            }
             Some("history") => {
                 app.threads.list = crate::threads::demo_list(&app.vault);
                 app.page = Page::History;
@@ -833,10 +853,30 @@ impl App {
         if opts.demo.is_some() && std::env::var_os("TERMAI_DEMO_ICONS").is_some() {
             app.apply_demo_icons();
         }
+        // An ssh:// link (the protocol handler): the saved host it names, else an unsaved one.
+        let mut linked = false;
+        match opts.ssh_url {
+            Some(Ok(url)) if !demo => {
+                let host = url.find_in(&app.vault.hosts).cloned().unwrap_or_else(|| url.to_host());
+                app.connect_host(host, &cc.egui_ctx);
+                linked = true;
+            }
+            Some(Err(e)) => app.toast_error(&cc.egui_ctx, format!("Couldn't open the link: {e}")),
+            _ => {}
+        }
+        // `--cwd`: the first local shell starts there.
+        let cwd = opts.cwd.filter(|d| {
+            let ok = d.is_dir();
+            if !ok {
+                app.toast_error(&cc.egui_ctx, format!("Folder not found: {}", d.display()));
+            }
+            ok
+        });
         // A normal launch opens straight into a local shell thread, like any terminal app
-        // (without it: the New thread screen).
-        if !demo && app.vault.settings.open_terminal_on_launch && app.sessions.is_empty() {
-            app.open_local(&cc.egui_ctx);
+        // (without it: the New thread screen); `--cwd` always does.
+        // Started by COM for a console session (handoff.rs): its tab is the only one.
+        if !demo && !linked && !crate::handoff::embedded() && (cwd.is_some() || app.vault.settings.open_terminal_on_launch) && app.sessions.is_empty() {
+            app.open_local_in(cwd, &cc.egui_ctx);
         }
         app
     }
@@ -1036,8 +1076,13 @@ impl App {
 
     /// Opens a local shell tab; returns its id.
     pub fn open_local(&mut self, ctx: &egui::Context) -> u64 {
+        self.open_local_in(None, ctx)
+    }
+
+    /// Opens a local shell tab that starts in `cwd` (home when None); returns its id.
+    pub fn open_local_in(&mut self, cwd: Option<std::path::PathBuf>, ctx: &egui::Context) -> u64 {
         let shell = self.vault.settings.local_shell.clone();
-        let handle = session::start_local(&shell, 120, 32, ctx.clone());
+        let handle = session::start_local(&shell, cwd.as_deref(), 120, 32, ctx.clone());
         let id = self.new_id();
         let name = std::path::Path::new(shell.split_whitespace().next().unwrap_or("shell"))
             .file_stem()
@@ -1191,7 +1236,8 @@ impl App {
             self.wake_thread(id, None, to, ctx);
             return;
         }
-        let local = s.is_local && to.is_none();
+        // A handed-over console program can't be started again: no fresh PowerShell in its place.
+        let local = s.is_local && !s.handoff && to.is_none();
         let host = to.or_else(|| s.host_id.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h).cloned()));
         if !local && host.is_none() {
             return;
@@ -1403,7 +1449,7 @@ impl App {
     /// [`send_chat`], or a message from another thread's agent (`via`: shown as its
     /// prompt, and the AI is told who is speaking; crosstalk.rs).
     pub(crate) fn send_chat_via(&mut self, sid: u64, text: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
-        let engine = self.vault.settings.ai.agent_engine.clone();
+        let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
         let Some(s) = self.session_mut(sid) else { return };
         if (text.trim().is_empty() && s.chat_attach.is_empty()) || s.thinking {
             return;
@@ -1466,8 +1512,10 @@ impl App {
             "clear" | "new" => self.new_chat(sid),
             "export" => self.export_session_transcript(sid, ctx),
             "model" => {
-                if arg.is_empty() {
-                    let ai = &self.vault.settings.ai;
+                if let Some(m) = crate::policy::get().model.as_deref() {
+                    note(self, format!("Model: {m}. {}", crate::policy::MANAGED_HINT));
+                } else if arg.is_empty() {
+                    let ai = &crate::policy::get().effective(&self.vault.settings.ai);
                     let m = ai.current_model();
                     let others: Vec<&str> = ai.model_choices().into_iter().filter(|x| *x != m).collect();
                     let text = if others.is_empty() {
@@ -1544,7 +1592,7 @@ impl App {
         self.vault.settings.ai.effort = level.to_string();
         self.mark_dirty(ctx);
         let label = vault::EFFORTS.iter().find(|e| e.0 == level).map(|e| e.1).unwrap_or(level);
-        let engine = self.vault.settings.ai.agent_engine.clone();
+        let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
         let opt = self
             .sessions
             .iter()
@@ -1579,7 +1627,7 @@ impl App {
     }
 
     pub fn set_fast(&mut self, sid: u64, on: bool, ctx: &egui::Context) {
-        let engine = self.vault.settings.ai.agent_engine.clone();
+        let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
         let agent_fast = self
             .sessions
             .iter()
@@ -1615,7 +1663,7 @@ impl App {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.ai_jobs.insert(ticket, (0, AiPurpose::Models));
-        self.models_fetch = Some((ticket, self.vault.settings.ai.base_url().to_string()));
+        self.models_fetch = Some((ticket, crate::policy::get().base_url(&self.vault.settings.ai).to_string()));
         self.models_error = None;
         ai::fetch_models(self.vault.settings.ai.clone(), ticket, self.ai_tx.clone(), ctx.clone());
     }
@@ -1825,7 +1873,7 @@ impl App {
         let Some(s) = self.session_mut(sid) else { return };
         let mark = s.term.mark();
         let exits = s.term.exits;
-        let (is_local, os) = (s.is_local, s.os_hint.clone());
+        let (is_local, handoff, os) = (s.is_local, s.handoff, s.os_hint.clone());
         let Some(call) = s.chat.get_mut(idx).and_then(|c| match &mut c.kind {
             ItemKind::Step(st) => {
                 st.state = StepState::Working;
@@ -1872,7 +1920,8 @@ impl App {
                 let cmd = call.str("command");
                 let wait = call.num("wait_seconds").unwrap_or(AGENT_DEFAULT_WAIT).clamp(3.0, AGENT_LONGEST_WAIT);
                 // No suffix when OSC 133 is live; $status for fish/csh (shell_integration.rs).
-                let (suffix, marked) = crate::shell_integration::agent_marker(&s.term, is_local, &os, &cmd);
+                // A handed-over console program isn't PowerShell: no marker, like a remote Windows shell.
+                let (suffix, marked) = if handoff { (None, false) } else { crate::shell_integration::agent_marker(&s.term, is_local, &os, &cmd) };
                 agent.steps += 1;
                 agent.running = Some(Running { command: cmd.clone(), exits, marker: marked, began: now });
                 // Leading space: kept out of the shell's history (HISTCONTROL=ignorespace).
@@ -1983,7 +2032,15 @@ impl App {
                 let Some((_, url)) = self.models_fetch.take_if(|f| f.0 == r.ticket) else { return };
                 match r.result {
                     Ok(a) => {
-                        self.vault.settings.ai.take_model_list(&url, a.text.lines().map(str::to_string).collect());
+                        let ids: Vec<String> = a.text.lines().map(str::to_string).collect();
+                        let ai = &mut self.vault.settings.ai;
+                        if crate::policy::get().endpoint.is_some() {
+                            // The organization's list: cached, but the person's ticked models stay as they are.
+                            ai.known_models = ids;
+                            ai.known_models_url = url;
+                        } else {
+                            ai.take_model_list(&url, ids);
+                        }
                         self.mark_dirty(ctx);
                     }
                     Err(e) => self.models_error = Some((url, e)),
@@ -2360,13 +2417,19 @@ impl App {
         self.cred_tick(ctx);
         self.agent_tick(ctx);
         self.cross_tick(ctx);
+        let no_ai = crate::policy::get().disable_ai;
         for s in &mut self.sessions {
             crate::ai_timeline::anchor_items(s);
+            // AI turned off by policy: sessions stay in shell mode.
+            if no_ai {
+                s.term.view.ai_mode = false;
+            }
         }
         self.threads_tick(ctx);
         self.dispatch_queued(ctx);
         self.drop_hidden_paused();
         self.agent_test_tick(ctx);
+        self.handoff_tick(ctx);
         self.error_watch(ctx);
         if let Some(t) = self.dirty_at {
             if now - t > 0.8 {
@@ -2504,6 +2567,7 @@ impl App {
                         if crate::chrome::palette_button(ui).clicked() {
                             self.palette = Some((String::new(), 0));
                         }
+                        self.update_chip(ui);
                         self.zoom_chip(ui);
                     });
                 });
@@ -2560,6 +2624,14 @@ impl App {
             let label = if self.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" };
             if style::menu_item(ui, Some(Icon::Panel), label, "", false).clicked() {
                 go = Some(PAct::ToggleSidebar);
+            }
+            style::menu_separator(ui);
+            let up = match &self.updater.release {
+                Some(r) => format!("Update to {}…", r.version),
+                None => "Check for updates…".to_string(),
+            };
+            if style::menu_item(ui, Some(Icon::Download), &up, "", false).clicked() {
+                go = Some(PAct::Updates);
             }
             style::menu_separator(ui);
             ui.horizontal(|ui| {
@@ -2732,16 +2804,24 @@ impl App {
         if let Active::Session(id) = self.active {
             let s = self.sessions.iter().find(|s| s.id == id);
             let ssh = s.map(|s| !s.is_local).unwrap_or(false);
+            let handoff = s.is_some_and(|s| s.handoff);
             add(PGroup::Actions, Icon::Sparkle, "Show / hide AI in the terminal".into(), String::new(), false, "Ctrl+Shift+L", PAct::ToggleAi, &["assistant", "chat", "agent", "conversation", "cards", "timeline"]);
             add(PGroup::Actions, Icon::Panel, "Switch focus: terminal / AI input".into(), String::new(), false, "Ctrl+`", PAct::SwitchPane, &["focus", "pane", "keyboard"]);
             add(PGroup::Actions, Icon::Sparkle, "Explain selection or latest output".into(), String::new(), false, "Ctrl+Shift+E", PAct::Explain, &["ai"]);
             if ssh {
                 add(PGroup::Actions, Icon::Folder, "Open SFTP browser".into(), String::new(), false, "Ctrl+Shift+S", PAct::Sftp, &["files", "upload", "download"]);
             }
-            add(PGroup::Actions, Icon::Refresh, "Reconnect".into(), String::new(), false, "", PAct::Reconnect, &["restart"]);
+            if !handoff {
+                add(PGroup::Actions, Icon::Refresh, "Reconnect".into(), String::new(), false, "", PAct::Reconnect, &["restart"]);
+            }
             add(PGroup::Actions, Icon::Close, "Close thread".into(), String::new(), false, "Ctrl+Shift+W", PAct::CloseTab, &["session", "disconnect"]);
         }
         add(PGroup::Actions, Icon::Panel, if self.sidebar_collapsed { "Expand sidebar" } else { "Collapse sidebar" }.into(), String::new(), false, "", PAct::ToggleSidebar, &[]);
+        let up = match &self.updater.release {
+            Some(r) => format!("Update TermAI to {}", r.version),
+            None => "Check for updates".to_string(),
+        };
+        add(PGroup::Actions, Icon::Download, up, format!("TermAI {}", crate::update::VERSION), false, "", PAct::Updates, &["update", "upgrade", "version", "release", "new"]);
         // View: both zooms.
         let (zs, fs) = (crate::zoom::pct(self.vault.settings.ui_scale), format!("Now {} px", self.vault.settings.font_size as i32));
         for (icon, text, keys, z) in VIEW_ZOOM {
@@ -3007,6 +3087,7 @@ impl App {
                 }
             }
             PAct::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
+            PAct::Updates => self.open_updates(ctx),
             PAct::Zoom(z) => crate::zoom::request(ctx, z),
             PAct::SwitchPane => {
                 if let Some(s) = sid.and_then(|id| self.session_mut(id)) {
@@ -3268,6 +3349,7 @@ impl Session {
             host_id,
             os_hint,
             is_local,
+            handoff: false,
             handle,
             term: Terminal::new(120, 32, scrollback),
             status: Status::Connecting("Connecting…".into()),
@@ -3333,6 +3415,7 @@ impl eframe::App for App {
         self.apply_glass(&ctx);
         crate::glass::paint_tint(ui.painter(), ctx.content_rect());
         self.poll(&ctx);
+        self.update_tick(&ctx);
         self.host_icon_tick(&ctx);
         self.shortcuts(&ctx);
         self.top_bar(ui);
@@ -3384,6 +3467,14 @@ impl eframe::App for App {
         }
         for s in &self.sessions {
             let _ = s.handle.cmd.send(SessionCmd::Close);
+        }
+        // After everything is saved: restart into the update, or put it in place for next time.
+        if self.updater.relaunch {
+            if let Some(how) = &self.updater.install {
+                crate::update::relaunch(how);
+            }
+        } else if self.vault.settings.update_on_quit && !self.updater.release.as_ref().is_some_and(|r| r.key() == self.vault.settings.update_skip) {
+            self.updater.install_on_quit();
         }
     }
 }
@@ -3645,6 +3736,9 @@ impl App {
     /// Starts the coding agent for this session (if it isn't running already) and opens
     /// its session, so its modes, models and options show up.
     pub fn start_acp(&mut self, sid: u64, agent: &vault::AcpAgent, ctx: &egui::Context) -> Result<(), String> {
+        if let Some(e) = crate::policy::get().agents_blocked() {
+            return Err(e);
+        }
         let pass_keys = self.vault.settings.ai.acp_pass_keys && !self.demo;
         let cross = self.vault.settings.ai.cross_threads;
         let remote = self.sessions.iter().find(|s| s.id == sid).map(|s| !s.is_local).unwrap_or(false);
@@ -4426,6 +4520,8 @@ enum PAct {
     ToggleSidebar,
     Zoom(Zoom),
     SwitchPane,
+    /// Settings › Updates, checking now.
+    Updates,
 }
 
 use crate::zoom::{Target, Zoom};

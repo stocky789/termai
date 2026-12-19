@@ -1009,7 +1009,13 @@ impl App {
             ui.add(style::field(&mut h.os_hint, "ubuntu, debian, alpine, freebsd, windows…").desired_width(full));
             helper(ui, "Helps the AI pick the right commands.", false);
         });
-        style::toggle(ui, &mut h.ai_enabled, "AI assistant in this host's sessions");
+        if crate::policy::get().disable_ai {
+            let mut off = false;
+            ui.add_enabled_ui(false, |ui| style::toggle(ui, &mut off, "AI assistant in this host's sessions"));
+            helper(ui, crate::policy::MANAGED_HINT, false);
+        } else {
+            style::toggle(ui, &mut h.ai_enabled, "AI assistant in this host's sessions");
+        }
         ui.add_space(style::SP_12);
 
         form_section(ui, "Notes");
@@ -1678,6 +1684,7 @@ impl App {
                             "terminal" => self.settings_terminal(ui),
                             "appearance" => self.settings_appearance(ui),
                             "vault" => self.settings_vault(ui),
+                            "updates" => self.settings_updates(ui),
                             _ => settings_keyboard(ui),
                         }
                         ui.add_space(style::SP_32);
@@ -1697,6 +1704,12 @@ impl App {
 
     fn settings_ai(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let policy = crate::policy::get();
+        if policy.disable_ai {
+            section_head(ui, "AI model", "");
+            callout(ui, Tone::Neutral, &format!("AI features are turned off. {}", crate::policy::MANAGED_HINT));
+            return;
+        }
         let testing = self.ai_jobs.values().any(|(_, p)| *p == AiPurpose::Test);
         #[cfg(target_os = "linux")]
         if let Some(rx) = &self.keyring_job {
@@ -1726,19 +1739,26 @@ impl App {
         section_head(ui, "AI model", "Used for chat, the command bar, explanations and the TermAI agent. Any OpenAI-compatible service works.");
         group(ui, "Provider", |ui| {
             let ai = &mut self.vault.settings.ai;
-            ui.add_space(style::SP_12);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for (name, url, model) in PRESETS {
-                    if style::chip(ui, ai.openai_base_url == *url, name).clicked() {
-                        ai.use_service(url, model);
+            let locked = policy.endpoint.is_some();
+            if !locked {
+                ui.add_space(style::SP_12);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (name, url, model) in PRESETS {
+                        if style::chip(ui, ai.openai_base_url == *url, name).clicked() {
+                            ai.use_service(url, model);
+                        }
                     }
+                });
+                ui.add_space(style::SP_12);
+                style::divider(ui);
+            }
+            let desc = if locked { crate::policy::MANAGED_HINT } else { "The service's OpenAI-compatible endpoint." };
+            srow(ui, "Base URL", desc, |ui| match &policy.endpoint {
+                Some(e) => {
+                    ui.label(RichText::new(e).font(style::mono(style::TS_BODY)).color(style::TEXT_PRIMARY));
                 }
-            });
-            ui.add_space(style::SP_12);
-            style::divider(ui);
-            srow(ui, "Base URL", "The service's OpenAI-compatible endpoint.", |ui| {
-                url_editing = ui.add(style::field_mono(&mut ai.openai_base_url, "https://…/v1").desired_width(FIELD_W)).has_focus();
+                None => url_editing = ui.add(style::field_mono(&mut ai.openai_base_url, "https://…/v1").desired_width(FIELD_W)).has_focus(),
             });
         });
         group(ui, "Authentication", |ui| {
@@ -1818,9 +1838,17 @@ impl App {
                 });
             });
         });
-        detect |= self.settings_models(ui);
+        if let Some(model) = &policy.model {
+            group(ui, "Models", |ui| {
+                srow(ui, "Model", crate::policy::MANAGED_HINT, |ui| {
+                    ui.label(RichText::new(model).font(style::mono(style::TS_BODY)).color(style::TEXT_PRIMARY));
+                });
+            });
+        } else {
+            detect |= self.settings_models(ui);
+        }
         // Detect the models once per base URL on its own (when it isn't being typed).
-        let url = self.vault.settings.ai.base_url();
+        let url = policy.base_url(&self.vault.settings.ai);
         if !self.demo
             && !url_editing
             && self.models_fetch.is_none()
@@ -1849,8 +1877,8 @@ impl App {
         let mut filter: String = tmp(&ctx, "model_filter").unwrap_or_default();
         let mut add_text: String = tmp(&ctx, "model_add").unwrap_or_default();
         let ai = &self.vault.settings.ai;
-        let url = ai.base_url();
-        let listed = ai.models_listed();
+        let url = crate::policy::get().base_url(ai);
+        let listed = ai.models_listed(url);
         let error = self.models_error.as_ref().filter(|(u, _)| u == url).map(|(_, e)| e.as_str());
         group(ui, "Models", |ui| {
             srow(ui, "Models to use", "Tick the models you want to switch between in the AI panel's model picker.", |ui| {
@@ -1942,59 +1970,71 @@ impl App {
 
     fn settings_agents(&mut self, ui: &mut egui::Ui) {
         section_head(ui, "Agents", "Agents that speak the Agent Client Protocol (ACP) can work inside your sessions: they run commands and edit files on the server through TermAI, asking you before anything risky.");
-        let ai = &mut self.vault.settings.ai;
-        group(ui, "Engine for Agent mode", |ui| {
-            let mut remove = None;
-            let mut pick = None;
-            if agent_row(ui, ai.agent_engine == "builtin", true, None, "TermAI agent", "Runs commands in your terminal with the model above. You approve each step.", None, &mut || {}) {
-                pick = Some("builtin".to_string());
-            }
-            for (i, a) in ai.acp_agents.iter_mut().enumerate() {
-                style::divider(ui);
-                let sel = ai.agent_engine == a.id;
-                let custom = !["claude-code", "codex", "gemini"].contains(&a.id.as_str());
-                let note = a.note.clone();
-                let name = if a.name.is_empty() { "Custom agent".to_string() } else { a.name.clone() };
-                let mut del = false;
-                let status = crate::agent_detect::status_cached(a);
-                let brand = crate::agent_icons::for_agent(&a.id, &a.name, &a.command);
-                if agent_row(ui, sel, false, brand, &name, &note, Some((&mut a.command, &mut a.name, custom)), &mut || del = true) {
-                    pick = Some(a.id.clone());
+        if crate::policy::get().disable_ai {
+            callout(ui, Tone::Neutral, &format!("AI features are turned off. {}", crate::policy::MANAGED_HINT));
+            return;
+        }
+        // A locked endpoint or model: only TermAI's own agent, which uses it.
+        let locked = crate::policy::get().agents_locked();
+        if locked {
+            callout(ui, Tone::Neutral, &format!("Coding agents are turned off. {}", crate::policy::MANAGED_HINT));
+        }
+        let mut shown = crate::policy::get().effective(&self.vault.settings.ai);
+        let ai = if locked { &mut shown } else { &mut self.vault.settings.ai };
+        ui.add_enabled_ui(!locked, |ui| {
+            group(ui, "Engine for Agent mode", |ui| {
+                let mut remove = None;
+                let mut pick = None;
+                if agent_row(ui, ai.agent_engine == "builtin", true, None, "TermAI agent", "Runs commands in your terminal with the model above. You approve each step.", None, &mut || {}) {
+                    pick = Some("builtin".to_string());
                 }
-                agent_status_line(ui, &status);
-                if del {
-                    remove = Some(i);
-                }
-            }
-            if let Some(p) = pick {
-                ai.agent_engine = p;
-            }
-            if let Some(i) = remove {
-                let id = ai.acp_agents.remove(i).id;
-                if ai.agent_engine == id {
-                    ai.agent_engine = "builtin".into();
-                }
-            }
-            style::divider(ui);
-            ui.add_space(style::SP_8);
-            ui.horizontal(|ui| {
-                if btn(Kind::Secondary, "Add custom agent").icon(Icon::Plus).small().ui(ui).clicked() {
-                    ai.acp_agents.push(vault::AcpAgent { note: "Any program that speaks ACP over stdin/stdout.".into(), ..Default::default() });
-                }
-                if btn(Kind::Ghost, "Restore defaults").icon(Icon::Refresh).small().ui(ui).clicked() {
-                    for d in vault::default_acp_agents() {
-                        match ai.acp_agents.iter_mut().find(|a| a.id == d.id) {
-                            Some(a) => *a = d,
-                            None => ai.acp_agents.push(d),
-                        }
+                for (i, a) in ai.acp_agents.iter_mut().enumerate() {
+                    style::divider(ui);
+                    let sel = ai.agent_engine == a.id;
+                    let custom = !["claude-code", "codex", "gemini"].contains(&a.id.as_str());
+                    let note = a.note.clone();
+                    let name = if a.name.is_empty() { "Custom agent".to_string() } else { a.name.clone() };
+                    let mut del = false;
+                    let status = crate::agent_detect::status_cached(a);
+                    let brand = crate::agent_icons::for_agent(&a.id, &a.name, &a.command);
+                    if agent_row(ui, sel, false, brand, &name, &note, Some((&mut a.command, &mut a.name, custom)), &mut || del = true) {
+                        pick = Some(a.id.clone());
+                    }
+                    agent_status_line(ui, &status);
+                    if del {
+                        remove = Some(i);
                     }
                 }
+                if let Some(p) = pick {
+                    ai.agent_engine = p;
+                }
+                if let Some(i) = remove {
+                    let id = ai.acp_agents.remove(i).id;
+                    if ai.agent_engine == id {
+                        ai.agent_engine = "builtin".into();
+                    }
+                }
+                style::divider(ui);
+                ui.add_space(style::SP_8);
+                ui.horizontal(|ui| {
+                    if btn(Kind::Secondary, "Add custom agent").icon(Icon::Plus).small().ui(ui).clicked() {
+                        ai.acp_agents.push(vault::AcpAgent { note: "Any program that speaks ACP over stdin/stdout.".into(), ..Default::default() });
+                    }
+                    if btn(Kind::Ghost, "Restore defaults").icon(Icon::Refresh).small().ui(ui).clicked() {
+                        for d in vault::default_acp_agents() {
+                            match ai.acp_agents.iter_mut().find(|a| a.id == d.id) {
+                                Some(a) => *a = d,
+                                None => ai.acp_agents.push(d),
+                            }
+                        }
+                    }
+                });
+                ui.add_space(style::SP_8);
             });
-            ui.add_space(style::SP_8);
-        });
-        group(ui, "Credentials", |ui| {
-            srow(ui, "Give agents my saved API key", "Passes it as OPENAI_API_KEY. Leave off to use the agent's own login.", |ui| {
-                style::toggle(ui, &mut ai.acp_pass_keys, "");
+            group(ui, "Credentials", |ui| {
+                srow(ui, "Give agents my saved API key", "Passes it as OPENAI_API_KEY. Leave off to use the agent's own login.", |ui| {
+                    style::toggle(ui, &mut ai.acp_pass_keys, "");
+                });
             });
         });
     }
@@ -2053,6 +2093,8 @@ impl App {
 
     fn settings_terminal(&mut self, ui: &mut egui::Ui) {
         section_head(ui, "Terminal", "How sessions look and behave.");
+        #[cfg(windows)]
+        let mut default_err = None;
         let st = &mut self.vault.settings;
         group(ui, "Text", |ui| {
             srow(ui, "Font size", "Also under Appearance. Ctrl+Alt+= / Ctrl+Alt+- anywhere, or Ctrl+wheel over the terminal.", |ui| {
@@ -2105,7 +2147,32 @@ impl App {
             srow(ui, "Local shell", "The program local terminal tabs start. Your shell profile loads as usual.", |ui| {
                 ui.add(style::field_mono(&mut st.local_shell, if cfg!(windows) { "powershell.exe" } else { "/bin/bash" }).desired_width(FIELD_W));
             });
+            #[cfg(windows)]
+            {
+                style::divider(ui);
+                srow(
+                    ui,
+                    "Default terminal app",
+                    "Console programs Windows starts, like cmd or a .bat file, open in a TermAI tab instead of a console window. Uses the console host of Windows Terminal, which comes with Windows 11.",
+                    |ui| {
+                        let ctx = ui.ctx().clone();
+                        let (mut on, available) =
+                            tmp(&ctx, "default_terminal").unwrap_or_else(|| (crate::handoff::is_default(), crate::handoff::can_be_default()));
+                        if ui.add_enabled_ui(on || available, |ui| style::toggle(ui, &mut on, "")).inner.changed() {
+                            if let Err(e) = crate::handoff::set_default(on) {
+                                default_err = Some(e.to_string());
+                                on = !on;
+                            }
+                        }
+                        set_tmp(&ctx, "default_terminal", Some((on, available)));
+                    },
+                );
+            }
         });
+        #[cfg(windows)]
+        if let Some(e) = default_err {
+            self.toast_error(ui.ctx(), format!("Couldn't change the default terminal: {e}"));
+        }
     }
 
     fn settings_appearance(&mut self, ui: &mut egui::Ui) {
@@ -2265,6 +2332,138 @@ impl App {
     }
 }
 
+impl App {
+    fn settings_updates(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{self, Busy, Light};
+        use crate::update_ui as uu;
+        let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        section_head(ui, "Updates", "");
+        let skip = self.vault.settings.update_skip.clone();
+        let (light, status) = uu::status_text(&self.updater, &skip, self.vault.settings.update_check);
+        let u = &self.updater;
+        let rel = u.release.clone();
+        let can = u.can_install();
+        let busy = u.busy;
+        let (frac, got, total) = u.fraction();
+        let install = u.install.clone();
+        let self_replace = install.as_ref().is_some_and(|i| i.self_replace());
+        let waiting = u.install_when_ready;
+        group(ui, "TermAI", |ui| {
+            srow(ui, "Version", "", |ui| {
+                ui.label(RichText::new(update::VERSION).font(style::mono(style::TS_BODY)).color(style::TEXT_PRIMARY));
+                if update::build() > 0 {
+                    style::tag(ui, &format!("build {}", update::build()), Tone::Neutral);
+                }
+            });
+            style::divider(ui);
+            srow(ui, "Status", "", |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(style::SP_12);
+                    let col = if light == Light::Failed { style::DANGER_FG } else { style::TEXT_PRIMARY };
+                    uu::light_label(ui, light, &status, col);
+                    if busy == Busy::Downloading {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            uu::progress_bar(ui, frac, 220.0);
+                            let t = if total > 0 { format!("{} of {}", uu::size(got), uu::size(total)) } else { uu::size(got) };
+                            ui.label(RichText::new(t).size(style::TS_SMALL).color(style::TEXT_TERTIARY));
+                        });
+                    }
+                    ui.add_space(style::SP_8);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = style::SP_8;
+                        if let Some(r) = &rel {
+                            if !can {
+                                if btn(Kind::Primary, "Download").icon(Icon::ArrowUpRight).ui(ui).clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(r.page()));
+                                }
+                            } else {
+                                let (label, enabled) = match busy {
+                                    Busy::Installing => ("Updating…", false),
+                                    Busy::Downloading if waiting => ("Restarting when done", false),
+                                    Busy::Downloading => ("Restart when done", true),
+                                    _ if light == Light::Failed => ("Try again", true),
+                                    _ => ("Restart & update", true),
+                                };
+                                if btn(Kind::Primary, label).icon(Icon::Refresh).enabled(enabled).ui(ui).clicked() {
+                                    self.updater.update_now();
+                                }
+                                if busy == Busy::Downloading && btn(Kind::Ghost, "Cancel").ui(ui).clicked() {
+                                    self.updater.cancel();
+                                }
+                            }
+                        }
+                        if busy == Busy::No && btn(if rel.is_some() { Kind::Ghost } else { Kind::Secondary }, "Check now").icon(Icon::Refresh).ui(ui).clicked() {
+                            self.updater.check(now, true);
+                        }
+                    });
+                    ui.add_space(style::SP_12);
+                });
+            });
+            style::divider(ui);
+            let path = install.as_ref().and_then(|i| i.path()).map(|p| p.display().to_string()).unwrap_or_default();
+            srow(ui, "Installed as", &path, |ui| {
+                let label = install.as_ref().map(|i| i.label()).unwrap_or("…");
+                ui.label(RichText::new(label).color(style::TEXT_SECONDARY));
+            });
+        });
+        let st = &mut self.vault.settings;
+        let mut quit_on = false;
+        group(ui, "Automatic", |ui| {
+            srow(ui, "Check for updates", "At start and every 6 hours.", |ui| {
+                style::toggle(ui, &mut st.update_check, "");
+            });
+            style::divider(ui);
+            srow(ui, "Download in the background", "So an update installs with one click.", |ui| {
+                ui.add_enabled_ui(can, |ui| style::toggle(ui, &mut st.update_download, ""));
+            });
+            style::divider(ui);
+            srow(ui, "Install when TermAI closes", "The next start runs the new version.", |ui| {
+                let r = ui.add_enabled_ui(self_replace, |ui| style::toggle(ui, &mut st.update_on_quit, "")).inner;
+                quit_on = r.changed() && st.update_on_quit;
+            });
+            if !st.update_skip.is_empty() {
+                style::divider(ui);
+                let v = st.update_skip.split('+').next().unwrap_or("").to_string();
+                srow(ui, "Skipped", "", |ui| {
+                    ui.label(RichText::new(v).font(style::mono(style::TS_BODY)).color(style::TEXT_SECONDARY));
+                    if btn(Kind::Ghost, "Undo").small().ui(ui).clicked() {
+                        st.update_skip.clear();
+                    }
+                });
+            }
+        });
+        if quit_on {
+            self.fetch_for_quit();
+        }
+        if let Some(r) = &rel {
+            let lines = r.note_lines();
+            group(ui, &format!("What's new in {}", r.version), |ui| {
+                ui.add_space(style::SP_12);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (head, t) in lines {
+                    if head {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(t).sb().size(style::TS_SMALL).color(style::TEXT_SECONDARY));
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("•").color(style::ACCENT_FG));
+                            ui.add(egui::Label::new(RichText::new(t).color(style::TEXT_PRIMARY)).wrap());
+                        });
+                    }
+                }
+                ui.add_space(style::SP_8);
+                if ui.link(RichText::new("Release page ↗").size(style::TS_SMALL)).clicked() {
+                    ctx.open_url(egui::OpenUrl::new_tab(r.page()));
+                }
+                ui.add_space(style::SP_12);
+            });
+        }
+    }
+}
+
 // ---------- Settings pieces ----------
 
 /// Settings sections: icon, title, key (SE-1).
@@ -2275,6 +2474,7 @@ const SECTIONS: &[(Icon, &str, &str)] = &[
     (Icon::Terminal, "Terminal", "terminal"),
     (Icon::Palette, "Appearance", "appearance"),
     (Icon::Vault, "Vault & data", "vault"),
+    (Icon::Download, "Updates", "updates"),
     (Icon::Lightning, "Keyboard", "keyboard"),
 ];
 

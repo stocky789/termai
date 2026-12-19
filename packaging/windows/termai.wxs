@@ -1,0 +1,261 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The TermAI MSI (WiX Toolset v6). Build it with packaging/windows/build-msi.ps1, which passes:
+
+    Version            from Cargo.toml
+    Publisher          [package.metadata.termai] publisher
+    ExeSource          the termai.exe to package
+    RepoDir            the repository root (LICENSE, font and icon licenses)
+    AssetsDir          banner.bmp, dialog.bmp, termai.ico and License.rtf from msi-assets
+    SoftwareRendering  1 to offer the Mesa llvmpipe option (x64 only), else 0
+    MesaDir            the folder with opengl32.dll and libgallium_wgl.dll (when SoftwareRendering = 1)
+
+  Public properties (msiexec PROPERTY=value) are listed in README.md. Options are features, so
+  their state survives upgrades and can be changed with Modify in Installed apps.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Never change the UpgradeCode: it is how new versions find and replace old ones. -->
+  <Package Name="TermAI" Manufacturer="$(var.Publisher)" Version="$(var.Version)"
+           UpgradeCode="{1E112CA7-211D-4DBD-8B5A-7BB9D3CEEC02}" Scope="perUserOrMachine"
+           Language="1033" InstallerVersion="500">
+    <SummaryInformation Description="TermAI $(var.Version) installer" />
+
+    <!-- Releases may rebuild the same version, so a same-version package replaces the old one. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of TermAI is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="TermAI.ico" SourceFile="$(var.AssetsDir)\termai.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TermAI.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/stocky789/termai" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/stocky789/termai/issues" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/stocky789/termai/releases" />
+
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.AssetsDir)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.AssetsDir)\dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.AssetsDir)\License.rtf" />
+    <UIRef Id="TermAI_UI" />
+
+    <!-- Options. "1" turns one on; anything else (0 or empty) turns it off. -->
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="ADDTOPATH" Value="1" Secure="yes" />
+    <Property Id="CONTEXTMENU" Value="1" Secure="yes" />
+    <Property Id="SSHPROTOCOL" Value="1" Secure="yes" />
+    <Property Id="DEFAULT_TERMINAL" Secure="yes" />
+    <Property Id="SOFTWARE_RENDERING" Secure="yes" />
+    <Property Id="ENABLE_SSH_AGENT" Secure="yes" />
+    <Property Id="PURGEDATA" Secure="yes" />
+    <Property Id="DISABLE_AI" Secure="yes" />
+    <Property Id="AI_ENDPOINT" Secure="yes" />
+    <Property Id="AI_MODEL" Secure="yes" />
+
+    <!-- Policies set by an earlier install are kept by upgrades unless they are passed again. -->
+    <Property Id="SAVED_DISABLE_AI">
+      <RegistrySearch Root="HKLM" Key="Software\TermAI\Installer" Name="DisableAI" Type="raw" />
+    </Property>
+    <Property Id="SAVED_AI_ENDPOINT">
+      <RegistrySearch Root="HKLM" Key="Software\TermAI\Installer" Name="AIEndpoint" Type="raw" />
+    </Property>
+    <Property Id="SAVED_AI_MODEL">
+      <RegistrySearch Root="HKLM" Key="Software\TermAI\Installer" Name="AIModel" Type="raw" />
+    </Property>
+    <SetProperty Id="DISABLE_AI" Value="1" After="AppSearch" Sequence="first" Condition="NOT DISABLE_AI AND SAVED_DISABLE_AI = &quot;#1&quot;" />
+    <SetProperty Id="AI_ENDPOINT" Value="[SAVED_AI_ENDPOINT]" After="AppSearch" Sequence="first" Condition="NOT AI_ENDPOINT AND SAVED_AI_ENDPOINT" />
+    <SetProperty Id="AI_MODEL" Value="[SAVED_AI_MODEL]" After="AppSearch" Sequence="first" Condition="NOT AI_MODEL AND SAVED_AI_MODEL" />
+
+    <!-- Per-user installs land in %LOCALAPPDATA%\Programs\TermAI, per-machine ones in Program Files. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLDIR" Name="TermAI">
+        <Directory Id="LicensesDir" Name="licenses" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="TermAI" AllowAbsent="no" Display="hidden">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="Policies" />
+    </Feature>
+
+    <!-- Optional features: off (level 1000) unless their property is "1". -->
+    <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="1000">
+      <Level Value="1" Condition="DESKTOPSHORTCUT = &quot;1&quot;" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+    <Feature Id="AddToPath" Title="Add to PATH" Level="1000">
+      <Level Value="1" Condition="ADDTOPATH = &quot;1&quot;" />
+      <ComponentRef Id="AddToPathMachine" />
+      <ComponentRef Id="AddToPathUser" />
+    </Feature>
+    <Feature Id="ContextMenu" Title="Open TermAI here" Level="1000">
+      <Level Value="1" Condition="CONTEXTMENU = &quot;1&quot;" />
+      <ComponentRef Id="ContextMenu" />
+    </Feature>
+    <Feature Id="SshProtocol" Title="ssh:// links" Level="1000">
+      <Level Value="1" Condition="SSHPROTOCOL = &quot;1&quot;" />
+      <ComponentRef Id="SshProtocol" />
+    </Feature>
+    <Feature Id="DefaultTerminal" Title="Default terminal" Level="1000">
+      <Level Value="1" Condition="DEFAULT_TERMINAL = &quot;1&quot;" />
+      <ComponentRef Id="TerminalHandoff" />
+    </Feature>
+<?if $(var.SoftwareRendering) = 1 ?>
+    <Feature Id="SoftwareRendering" Title="Software rendering" Level="1000">
+      <Level Value="1" Condition="SOFTWARE_RENDERING = &quot;1&quot;" />
+      <ComponentGroupRef Id="Mesa" />
+    </Feature>
+<?endif?>
+
+    <!-- Run termai.exe as the installing user (not as SYSTEM) so it acts on that user's settings.
+         Setting the default terminal fails without Windows Terminal (TermAI borrows its
+         OpenConsole); that must not fail the install. -->
+    <CustomAction Id="SetDefaultTerminal" FileRef="TermAIExe" ExeCommand="--set-default-terminal" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="UnsetDefaultTerminal" FileRef="TermAIExe" ExeCommand="--unset-default-terminal" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="PurgeData" FileRef="TermAIExe" ExeCommand="--purge-data" Execute="deferred" Impersonate="yes" Return="ignore" />
+
+    <!-- Windows' OpenSSH Authentication Agent: automatic start, started now. Ignored if it isn't installed. -->
+    <SetProperty Id="EnableSshAgent" Value="&quot;[System64Folder]sc.exe&quot; config ssh-agent start= auto" Before="EnableSshAgent" Sequence="execute" />
+    <CustomAction Id="EnableSshAgent" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <SetProperty Id="StartSshAgent" Value="&quot;[System64Folder]sc.exe&quot; start ssh-agent" Before="StartSshAgent" Sequence="execute" />
+    <CustomAction Id="StartSshAgent" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!-- On removing the feature, and on every real uninstall: the default may have been set
+           from TermAI's settings. Only the uninstalling user's setting can be put back here; any
+           copy of TermAI that starts later puts it back when the class is gone (repair_default). -->
+      <Custom Action="UnsetDefaultTerminal" Before="RemoveFiles" Condition="((&amp;DefaultTerminal = 2) AND (!DefaultTerminal = 3)) OR (REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE)" />
+      <!-- Only on a real uninstall: an upgrade also removes the old version, but must keep the data. -->
+      <Custom Action="PurgeData" After="UnsetDefaultTerminal" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PURGEDATA = &quot;1&quot;" />
+      <Custom Action="SetDefaultTerminal" After="WriteRegistryValues" Condition="&amp;DefaultTerminal = 3" />
+      <Custom Action="EnableSshAgent" After="StartServices" Condition="ENABLE_SSH_AGENT = &quot;1&quot; AND ALLUSERS = 1 AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="StartSshAgent" After="EnableSshAgent" Condition="ENABLE_SSH_AGENT = &quot;1&quot; AND ALLUSERS = 1 AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+    </InstallExecuteSequence>
+
+    <!-- "Launch TermAI" on the finish page. -->
+    <Property Id="WixShellExecTarget" Value="[#TermAIExe]" />
+    <CustomAction Id="LaunchTermAI" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLDIR">
+      <Component>
+        <File Id="TermAIExe" Source="$(var.ExeSource)" Name="termai.exe" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="LicenseTxt" Source="$(var.RepoDir)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Directory="LicensesDir">
+        <File Id="InterOfl" Source="$(var.RepoDir)\assets\fonts\Inter-OFL.txt" KeyPath="yes" />
+      </Component>
+      <Component Directory="LicensesDir">
+        <File Id="JetBrainsMonoOfl" Source="$(var.RepoDir)\assets\fonts\JetBrainsMono-OFL.txt" KeyPath="yes" />
+      </Component>
+      <Component Directory="LicensesDir">
+        <File Id="AgentIconsLicense" Source="$(var.RepoDir)\assets\agent_icons\LICENSE.txt" Name="agent-icons-LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- The AppUserModelID matches the one termai.exe sets, so pinned and running icons group together. -->
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+      <Shortcut Id="StartMenuShortcut" Name="TermAI" Description="SSH client and terminal with built-in AI help" Target="[INSTALLDIR]termai.exe">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="TermAI.TermAI" />
+      </Shortcut>
+      <RegistryValue Root="HKMU" Key="Software\TermAI\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut" Directory="DesktopFolder">
+      <Shortcut Id="DesktopShortcut" Name="TermAI" Description="SSH client and terminal with built-in AI help" Target="[INSTALLDIR]termai.exe">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="TermAI.TermAI" />
+      </Shortcut>
+      <RegistryValue Root="HKMU" Key="Software\TermAI\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- The system PATH for everyone installs, the user's PATH for per-user ones. -->
+    <Component Id="AddToPathMachine" Directory="INSTALLDIR" Condition="ALLUSERS = 1">
+      <Environment Id="PathMachine" Name="PATH" Value="[INSTALLDIR]" Part="last" Action="set" System="yes" />
+      <RegistryValue Root="HKMU" Key="Software\TermAI\Installer" Name="AddToPathMachine" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="AddToPathUser" Directory="INSTALLDIR" Condition="NOT (ALLUSERS = 1)">
+      <Environment Id="PathUser" Name="PATH" Value="[INSTALLDIR]" Part="last" Action="set" System="no" />
+      <RegistryValue Root="HKMU" Key="Software\TermAI\Installer" Name="AddToPathUser" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- Explorer: right-click a folder, or the empty space inside one. -->
+    <Component Id="ContextMenu" Directory="INSTALLDIR">
+      <RegistryKey Root="HKMU" Key="Software\Classes\Directory\shell\TermAI">
+        <RegistryValue Type="string" Value="Open TermAI here" KeyPath="yes" />
+        <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]termai.exe,0" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[INSTALLDIR]termai.exe&quot; --cwd &quot;%1&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKMU" Key="Software\Classes\Directory\Background\shell\TermAI">
+        <RegistryValue Type="string" Value="Open TermAI here" />
+        <RegistryValue Name="Icon" Type="string" Value="[INSTALLDIR]termai.exe,0" />
+        <RegistryValue Key="command" Type="string" Value="&quot;[INSTALLDIR]termai.exe&quot; --cwd &quot;%V&quot;" />
+      </RegistryKey>
+    </Component>
+
+    <!-- ssh:// links: the ssh scheme itself, plus a ProgID and capabilities so TermAI is listed in
+         Settings > Default apps next to other SSH clients. -->
+    <Component Id="SshProtocol" Directory="INSTALLDIR">
+      <RegistryKey Root="HKMU" Key="Software\Classes\ssh">
+        <RegistryValue Type="string" Value="URL:SSH Protocol" KeyPath="yes" />
+        <RegistryValue Name="URL Protocol" Type="string" Value="" />
+        <RegistryValue Key="DefaultIcon" Type="string" Value="[INSTALLDIR]termai.exe,0" />
+        <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLDIR]termai.exe&quot; &quot;%1&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKMU" Key="Software\Classes\TermAI.ssh">
+        <RegistryValue Type="string" Value="URL:SSH Protocol" />
+        <RegistryValue Name="URL Protocol" Type="string" Value="" />
+        <RegistryValue Key="DefaultIcon" Type="string" Value="[INSTALLDIR]termai.exe,0" />
+        <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLDIR]termai.exe&quot; &quot;%1&quot;" />
+      </RegistryKey>
+      <RegistryKey Root="HKMU" Key="Software\TermAI\Capabilities">
+        <RegistryValue Name="ApplicationName" Type="string" Value="TermAI" />
+        <RegistryValue Name="ApplicationDescription" Type="string" Value="SSH client and terminal with built-in AI help" />
+        <RegistryValue Key="URLAssociations" Name="ssh" Type="string" Value="TermAI.ssh" />
+      </RegistryKey>
+      <RegistryValue Root="HKMU" Key="Software\RegisteredApplications" Name="TermAI" Type="string" Value="Software\TermAI\Capabilities" />
+    </Component>
+
+    <!-- The ITerminalHandoff COM server Windows starts when TermAI is the default terminal app.
+         COM adds -Embedding to the command line itself. -->
+    <Component Id="TerminalHandoff" Directory="INSTALLDIR">
+      <RegistryKey Root="HKMU" Key="Software\Classes\CLSID\{6E1C7D2B-3F4A-4B8E-9C1D-7A5E2F8B0C41}">
+        <RegistryValue Type="string" Value="TermAI terminal handoff" KeyPath="yes" />
+        <RegistryValue Key="LocalServer32" Type="string" Value="&quot;[INSTALLDIR]termai.exe&quot;" />
+      </RegistryKey>
+    </Component>
+
+    <!-- Machine policies, read by TermAI from HKLM\Software\Policies\TermAI. Everyone installs only.
+         The copies under Software\TermAI\Installer let upgrades keep them. -->
+    <ComponentGroup Id="Policies" Directory="INSTALLDIR">
+      <Component Id="PolicyDisableAI" Condition="ALLUSERS = 1 AND DISABLE_AI = &quot;1&quot;">
+        <RegistryValue Root="HKLM" Key="Software\Policies\TermAI" Name="DisableAI" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\TermAI\Installer" Name="DisableAI" Type="integer" Value="1" />
+      </Component>
+      <Component Id="PolicyAIEndpoint" Condition="ALLUSERS = 1 AND AI_ENDPOINT">
+        <RegistryValue Root="HKLM" Key="Software\Policies\TermAI" Name="AIEndpoint" Type="string" Value="[AI_ENDPOINT]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\TermAI\Installer" Name="AIEndpoint" Type="string" Value="[AI_ENDPOINT]" />
+      </Component>
+      <Component Id="PolicyAIModel" Condition="ALLUSERS = 1 AND AI_MODEL">
+        <RegistryValue Root="HKLM" Key="Software\Policies\TermAI" Name="AIModel" Type="string" Value="[AI_MODEL]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\TermAI\Installer" Name="AIModel" Type="string" Value="[AI_MODEL]" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+<?if $(var.SoftwareRendering) = 1 ?>
+  <!-- Mesa's llvmpipe OpenGL, loaded instead of the system opengl32.dll because it sits next to termai.exe. -->
+  <Fragment>
+    <ComponentGroup Id="Mesa" Directory="INSTALLDIR">
+      <Component>
+        <File Id="MesaOpenGL32" Source="$(var.MesaDir)\opengl32.dll" KeyPath="yes" />
+      </Component>
+      <Component>
+        <File Id="MesaGalliumWgl" Source="$(var.MesaDir)\libgallium_wgl.dll" KeyPath="yes" />
+      </Component>
+      <Component Directory="LicensesDir">
+        <File Id="MesaLicense" Source="$(sys.SOURCEFILEDIR)licenses\mesa-LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+<?endif?>
+</Wix>

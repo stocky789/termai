@@ -272,7 +272,7 @@ pub fn blocks_pending(s: &Session, host_blocks: Option<bool>) -> bool {
 /// Blocks ⇄ classic terminal (also Ctrl+Shift+B). Blocks without the hooks types them
 /// in first; Terminal only changes the view. Right-click: the host's setting.
 fn blocks_indicator(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, acts: &mut Vec<TAct>) {
-    if s.status != Status::Connected {
+    if s.status != Status::Connected || s.handoff {
         return;
     }
     // Right to left: the options chevron, then the switch.
@@ -1375,6 +1375,9 @@ impl App {
     /// without the hooks types them in.
     pub(crate) fn toggle_blocks(&mut self, ctx: &egui::Context, id: u64, now: f64) {
         let Some(s) = self.session_mut(id) else { return };
+        if s.handoff {
+            return;
+        }
         if blocks_shown(s) {
             // The plain terminal is a Shell-mode view: the AI bar goes with it (only
             // the AI's own work — a running agent, an approval, a password — still shows).
@@ -1397,6 +1400,10 @@ impl App {
     /// PowerShell still gets the POSIX line).
     fn enable_blocks(&mut self, id: u64, now: f64, nested: bool) {
         let Some(s) = self.session_mut(id) else { return };
+        // A handed-over console program (cmd, a .bat, …) takes no shell hooks.
+        if s.handoff {
+            return;
+        }
         let (_, col) = s.term.parser.screen().cursor_position();
         let line = if !nested && (s.term.shell.as_deref() == Some("pwsh") || (s.is_local && cfg!(windows))) {
             // A local PowerShell started with its own arguments: load the hooks file,

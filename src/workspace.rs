@@ -151,9 +151,10 @@ impl App {
         };
         let theme = term::theme_by_name(&theme_name);
         let snippets: Vec<(String, String)> = self.vault.snippets.iter().map(|s| (s.label.clone(), s.script.clone())).collect();
-        let engine = self.vault.settings.ai.agent_engine.clone();
-        let engine_name = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).map(|a| a.name.clone()).unwrap_or_else(|| "TermAI".to_string());
-        let ai_settings = self.vault.settings.ai.clone();
+        // Shown as the organization's policy enforces them (never saved that way).
+        let ai_settings = crate::policy::get().effective(&self.vault.settings.ai);
+        let engine = ai_settings.agent_engine.clone();
+        let engine_name = ai_settings.acp_agents.iter().find(|a| a.id == engine).map(|a| a.name.clone()).unwrap_or_else(|| "TermAI".to_string());
         let mut acts: Vec<Act> = vec![];
         // Which pane gets the keyboard this frame (focus.rs).
         let overlay = self.overlay_open(&ctx);
@@ -330,6 +331,16 @@ impl App {
     /// Saves the model picker's choice: the harness and its model. Returns the coding
     /// agent picked (None for TermAI's own, which is fully set here).
     fn remember_model(&mut self, engine: &str, model: &str, ctx: &egui::Context) -> Option<crate::vault::AcpAgent> {
+        // Under a policy the saved choices stay the person's own; the policy's apply per request.
+        let policy = crate::policy::get();
+        if policy.agents_locked() {
+            if engine == "builtin" && policy.model.is_none() {
+                self.vault.settings.ai.set_model(model.to_string());
+                self.mark_dirty(ctx);
+                self.toast(ctx, format!("Model: {model}"));
+            }
+            return None;
+        }
         self.vault.settings.ai.agent_engine = engine.to_string();
         if engine == "builtin" {
             self.vault.settings.ai.set_model(model.to_string());
@@ -353,9 +364,11 @@ impl App {
                 self.page = crate::app::Page::Settings;
             }
             Act::SetModel(m) => {
-                self.vault.settings.ai.set_model(m.clone());
-                self.mark_dirty(ctx);
-                self.toast(ctx, format!("Model: {m}"));
+                if crate::policy::get().model.is_none() {
+                    self.vault.settings.ai.set_model(m.clone());
+                    self.mark_dirty(ctx);
+                    self.toast(ctx, format!("Model: {m}"));
+                }
             }
             Act::ManageModels => {
                 self.active = Active::Vault;

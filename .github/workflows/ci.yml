@@ -75,6 +75,16 @@ jobs:
       - run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
+      - name: Cache the Mesa download
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: target/msi-cache
+          key: mesa-${{ hashFiles('packaging/windows/build-msi.ps1') }}
+      - name: Package Windows MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/build-msi.ps1 -Arch x64
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |

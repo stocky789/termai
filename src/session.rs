@@ -377,8 +377,9 @@ pub fn start_ssh(p: ConnectParams, ctx: egui::Context) -> SessionHandle {
     SessionHandle { cmd: cmd_tx, events: ev_rx, ssh: shared, remote_forwards }
 }
 
-/// A local shell (PowerShell on Windows, $SHELL elsewhere) through the system's pseudo-terminal.
-pub fn start_local(shell: &str, cols: u16, rows: u16, ctx: egui::Context) -> SessionHandle {
+/// A local shell (PowerShell on Windows, $SHELL elsewhere) through the system's pseudo-terminal,
+/// started in `cwd` (the home folder when None).
+pub fn start_local(shell: &str, cwd: Option<&std::path::Path>, cols: u16, rows: u16, ctx: egui::Context) -> SessionHandle {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCmd>();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel();
@@ -424,7 +425,9 @@ pub fn start_local(shell: &str, cols: u16, rows: u16, ctx: egui::Context) -> Ses
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    if let Some(home) = directories::UserDirs::new() {
+    if let Some(dir) = cwd {
+        cmd.cwd(dir);
+    } else if let Some(home) = directories::UserDirs::new() {
         cmd.cwd(home.home_dir());
     }
     cmd.env("TERM", "xterm-256color");
@@ -612,7 +615,7 @@ mod tests {
     use super::*;
     #[test]
     fn missing_shell_is_reported() {
-        let h = start_local("no-such-shell-xyz", 80, 24, egui::Context::default());
+        let h = start_local("no-such-shell-xyz", None, 80, 24, egui::Context::default());
         match h.events.recv_timeout(Duration::from_secs(2)) {
             Ok(SessionEvent::Closed(m)) => assert_eq!(m, "File not found: no-such-shell-xyz"),
             _ => panic!("expected a File not found message"),
@@ -623,7 +626,7 @@ mod tests {
     fn local_shell_runs_and_prints() {
         let ctx = egui::Context::default();
         let shell = if cfg!(windows) { "cmd.exe /q /k echo TERMAI_OK" } else { "sh -c 'echo TERMAI_OK; sleep 1'" };
-        let h = start_local(shell, 80, 24, ctx);
+        let h = start_local(shell, None, 80, 24, ctx);
         let mut seen = String::new();
         let mut term = crate::term::Terminal::new(80, 24, 100);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -646,20 +649,42 @@ pub const KEEPALIVE_MAX_UNANSWERED: usize = 0;
 /// Rounds of keyboard-interactive questions before giving up.
 pub const KBD_INTERACTIVE_MAX_ROUNDS: usize = 5;
 
-/// Whether an ssh-agent is reachable (unix: `SSH_AUTH_SOCK` names an existing socket).
+/// Whether an ssh-agent is reachable (unix: `SSH_AUTH_SOCK` names an existing socket;
+/// Windows: the named pipe `agent_pipe` names exists).
 pub fn agent_available() -> bool {
     #[cfg(unix)]
     {
         std::env::var_os("SSH_AUTH_SOCK").is_some_and(|p| !p.is_empty() && std::path::Path::new(&p).exists())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let pipe = agent_pipe();
+        // agent_pipe matches the prefix in any case; it's ASCII, so its length is a char boundary.
+        let Some(name) = pipe.get(PIPE_PREFIX.len()..) else { return false };
+        // Listing the pipes doesn't connect to (and use up) one of the agent's instances.
+        std::fs::read_dir(PIPE_PREFIX).is_ok_and(|mut d| d.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
 }
 
+#[cfg(windows)]
+const PIPE_PREFIX: &str = r"\\.\pipe\";
+
+/// The agent's named pipe: `SSH_AUTH_SOCK` when it names a pipe, else the Windows
+/// OpenSSH agent's `\\.\pipe\openssh-ssh-agent`.
+#[cfg(windows)]
+fn agent_pipe() -> String {
+    std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .filter(|p| p.len() > PIPE_PREFIX.len() && p.get(..PIPE_PREFIX.len()).is_some_and(|s| s.eq_ignore_ascii_case(PIPE_PREFIX)))
+        .unwrap_or_else(|| format!("{PIPE_PREFIX}openssh-ssh-agent"))
+}
+
 /// Agent keys offered per login; it keeps the server's default `MaxAuthTries = 6` free for one password try.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 const AGENT_MAX_KEYS: usize = 5;
 
 /// Logs in with a key the person's ssh-agent holds. False when there is no agent or
@@ -672,7 +697,16 @@ async fn agent_auth(handle: &mut client::Handle<SshClient>, user: &str) -> bool 
             Err(_) => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // A busy pipe is retried by russh; give up rather than stall the login.
+        let connect = russh::keys::agent::client::AgentClient::connect_named_pipe(agent_pipe());
+        match tokio::time::timeout(std::time::Duration::from_secs(3), connect).await {
+            Ok(Ok(agent)) => agent_try_keys(handle, user, agent).await,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (handle, user);
         false
@@ -680,7 +714,7 @@ async fn agent_auth(handle: &mut client::Handle<SshClient>, user: &str) -> bool 
 }
 
 /// Offers the agent's first plain public keys (certificates are skipped) to the server.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 async fn agent_try_keys<S>(
     handle: &mut client::Handle<SshClient>,
     user: &str,
@@ -704,7 +738,7 @@ where
     false
 }
 
-/// Compile-time check (the agent path only runs on unix): the login future can be spawned.
+/// Compile-time check (for every agent stream): the login future can be spawned.
 #[cfg(test)]
 #[allow(dead_code)]
 fn agent_future_is_send(
