@@ -1,0 +1,100 @@
+# GitLab runs the checks only. Releases are built and published by GitHub
+# (.github/workflows/release.yml), so nothing here produces artifacts.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # A branch with an open merge request gets the merge request pipeline, not a second one.
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "dev"
+
+stages:
+  - check
+  - test
+  - build
+
+variables:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+# Keep the image in step with rust-toolchain.toml.
+.linux:
+  image: rust:1.95.0
+  tags: [linux, docker]
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+    - cargo --version
+  cache:
+    key:
+      prefix: $CI_JOB_NAME
+      files: [Cargo.lock]
+    paths:
+      - .cargo-home/registry/index
+      - .cargo-home/registry/cache
+      - target
+
+# The Windows runner uses its own installed Rust and keeps target/ between jobs.
+.windows:
+  tags: [windows]
+  variables:
+    GIT_CLEAN_FLAGS: -ffdx -e target/
+  before_script:
+    - if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "Rust is not installed on this runner. Install rustup (https://rustup.rs) and the Visual Studio C++ build tools." }
+    - cargo --version
+
+# The changelog, Cargo.toml and Cargo.lock must agree on the version.
+changelog:
+  stage: check
+  image: rust:1.95.0
+  tags: [linux, docker]
+  script:
+    - bash ci/version.sh check
+
+# Only dev is merged into main; everything else goes to dev first.
+branch-policy:
+  stage: check
+  image: rust:1.95.0
+  tags: [linux, docker]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
+  script:
+    - |
+      if [ "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" != "dev" ]; then
+        echo "Merge requests into main must come from dev. Target dev instead."
+        exit 1
+      fi
+
+clippy:
+  extends: .linux
+  stage: check
+  script:
+    - rustup component add clippy
+    - cargo clippy --locked --all-targets -- -D warnings
+
+test:linux:
+  extends: .linux
+  stage: test
+  script:
+    - cargo test --locked
+
+test:windows:
+  extends: .windows
+  stage: test
+  script:
+    - cargo test --locked
+
+build:linux:
+  extends: .linux
+  stage: build
+  script:
+    - cargo build --release --locked
+
+build:windows:
+  extends: .windows
+  stage: build
+  script:
+    - cargo build --release --locked

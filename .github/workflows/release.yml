@@ -1,0 +1,110 @@
+# Publishes a release when main gains a changelog version that has no tag yet.
+# The tag and the GitHub release are created last, after the build and tests pass.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  plan:
+    if: github.repository == 'stocky789/termai'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - run: bash ci/version.sh check
+      - id: plan
+        run: |
+          version=$(bash ci/version.sh version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
+            echo "v$version is already released; nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          newest=$(git tag -l 'v[0-9]*' | sed 's/^v//' | sort -V | tail -n 1)
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+            echo "::error::The changelog version $version is lower than the newest released version $newest."
+            exit 1
+          fi
+          echo "Releasing v$version."
+          echo "release=true" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "termai-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory -Force "dist/$name/licenses" | Out-Null
+          Copy-Item target/release/termai.exe, LICENSE "dist/$name/"
+          Copy-Item assets/fonts/Inter-OFL.txt, assets/fonts/JetBrainsMono-OFL.txt "dist/$name/licenses/"
+          Copy-Item assets/agent_icons/LICENSE.txt "dist/$name/licenses/agent-icons-LICENSE.txt"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii -NoNewline "dist/$name.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the tag and the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash ci/version.sh notes "$VERSION" > notes.md
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "TermAI v$VERSION" --notes-file notes.md
+      # A tag made by a workflow does not start the mirror workflow, so send it here.
+      - name: Push the tag to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          git fetch --quiet origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          git push "https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git" "refs/tags/v$VERSION"

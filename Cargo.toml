@@ -1,6 +1,6 @@
 [package]
 name = "termai"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "TermAI - an open-source SSH client and terminal with built-in AI help"
 license = "GPL-3.0-or-later"
@@ -70,3 +70,11 @@ raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
+
+# `cargo clippy -- -D warnings` runs in CI. These style lints are switched off on purpose.
+[lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+field_reassign_with_default = "allow"
+items_after_test_module = "allow"
+wrong_self_convention = "allow"

@@ -131,7 +131,7 @@ impl Secret {
     }
     /// Moves the value out, leaving an empty buffer.
     pub fn take(&mut self) -> Secret {
-        std::mem::replace(self, Secret::new())
+        std::mem::take(self)
     }
     pub fn clear(&mut self) {
         wipe(&mut self.0);

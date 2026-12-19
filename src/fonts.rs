@@ -145,7 +145,7 @@ fn scan() -> Vec<Family> {
         }
     }
     let mut out: Vec<Family> = map.into_values().filter(|f| !f.faces.is_empty() && !f.name.starts_with('.')).collect();
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

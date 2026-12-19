@@ -714,7 +714,7 @@ pub fn fuzzy(pat: &str, cand: &str) -> Option<(i32, Vec<usize>, bool)> {
     }
     // Scattered letters aren't a match: at most about one run per two typed characters.
     let runs = 1 + hl.windows(2).filter(|w| w[1] != w[0] + 1).count();
-    if runs > (p.len() + 1) / 2 + 1 {
+    if runs > p.len().div_ceil(2) + 1 {
         return None;
     }
     let mut s = 300 + case(&hl);
@@ -840,7 +840,7 @@ pub fn normalize(p: &str) -> String {
     let (root, rest) = if let Some(r) = p.strip_prefix("//") {
         ("//".to_string(), r.to_string())
     } else if is_drive_path(&p) {
-        (format!("{}/", &p[..2].to_ascii_uppercase()), p[2..].to_string())
+        (format!("{}/", p[..2].to_ascii_uppercase()), p[2..].to_string())
     } else if let Some(r) = p.strip_prefix('/') {
         ("/".to_string(), r.to_string())
     } else {

@@ -566,11 +566,10 @@ impl App {
             return;
         }
         let done = c.after_typed(kind, username.clone(), now);
-        if done {
-            if finish_card(ctx, s, Finish::Entered { kind, username }, now) {
+        if done
+            && finish_card(ctx, s, Finish::Entered { kind, username }, now) {
                 self.agent_continue(sid, ctx);
             }
-        }
         match saved_ok {
             Some(Ok(())) => self.toast_success(ctx, "Saved in your system keychain"),
             Some(Err(e)) => self.toast_error(ctx, format!("Couldn't save it in the system keychain: {e}")),

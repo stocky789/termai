@@ -900,7 +900,7 @@ mod migrate_tests {
     #[test]
     fn open_rejects_a_tampered_or_unprefixed_value() {
         let sealed = seal(PEM).unwrap();
-        let mut raw = data_encoding::BASE64.decode(sealed["v1:".len()..].as_bytes()).unwrap();
+        let mut raw = data_encoding::BASE64.decode(&sealed.as_bytes()["v1:".len()..]).unwrap();
         raw[20] ^= 1;
         let tampered = format!("v1:{}", data_encoding::BASE64.encode(&raw));
         assert_eq!(open(&tampered).unwrap_err(), "Can't decrypt: the vault key in the system keychain doesn't match.");

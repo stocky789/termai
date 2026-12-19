@@ -844,11 +844,10 @@ impl App {
             return;
         }
         // The default pair is what style::apply installed at start-up.
-        if self.fonts_applied.is_some() || want != Default::default() {
-            if !style::set_fonts(ctx, &want.0, &want.1) {
+        if (self.fonts_applied.is_some() || want != Default::default())
+            && !style::set_fonts(ctx, &want.0, &want.1) {
                 self.toast(ctx, "Could not load the chosen font; using the built-in one");
             }
-        }
         self.fonts_applied = Some(want);
     }
 
@@ -3372,6 +3371,7 @@ pub fn agent_models(ctl: &crate::acp::Controls) -> (Vec<crate::acp::Choice>, Str
 }
 
 /// The agent's own modes, the current one and the option id when they come as a config option.
+#[allow(dead_code)]
 pub fn agent_modes(ctl: &crate::acp::Controls) -> (Vec<crate::acp::Choice>, String, Option<String>) {
     if !ctl.modes.is_empty() {
         return (ctl.modes.clone(), ctl.mode.clone(), None);

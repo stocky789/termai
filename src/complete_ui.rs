@@ -290,21 +290,20 @@ pub fn crumbs(ui: &mut egui::Ui, s: &Session, max_w: f32) -> Option<String> {
     let home = s.term.view.comp.home(s.is_local);
     let norm = cwd.replace('\\', "/");
     let mut segs: Vec<(String, String)> = vec![];
-    let rest: String;
-    match home.as_deref().map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty() && (norm == *h || norm.starts_with(&format!("{h}/")))) {
+    let rest: String = match home.as_deref().map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty() && (norm == *h || norm.starts_with(&format!("{h}/")))) {
         Some(h) => {
             segs.push(("~".into(), h.to_string()));
-            rest = norm[h.len()..].to_string();
+            norm[h.len()..].to_string()
         }
         None if norm.as_bytes().get(1) == Some(&b':') => {
             segs.push((norm[..2].to_string(), format!("{}/", &norm[..2])));
-            rest = norm[2..].to_string();
+            norm[2..].to_string()
         }
         None => {
             segs.push(("/".into(), "/".into()));
-            rest = norm.clone();
+            norm.clone()
         }
-    }
+    };
     let mut acc = segs[0].1.trim_end_matches('/').to_string();
     for part in rest.split('/').filter(|p| !p.is_empty()) {
         acc = format!("{acc}/{part}");

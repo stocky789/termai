@@ -644,7 +644,7 @@ impl Store {
         };
         let mut s = Self { dir: Some(dir), list, error: None };
         s.list.retain(|m| valid_id(&m.id));
-        s.list.sort_by(|a, b| b.updated.cmp(&a.updated));
+        s.list.sort_by_key(|m| std::cmp::Reverse(m.updated));
         s
     }
 
@@ -698,7 +698,7 @@ impl Store {
         }
         self.list.retain(|m| m.id != meta.id);
         self.list.insert(0, meta);
-        self.list.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.list.sort_by_key(|m| std::cmp::Reverse(m.updated));
         while self.list.len() > MAX_THREADS {
             if let Some(old) = self.list.pop() {
                 if let Some(p) = self.file(&old.id) {

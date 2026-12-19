@@ -1,0 +1,67 @@
+name: Bug report
+description: Something in TermAI is broken or behaves unexpectedly.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please [search existing issues](https://github.com/stocky789/termai/issues) first.
+
+        **Remove secrets before you post.** Terminal output, logs and screenshots often contain passwords, API keys, private keys, hostnames and IP addresses.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact steps, starting from opening TermAI.
+      placeholder: |
+        1. Open a local terminal
+        2. Run ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: Expected and actual behaviour
+      description: What you expected to happen, and what happened instead. Screenshots help.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TermAI version
+      description: Shown at the bottom of the menu (☰).
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 24H2, Ubuntu 24.04 (Wayland), ...
+    validations:
+      required: true
+  - type: dropdown
+    id: session
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - Local terminal
+        - SSH session
+        - SFTP
+        - Outside a session (hosts, keys, settings, ...)
+    validations:
+      required: true
+  - type: input
+    id: ai
+    attributes:
+      label: AI model or agent
+      description: Only if the bug involves AI. Give the provider and model, or the agent.
+      placeholder: OpenAI gpt-4o-mini, Ollama llama3, Claude Code, ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or terminal output
+      description: Anything relevant, with secrets removed. This is formatted as code automatically.
+      render: text

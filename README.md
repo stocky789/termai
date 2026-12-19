@@ -52,6 +52,10 @@ On Debian or Ubuntu, install the build dependencies first:
 sudo apt install build-essential pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
 ```
 
+## Contributing
+
+Open pull requests against the `dev` branch, and add a line for any user-facing change under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
