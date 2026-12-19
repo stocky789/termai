@@ -493,7 +493,7 @@ fn skeleton(ui: &mut egui::Ui, now: f64) {
         hgrad(&p, br, &[(0.0, st::bg_elevated()), (0.5, st::skeleton_hi()), (1.0, st::bg_elevated())]);
         ui.add_space(3.0);
     }
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(ap::SPIN_FRAME);
 }
 
 /// The indeterminate progress sweep at a working card's bottom.
@@ -508,7 +508,7 @@ fn sweep(ui: &mut egui::Ui, now: f64) {
     let x = r.left() - seg + (r.width() + seg) * eased;
     let clear = Color32::TRANSPARENT;
     hgrad(&p, Rect::from_min_max(pos2(x, r.top()), pos2(x + seg, r.bottom())), &[(0.0, clear), (0.5, st::AI_FILL), (1.0, clear)]);
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(ap::SPIN_FRAME);
 }
 
 /// The header chips of an AI turn: working time while it runs, then model, time, tokens.
@@ -708,9 +708,15 @@ pub fn paint(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, segs: &[Seg],
             content(&mut child, s, info, seg, enter_approve, acts);
         }
         let h = child.min_rect().height();
-        if (h - h0).abs() > 0.5 {
-            let sig = signature(s, seg);
+        // Kept for the next frame's `prepare` whenever the content changed, not only its
+        // height: a card that changed and kept its height was otherwise laid out twice
+        // every frame (unseen to measure it, then here).
+        let sig = signature(s, seg);
+        let grew = (h - h0).abs() > 0.5;
+        if grew || m.is_none_or(|m| m.sig != sig || (m.w - inner.width()).abs() >= 0.5) {
             ui.ctx().data_mut(|d| d.insert_temp(cache_id(s.id, *key), Measured { w: inner.width(), sig, h }));
+        }
+        if grew {
             ui.ctx().request_repaint();
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "termai"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 description = "TermAI - an open-source SSH client and terminal with built-in AI help"
 license = "GPL-3.0-or-later"
@@ -63,6 +63,9 @@ uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
 ttf-parser = "0.25"
 rand = { version = "0.10", features = ["thread_rng"] }
+# The allocator: egui lays text out again every frame, and the system heap (Windows above
+# all) keeps the memory that churn fragments; mimalloc hands it back.
+mimalloc = { version = "0.1", default-features = false }
 
 # The window handle, to ask Windows for the blurred backdrop of glass themes (glass.rs).
 [target.'cfg(windows)'.dependencies]

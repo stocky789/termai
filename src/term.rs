@@ -476,6 +476,8 @@ pub struct Block {
     pub ai: bool,
     /// Plain output, saved when the command finished.
     pub output_text: Option<String>,
+    /// Lines in `output_text` (counted once, not every frame its folded header shows).
+    output_text_lines: usize,
     /// The person closed the failure footer.
     pub dismissed: bool,
     /// Folded to one header row. None follows the default (AI blocks fold, the
@@ -500,6 +502,7 @@ impl Block {
             wall_start: None,
             ai: false,
             output_text: None,
+            output_text_lines: 0,
             dismissed: false,
             collapsed: None,
         }
@@ -912,7 +915,9 @@ impl Terminal {
         let from = from.max(to - BLOCK_TEXT_ROWS);
         let text = if to >= from { self.abs_text(from, to) } else { String::new() };
         if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
-            b.output_text = Some(without_markers(text.trim_end()));
+            let t = without_markers(text.trim_end());
+            b.output_text_lines = if t.trim().is_empty() { 0 } else { t.lines().count() };
+            b.output_text = Some(t);
         }
     }
 
@@ -1252,7 +1257,7 @@ impl Terminal {
         let live = self.live_row(placed, cursor_abs);
         let a = fold_at(folds, a).map(|f| folds[f].to).unwrap_or(a);
         let after = card_lines_after(placed, a);
-        (after - sub.map(|k| k.min(after)).unwrap_or(after)) as usize + lines_down(folds, placed, a + 1, live, usize::MAX).len()
+        (after - sub.map(|k| k.min(after)).unwrap_or(after)) as usize + count_lines_before(folds, placed, a + 1, live, i64::MAX)
     }
 
     /// Where an AI card that appears now belongs: after the newest block that has
@@ -1422,8 +1427,8 @@ impl Terminal {
 
     /// How many output lines a block has (for its folded header).
     fn output_lines(&self, b: &Block, cursor_abs: i64) -> usize {
-        if let Some(t) = &b.output_text {
-            return if t.trim().is_empty() { 0 } else { t.lines().count() };
+        if b.output_text.is_some() {
+            return b.output_text_lines;
         }
         let Some((or_, oc)) = b.output else { return 0 };
         let first = if oc == 0 { or_ } else { or_ + 1 };
@@ -2020,21 +2025,43 @@ impl Terminal {
             // Pass 1: cell backgrounds, snapped to whole pixels so neighbours don't show seams (TE-10).
             let ppp = ui.pixels_per_point();
             let snap = |v: f32| (v * ppp).round() / ppp;
+            // Neighbouring cells of one colour are one rect (a full-screen program on a
+            // coloured background was a rect per cell, thousands a frame).
+            let mut span: Option<(u16, u16, Color32)> = None; // first col, col after, colour
+            let paint_span = |span: Option<(u16, u16, Color32)>| {
+                if let Some((from, to, bg)) = span {
+                    let (x0, x1) = (inner.left() + from as f32 * cw, inner.left() + to as f32 * cw);
+                    painter.rect_filled(Rect::from_min_max(egui::pos2(snap(x0), snap(y)), egui::pos2(snap(x1), snap(y + rh))), 0.0, bg);
+                }
+            };
             for col in 0..cols {
-                let Some(cell) = cell(col) else { continue };
-                if cell.is_wide_continuation() || hidden.contains(&(d, col)) {
+                let Some(cell) = cell(col) else {
+                    paint_span(span.take());
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                if hidden.contains(&(d, col)) {
+                    paint_span(span.take());
                     continue;
                 }
                 let mut bg = resolve(cell.bgcolor(), theme.bg, theme, false);
                 if cell.inverse() {
                     bg = resolve(cell.fgcolor(), theme.fg, theme, cell.bold());
                 }
-                if bg != theme.bg {
-                    let x = inner.left() + col as f32 * cw;
-                    let w = if cell.is_wide() { cw * 2.0 } else { cw };
-                    painter.rect_filled(Rect::from_min_max(egui::pos2(snap(x), snap(y)), egui::pos2(snap(x + w), snap(y + rh))), 0.0, bg);
+                let end = col + if cell.is_wide() { 2 } else { 1 };
+                match &mut span {
+                    Some((_, to, c)) if *c == bg && *to == col => *to = end,
+                    _ => {
+                        paint_span(span.take());
+                        if bg != theme.bg {
+                            span = Some((col, end, bg));
+                        }
+                    }
                 }
             }
+            paint_span(span);
             if let Some(span) = sel_span {
                 painter.rect_filled(span, 3.0, sel_fill);
             }
@@ -2139,8 +2166,8 @@ impl Terminal {
         }
 
         // ---- Block chrome: metadata, sticky header, hover toolbar, failure footer.
-        for (bi, card, _, bot_vis) in cards.clone() {
-            let b = self.blocks[bi].clone();
+        for &(bi, card, _, bot_vis) in &cards {
+            let b = &self.blocks[bi];
             let is_hov = hovered == Some(bi);
             let fill = block_bg(b.failed(), is_hov);
             let head_d = head_of(bi);
@@ -2183,7 +2210,7 @@ impl Terminal {
                     items.push((format!("exit {}", b.exit.unwrap_or(1)), st::DANGER_FG));
                 }
                 if folded {
-                    let n = self.output_lines(&b, cursor_abs);
+                    let n = self.output_lines(b, cursor_abs);
                     let label = match n {
                         0 => "no output".to_string(),
                         1 => "1 line".to_string(),
@@ -2337,8 +2364,8 @@ impl Terminal {
         let bar_resp = ui.interact(track, id.with("sb"), Sense::click_and_drag());
         let wide = bar_resp.hovered() || bar_resp.dragged();
         if !alt && (scrolled || ui.rect_contains_pointer(clip) || wide) {
-            let all = lines_down(&folds, &placed, ev, self.live_row(&placed, cursor_abs), usize::MAX);
-            let (total, below) = (all.len(), self.lines_below(&folds, &placed, cursor_abs));
+            let live = self.live_row(&placed, cursor_abs);
+            let (total, below) = (count_lines_before(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, cursor_abs));
             let range = total.saturating_sub(rows as usize);
             if range > 0 {
                 let tw = if wide { 10.0 } else { 6.0 };
@@ -2352,7 +2379,7 @@ impl Terminal {
                 }
                 // Failed blocks as ticks (a block mini-map), at their line in the timeline.
                 for b in self.blocks.iter().filter(|b| b.failed() && b.prompt_abs >= ev) {
-                    let above = all.partition_point(|l| line_first(&folds, &placed, l) < b.prompt_abs);
+                    let above = count_lines_before(&folds, &placed, ev, live, b.prompt_abs);
                     let f = (above as f32 / total as f32).clamp(0.0, 1.0);
                     let yy = tr.top() + f * tr.height();
                     painter.rect_filled(Rect::from_min_max(Pos2::new(tr.left() - 1.0, yy - 1.0), Pos2::new(tr.right() + 1.0, yy + 1.0)), 1.0, st::DANGER_FG.gamma_multiply(0.8));
@@ -2697,6 +2724,36 @@ fn lines_up(folds: &[Fold], placed: &[Placed], bottom: Pos, floor: i64, n: usize
     }
     out.reverse();
     out
+}
+
+/// How many of the lines `lines_down(folds, placed, top, ceil, usize::MAX)` gives start
+/// above row `p` (all of them for `i64::MAX`), counted from the folds and cards alone: the
+/// scroll bar asks every frame the pointer is over the terminal, and walking the whole
+/// history for it cost a pass over every row of the scrollback.
+fn count_lines_before(folds: &[Fold], placed: &[Placed], top: i64, ceil: i64, p: i64) -> usize {
+    if top > ceil {
+        return 0;
+    }
+    // Rows count one line each, except those inside a fold.
+    let hi = ceil.min(p.saturating_sub(1));
+    let mut n = (hi - top + 1).max(0);
+    // A fold reaching past `ceil` is walked whole: the cards after its end follow it.
+    let mut end = ceil;
+    let first = fold_at(folds, top).unwrap_or_else(|| folds.partition_point(|f| f.from < top));
+    for f in &folds[first..folds.partition_point(|f| f.from <= ceil)] {
+        let (a, b) = (f.from.max(top), f.to.min(hi));
+        if b >= a {
+            n -= b - a + 1;
+        }
+        if !f.hidden && f.from < p {
+            n += 1;
+        }
+        end = end.max(f.to);
+    }
+    // Cards follow a row or a fold's last row (placed() moves those inside a fold to its end).
+    let last = end.min(p.saturating_sub(1));
+    let cards: i64 = if last >= top { placed[placed.partition_point(|c| c.after < top)..placed.partition_point(|c| c.after <= last)].iter().map(|c| c.rows as i64).sum() } else { 0 };
+    (n + cards) as usize
 }
 
 /// Up to `n` lines starting with the one at row `top` (and the cards after it), not past row `ceil`.
@@ -3277,6 +3334,42 @@ mod tests {
     }
 
     /// Cards of `rows` rows each, anchored where `anchor_now` says at the time.
+    #[test]
+    fn counted_lines_match_the_walk() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..400 {
+            // Sorted folds that don't overlap, then cards after rows or folds' last rows.
+            let mut folds = vec![];
+            let mut a = rnd(5) as i64;
+            while a < 120 && folds.len() < 8 {
+                let to = a + rnd(12) as i64;
+                folds.push(Fold { block: folds.len(), from: a, to, hidden: rnd(3) == 0 });
+                a = to + 1 + rnd(15) as i64;
+            }
+            let mut placed: Vec<Placed> = (0..rnd(6))
+                .map(|c| {
+                    let r = rnd(140) as i64;
+                    Placed { card: c as usize, after: fold_at(&folds, r).map(|f| folds[f].to).unwrap_or(r), rows: 1 + rnd(4) as u16 }
+                })
+                .collect();
+            placed.sort_by_key(|p| p.after);
+            for _ in 0..20 {
+                let top = rnd(130) as i64;
+                let ceil = top - 2 + rnd(80) as i64;
+                let all = lines_down(&folds, &placed, top, ceil, usize::MAX);
+                assert_eq!(count_lines_before(&folds, &placed, top, ceil, i64::MAX), all.len(), "{top}..{ceil}");
+                let p = rnd(150) as i64;
+                assert_eq!(count_lines_before(&folds, &placed, top, ceil, p), all.partition_point(|l| line_first(&folds, &placed, l) < p), "{top}..{ceil} before {p}");
+            }
+        }
+    }
+
     fn card(t: &Terminal, key: u64, rows: u16) -> Card {
         Card { key, anchor: t.anchor_now(), rows }
     }

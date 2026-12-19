@@ -769,11 +769,22 @@ pub(crate) fn ai_name(s: &Session, info: &PanelInfo) -> String {
     }
 }
 
+/// Whether the spinners of the items being drawn turn: only while their session's AI
+/// works. A turn that ended with a tool or plan step still "in progress" leaves a still
+/// spinner, not a window repainting at full speed for as long as the card shows.
+fn animate_id() -> egui::Id {
+    egui::Id::unique("ai_items_animate")
+}
+
+/// How often a turning spinner repaints (about 30 fps).
+pub(crate) const SPIN_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// One card of the timeline: the chat items `idx` of `items` (the live chat when
 /// `live`, else an earlier conversation, whose buttons do nothing). `header` names the
 /// AI above the first reply of a turn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn card_items(ui: &mut egui::Ui, s: &Session, items: &[crate::app::ChatItem], idx: &[usize], live: bool, header: Option<&str>, info: &PanelInfo, enter_approve: bool, acts: &mut Vec<Act>) {
+    ui.data_mut(|d| d.insert_temp(animate_id(), live && crate::ai_bar::busy(s)));
     let waiting = live && s.agent.as_ref().map(|a| a.waiting_approval).unwrap_or(false);
     let last = items.len().saturating_sub(1);
     let pending_perm = if live { pending_permission(s) } else { None };
@@ -1578,6 +1589,10 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
     let mut code = false;
     let mut buf = String::new();
     let chars: Vec<char> = text.chars().collect();
+    // Byte offset of each char, so a "[" looks at the text after it in place (copying the
+    // rest of the line at every "[" made long bracket-heavy lines quadratic).
+    let at: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let last_link = text.rfind("](");
     let mut k = 0;
     while k < chars.len() {
         let c = chars[k];
@@ -1591,9 +1606,9 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
         } else if !code && c == '*' && (italic || chars.get(k + 1).is_some_and(|n| !n.is_whitespace())) {
             flush(&mut job, &mut buf, bold, italic, code);
             italic = !italic;
-        } else if !code && c == '[' {
+        } else if !code && c == '[' && last_link.is_some_and(|l| l > at[k]) {
             // [label](url)
-            let rest: String = chars[k..].iter().collect();
+            let rest = &text[at[k]..];
             if let Some(close) = rest.find("](") {
                 if let Some(end) = rest[close..].find(')') {
                     flush(&mut job, &mut buf, bold, italic, code);
@@ -1726,9 +1741,10 @@ fn step_line(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, ro
     if row.link_down || (open && row.expandable) {
         p.vline(ic.x, ic.y + 9.0..=rect.bottom(), line);
     }
-    status_icon(p, ic, row.status, now);
-    if row.status == RowStatus::Working {
-        ui.ctx().request_repaint();
+    let animate = ui.data(|d| d.get_temp::<bool>(animate_id())).unwrap_or(true);
+    status_icon(p, ic, row.status, if animate { now } else { 0.0 });
+    if animate && row.status == RowStatus::Working {
+        ui.ctx().request_repaint_after(SPIN_FRAME);
     }
     let meta_font = style::ui_font(style::TS_MICRO);
     let meta_w = if row.meta.is_empty() { 0.0 } else { p.layout_no_wrap(row.meta.clone(), meta_font.clone(), style::TEXT_TERTIARY).size().x.max(META_MIN - 8.0) + 8.0 };
@@ -1898,14 +1914,17 @@ pub(crate) fn capped_output(ui: &mut egui::Ui, salt: impl std::hash::Hash + std:
     if text.trim().is_empty() {
         return;
     }
-    let n = text.lines().count();
+    // Lines without walking them twice: the text doesn't end in a newline.
+    let n = text.bytes().filter(|b| *b == b'\n').count() + 1;
     let id = ui.make_persistent_id(salt);
     let all = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let font = style::mono(style::TS_MICRO);
     let shown = if n <= FOLD_LINES || all {
         text.to_string()
     } else {
-        text.lines().skip(n - FOLD_LINES).collect::<Vec<_>>().join("\n")
+        // The last lines, found from the end (outputs run to megabytes).
+        let from = text.rmatch_indices('\n').nth(FOLD_LINES - 1).map_or(0, |(i, _)| i + 1);
+        text[from..].lines().collect::<Vec<_>>().join("\n")
     };
     if n > FOLD_LINES && !all {
         ui.label(RichText::new(format!("… {} earlier lines", n - FOLD_LINES)).font(font.clone()).color(style::TEXT_DISABLED));
@@ -1950,11 +1969,11 @@ fn tool_icon(kind: &str) -> Icon {
 /// Output of a command the agent ran, read live from its job.
 fn job_output(ui: &mut egui::Ui, acp: Option<&crate::acp::AcpClient>, terminal: &str, salt: impl std::hash::Hash + std::fmt::Debug) {
     let Some(job) = acp.and_then(|a| a.job(terminal).or_else(|| a.job(&format!("released-{terminal}")))) else { return };
-    let out = job.output.lock().unwrap().clone();
     let exit = job.exit.lock().unwrap().clone();
     ui.spacing_mut().item_spacing.y = style::SP_4;
     full_command(ui, &job.command);
-    capped_output(ui, salt, &out, style::TEXT_SECONDARY);
+    // Read in place: copying the whole output every frame cost as much as it is long.
+    capped_output(ui, salt, &job.output.lock().unwrap(), style::TEXT_SECONDARY);
     match exit {
         Some((Some(0), _)) => {
             ui.label(RichText::new("exit 0").size(style::TS_MICRO).color(style::TEXT_TERTIARY));
@@ -2531,8 +2550,11 @@ fn plan_card(ui: &mut egui::Ui, entries: &[(String, String)], now: f64) {
                         style::paint_icon(p, b.shrink(2.0), Icon::Check, style::TEXT_ON_FILL);
                     }
                     "in_progress" => {
-                        spinner(p, b.center(), 5.5, style::AI_FG, now);
-                        ui.ctx().request_repaint();
+                        let animate = ui.data(|d| d.get_temp::<bool>(animate_id())).unwrap_or(true);
+                        spinner(p, b.center(), 5.5, style::AI_FG, if animate { now } else { 0.0 });
+                        if animate {
+                            ui.ctx().request_repaint_after(SPIN_FRAME);
+                        }
                     }
                     _ => {
                         p.rect_stroke(b, CornerRadius::same(3), Stroke::new(1.0, style::border_strong()), egui::StrokeKind::Inside);
