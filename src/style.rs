@@ -1844,15 +1844,21 @@ pub fn elide(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
     if w(text) <= max_w {
         return text.to_string();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let s: String = chars.iter().collect::<String>() + "…";
-        if w(&s) <= max_w {
-            return s;
+    // The longest prefix that fits with the "…", found by binary search: a prefix is never
+    // wider than a longer one. Dropping one character at a time laid the text out once per
+    // character, and every frame (a long agent command took seconds to show).
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let fits = |k: usize| w(&format!("{}…", &text[..starts[k]])) <= max_w;
+    let (mut lo, mut hi) = (0, starts.len().saturating_sub(1));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    "…".into()
+    format!("{}…", &text[..starts.get(lo).copied().unwrap_or(0)])
 }
 
 /// Section label: 11 px uppercase, letter-spaced, tertiary (TY-5).
@@ -1947,4 +1953,35 @@ pub fn divider(ui: &mut Ui) {
 pub fn divider_v(ui: &mut Ui, height: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
     ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, border_default()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elide_keeps_the_longest_prefix_that_fits() {
+        let ctx = egui::Context::default();
+        let font = mono(TS_SMALL);
+        let texts = ["sudo midclt call iscsi.global.sessions | python3 -c \"import sys,json\"; echo ---DMESG---; sudo dmesg -T | tail -n 100", "short", "", "ünïcödé ✓ text — with wide glyphs 漢字かな"];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let w = |s: &str| ui.ctx().fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), TEXT_PRIMARY).size().x);
+            for text in texts {
+                for max_w in [-1.0, 0.0, 5.0, 40.0, 123.0, 300.0, 5000.0] {
+                    // What dropping one character at a time gives.
+                    let mut chars: Vec<char> = text.chars().collect();
+                    let mut want = if w(text) <= max_w { Some(text.to_string()) } else { None };
+                    while want.is_none() && !chars.is_empty() {
+                        chars.pop();
+                        let s = chars.iter().collect::<String>() + "…";
+                        if w(&s) <= max_w {
+                            want = Some(s);
+                        }
+                    }
+                    assert_eq!(elide(ui, text, font.clone(), max_w), want.unwrap_or_else(|| "…".into()), "{text:?} at {max_w}");
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
 }

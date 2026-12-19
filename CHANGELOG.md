@@ -29,6 +29,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.2.3] - 2026-12-20
+
+### Bug Fixes
+
+- Switching between threads no longer pauses for a second or more on threads with long AI conversations.
+- TermAI uses much less memory over a long session. Memory it no longer needs is now given back to the system instead of being kept.
+- Spinners on AI steps that were left in progress after the agent stopped no longer keep TermAI busy using CPU while they're on screen. Spinners that are still running now use less CPU.
+- Full-screen coloured programs such as `htop`, `mc` and themed editors draw much faster, and scrolling and moving the mouse over long scrollback is quicker.
+
 ## [1.2.2] - 2026-12-19
 
 ### Miscellaneous
