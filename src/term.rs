@@ -2206,7 +2206,7 @@ impl Terminal {
                 if !o.ai {
                     icons.retain(|i| i.2 != BlockAction::AskAi);
                 }
-                let texts: Vec<(&str, &str, BlockAction)> = if failed_extra { vec![("Explain", "Explain this error with AI", BlockAction::Explain), ("Fix", "Ask the AI for a command that fixes this", BlockAction::Fix)] } else { vec![] };
+                let texts: Vec<(&str, &str, BlockAction)> = if failed_extra { vec![("Explain", "Explain this error with AI", BlockAction::Explain), ("Fix", "Let the agent find the cause and fix it", BlockAction::Fix)] } else { vec![] };
                 let text_gs: Vec<_> = texts.iter().map(|t| painter.layout_no_wrap(t.0.to_string(), st::sb(st::TS_SMALL), st::TEXT_SECONDARY)).collect();
                 let bw = 24.0;
                 let act_w = if is_hov { bw * icons.len() as f32 + text_gs.iter().map(|g| g.size().x + 16.0).sum::<f32>() + 8.0 } else { 0.0 };
@@ -2299,7 +2299,7 @@ impl Terminal {
                         if st::btn(st::Kind::Ghost, "Explain").small().tip("Explain this error with AI").ui(ui).clicked() {
                             acts = Some(BlockAction::Explain);
                         }
-                        if st::btn(st::Kind::Ghost, "Fix").small().tip("Ask the AI for a command that fixes this").ui(ui).clicked() {
+                        if st::btn(st::Kind::Ghost, "Fix").small().tip("Let the agent find the cause and fix it").ui(ui).clicked() {
                             acts = Some(BlockAction::Fix);
                         }
                         if st::btn(st::Kind::Ghost, "").icon(Icon::Close).small().tip("Dismiss").ui(ui).clicked() {

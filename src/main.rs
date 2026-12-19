@@ -9,6 +9,7 @@ mod ai_bar;
 mod ai_timeline;
 mod ai_panel;
 mod app;
+mod attach;
 mod chrome;
 mod cmdspec;
 mod complete;
@@ -36,6 +37,8 @@ mod term;
 mod termview;
 mod threads;
 mod threads_ui;
+#[cfg(target_os = "linux")]
+mod keychain;
 mod vault;
 mod workspace;
 mod zoom;

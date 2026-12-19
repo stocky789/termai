@@ -97,6 +97,9 @@ pub struct Saved {
     /// What to do once the session it reopens in is connected (not saved).
     #[serde(skip)]
     pub then: Option<Queued>,
+    /// Attachments waiting to go with the next message (with `then`; not saved).
+    #[serde(skip)]
+    pub files: Vec<crate::attach::Attachment>,
 }
 
 /// Sent once a thread's session is connected: what the person typed while it was
@@ -118,6 +121,8 @@ pub struct Draft {
     pub mode: DraftMode,
     /// The host it runs on (None: this computer).
     pub host: Option<String>,
+    /// Images and files to go with the first message (attach.rs).
+    pub files: Vec<crate::attach::Attachment>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -158,6 +163,25 @@ pub struct Item {
     pub kind: Kind,
     /// A prompt that came from another thread's agent: (its thread, the agent).
     pub via: Option<(String, String)>,
+    /// A prompt's attachments (their bytes are in the attachments folder; attach.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileRef>,
+}
+
+/// An attachment on a saved prompt.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FileRef {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    /// "image", "text" or "file".
+    pub kind: String,
+    pub size: u64,
+    /// Its file name in the attachments folder.
+    pub file: String,
+    /// Why it was taken out of the conversation, when it was.
+    pub dropped: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -325,6 +349,7 @@ fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
         turn: c.turn.as_ref().map(|t| Turn { model: t.model.clone(), secs: t.secs, tokens: t.tokens }),
         kind,
         via: c.via.as_ref().map(|p| (p.thread.clone(), p.agent.clone())),
+        files: c.files.iter().map(|a| FileRef { id: a.id.clone(), name: a.name.clone(), mime: a.mime.clone(), kind: a.kind.word().into(), size: a.size, file: a.file.clone(), dropped: a.dropped.clone() }).collect(),
     }
 }
 
@@ -396,6 +421,7 @@ pub(crate) fn item_in(it: Item) -> ChatItem {
     c.at = from_ms(it.at).or(c.at);
     c.via = it.via.map(|(thread, agent)| crate::crosstalk::Peer { sid: 0, thread, agent });
     c.turn = it.turn.map(|t| TurnInfo { model: t.model, started: None, secs: t.secs, tokens: t.tokens });
+    c.files = it.files.into_iter().map(|f| crate::attach::Attachment::stored(f.id, f.name, f.mime, crate::attach::Kind::from_word(&f.kind), f.size, f.file, f.dropped)).collect();
     c
 }
 
@@ -509,7 +535,7 @@ pub fn snapshot(s: &Session, id: &str, created: u64) -> Saved {
         blocks: s.term.integration || s.thread.blocks,
         classic: s.term.view.classic,
     };
-    Saved { meta, body, then: None }
+    Saved { meta, body, then: None, files: vec![] }
 }
 
 /// A cheap summary of the conversation that changes whenever something worth saving
@@ -606,14 +632,14 @@ pub fn story(chat: &[ChatItem], ai: &str, max: usize) -> String {
     let mut lines = vec![];
     for c in chat {
         match &c.kind {
-            ItemKind::Message if c.text.trim().is_empty() => {}
+            ItemKind::Message if c.text.trim().is_empty() && c.files.is_empty() => {}
             ItemKind::Message => {
                 let who = match (&c.via, c.role) {
                     (Some(p), _) => format!("{} (the agent of thread “{}”)", p.agent, p.thread),
                     (None, Role::User) => "Person".to_string(),
                     _ => ai.to_string(),
                 };
-                lines.push(format!("{who}: {}", c.text.trim()));
+                lines.push(format!("{who}: {}{}", c.text.trim(), crate::attach::recap_note(&c.files)));
             }
             ItemKind::Step(st) => {
                 let how = match (st.state, st.exit) {
@@ -672,6 +698,304 @@ pub fn markdown(t: &Saved) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------
+// Export transcript
+// ---------------------------------------------------------------------
+
+/// What only an open session knows, added to its transcript.
+pub struct Live {
+    pub status: String,
+    /// The AI in use and its settings, one line.
+    pub ai: String,
+    /// Connection steps (the connection screen's "Show logs").
+    pub log: Vec<String>,
+    /// The coding agent's last error output.
+    pub agent_stderr: String,
+    /// Earlier conversations of this tab (before New chat).
+    pub earlier: Vec<Item>,
+    /// The commands run in the terminal's blocks: (command, exit, ran by the AI, folder, started).
+    pub blocks: Vec<(String, Option<i32>, bool, Option<String>, u64)>,
+}
+
+impl Live {
+    pub fn of(s: &Session, ai: String) -> Self {
+        let status = match &s.status {
+            crate::app::Status::Connecting(m) => format!("Connecting ({m})"),
+            crate::app::Status::Connected => "Connected".into(),
+            crate::app::Status::Closed(m) => format!("Closed ({m})"),
+            crate::app::Status::Paused => "Paused (saved thread, not connected)".into(),
+        };
+        let acp = s.acp.as_ref();
+        Live {
+            status,
+            ai,
+            log: s.log.clone(),
+            agent_stderr: acp.map(|a| a.stderr_tail()).unwrap_or_default(),
+            earlier: s.chat_archive.iter().map(|c| item_out(c, acp)).collect(),
+            blocks: s.term.blocks.iter().filter(|b| !b.command.trim().is_empty()).map(|b| (b.command.trim().to_string(), b.exit, b.ai, b.cwd.clone(), to_ms(b.wall_start))).collect(),
+        }
+    }
+}
+
+/// "2026-12-19 14:05:09 UTC" (empty when unknown).
+fn stamp(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let secs = ms / 1000;
+    let (y, m, d) = crate::sftp::civil((secs / 86400) as i64);
+    let t = secs % 86400;
+    format!("{y}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", t / 3600, t % 3600 / 60, t % 60)
+}
+
+/// `text` in a code fence longer than any run of backticks inside it.
+fn fence(out: &mut String, label: &str, text: &str) {
+    let text = text.trim_end();
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let f = "`".repeat((longest + 1).max(3));
+    if !label.is_empty() {
+        out.push_str(&format!("{label}\n\n"));
+    }
+    out.push_str(&format!("{f}text\n{text}\n{f}\n\n"));
+}
+
+/// One chat item of a transcript: a heading with who and when, then all of it.
+fn transcript_item(out: &mut String, it: &Item) {
+    let when = stamp(it.at);
+    let head = |out: &mut String, what: &str| {
+        if when.is_empty() {
+            out.push_str(&format!("### {what}\n\n"));
+        } else {
+            out.push_str(&format!("### {what} · {when}\n\n"));
+        }
+    };
+    let text = it.text.trim();
+    match &it.kind {
+        Kind::Message if it.user && it.is_output => {
+            head(out, "Terminal output sent to the AI");
+            fence(out, "", text);
+        }
+        Kind::Message if it.user => {
+            match &it.via {
+                Some((thread, agent)) => head(out, &format!("{agent} (the agent of thread “{thread}”)")),
+                None => head(out, "You"),
+            }
+            out.push_str(&format!("{text}\n\n"));
+            if let Some(t) = &it.turn {
+                let mut parts = vec![];
+                if !t.model.is_empty() {
+                    parts.push(format!("answered by {}", t.model));
+                }
+                if let Some(s) = t.secs {
+                    parts.push(format!("in {s:.1} s"));
+                }
+                if let Some(n) = t.tokens {
+                    parts.push(format!("{n} tokens"));
+                }
+                if !parts.is_empty() {
+                    out.push_str(&format!("_Turn: {}_\n\n", parts.join(", ")));
+                }
+            }
+        }
+        Kind::Message => {
+            head(out, "AI");
+            out.push_str(&format!("{text}\n\n"));
+        }
+        Kind::Thought => {
+            head(out, "AI thinking");
+            for l in text.lines() {
+                out.push_str(&format!("> {l}\n"));
+            }
+            out.push('\n');
+        }
+        Kind::Notice => {
+            head(out, "Notice");
+            out.push_str(&format!("{text}\n\n"));
+        }
+        Kind::Nudge => {
+            head(out, "Note from TermAI to the AI (not shown in the app)");
+            out.push_str(&format!("{text}\n\n"));
+        }
+        Kind::Step { call, state, result, output, secs, exit } => {
+            head(out, &format!("Tool call `{}` · {state}", call.name));
+            if !text.is_empty() {
+                out.push_str(&format!("{text}\n\n"));
+            }
+            fence(out, "Arguments:", &serde_json::to_string_pretty(&call.args).unwrap_or_default());
+            let mut facts = vec![];
+            if let Some(c) = exit {
+                facts.push(format!("exit {c}"));
+            }
+            if *secs > 0.0 {
+                facts.push(format!("{secs:.1} s"));
+            }
+            if !facts.is_empty() {
+                out.push_str(&format!("_{}_\n\n", facts.join(" · ")));
+            }
+            fence(out, "Output:", output);
+            if let Some(r) = result {
+                fence(out, "Result sent to the AI:", r);
+            }
+        }
+        Kind::Tool { tool, status, detail, .. } => {
+            head(out, &format!("Agent tool `{tool}` · {status}"));
+            if !text.is_empty() {
+                out.push_str(&format!("{text}\n\n"));
+            }
+            fence(out, "", detail);
+        }
+        Kind::Permission { title, command, options, answered, file } => {
+            head(out, "Permission asked");
+            out.push_str(&format!("{title}\n\n"));
+            fence(out, "", command);
+            if let Some(c) = file {
+                fence(out, &format!("`{}` arguments:", c.name), &serde_json::to_string_pretty(&c.args).unwrap_or_default());
+            }
+            if !options.is_empty() {
+                out.push_str(&format!("Options: {}\n\n", options.iter().map(|o| format!("{} ({})", o.name, o.kind)).collect::<Vec<_>>().join(" · ")));
+            }
+            out.push_str(&format!("Answer: {}\n\n", answered.as_deref().unwrap_or("none")));
+        }
+        Kind::Plan { entries } => {
+            head(out, "Plan");
+            for (t, s) in entries {
+                out.push_str(&format!("- [{s}] {t}\n"));
+            }
+            out.push('\n');
+        }
+        Kind::Remote { thread, agent, what, text: r, state, output, secs, exit } => {
+            head(out, &format!("{agent} (the agent of thread “{thread}”): {what} · {state}"));
+            fence(out, "", r);
+            let mut facts = vec![];
+            if let Some(c) = exit {
+                facts.push(format!("exit {c}"));
+            }
+            if *secs > 0.0 {
+                facts.push(format!("{secs:.1} s"));
+            }
+            if !facts.is_empty() {
+                out.push_str(&format!("_{}_\n\n", facts.join(" · ")));
+            }
+            fence(out, "Output:", output);
+        }
+    }
+}
+
+/// The thread as a full Markdown transcript for troubleshooting (Export transcript):
+/// the session's details, every chat item with its time (tool calls with their
+/// arguments, output and what went back to the AI; notices and errors; permissions),
+/// the commands run and the terminal's output. `live`: what the open session adds.
+/// Values entered in credential cards are masked.
+pub fn transcript(t: &Saved, live: Option<&Live>) -> String {
+    let (m, b) = (&t.meta, &t.body);
+    let mut out = format!("# TermAI transcript: {}\n\n", m.title);
+    let mut row = |k: &str, v: &str| {
+        if !v.trim().is_empty() {
+            out.push_str(&format!("- **{k}:** {}\n", v.trim()));
+        }
+    };
+    row("Exported", &stamp(vault::now_secs() * 1000));
+    row("TermAI", &format!("{} on {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
+    row("Session", &if m.local { format!("{} (local shell)", m.host) } else { format!("{} (SSH {})", m.host, b.address) });
+    if let Some(l) = live {
+        row("Status", &l.status);
+    }
+    row("Remote OS", &b.os_hint);
+    row("Folder", b.cwd.as_deref().unwrap_or(""));
+    row("Mode", if b.agent_mode { "Agent" } else { "Chat" });
+    match live {
+        Some(l) => row("AI", &l.ai),
+        None => row("Model (last answer)", &m.model),
+    }
+    row("Shell integration (blocks)", if b.blocks { "on" } else { "off" });
+    row("Thread", &m.id);
+    row("Started", &stamp(m.created * 1000));
+    row("Last saved", &stamp(m.updated * 1000));
+    out.push('\n');
+    if let Some(l) = live {
+        if !l.log.is_empty() {
+            out.push_str("## Connection log\n\n");
+            fence(&mut out, "", &l.log.join("\n"));
+        }
+        if !l.earlier.is_empty() {
+            out.push_str("## Earlier conversations in this tab\n\n");
+            for it in &l.earlier {
+                transcript_item(&mut out, it);
+            }
+        }
+    }
+    out.push_str("## Conversation\n\n");
+    if b.items.is_empty() {
+        out.push_str("_No conversation._\n\n");
+    }
+    for it in &b.items {
+        transcript_item(&mut out, it);
+    }
+    if let Some(l) = live.filter(|l| !l.agent_stderr.trim().is_empty()) {
+        out.push_str("## Coding agent error output (last lines)\n\n");
+        fence(&mut out, "", &l.agent_stderr);
+    }
+    match live.filter(|l| !l.blocks.is_empty()) {
+        Some(l) => {
+            out.push_str("## Commands run in the terminal\n\n");
+            for (cmd, exit, by_ai, cwd, at) in &l.blocks {
+                let mut facts = vec![exit.map_or("no exit code".to_string(), |c| format!("exit {c}"))];
+                if *by_ai {
+                    facts.push("run by the AI".into());
+                }
+                if let Some(c) = cwd {
+                    facts.push(format!("in {c}"));
+                }
+                let at = stamp(*at);
+                if !at.is_empty() {
+                    facts.push(at);
+                }
+                out.push_str(&format!("- `{}` ({})\n", cmd.replace('`', "'"), facts.join(", ")));
+            }
+            out.push('\n');
+        }
+        None if !b.shell_history.is_empty() => {
+            out.push_str("## Commands typed in the terminal\n\n");
+            for c in &b.shell_history {
+                out.push_str(&format!("- `{}`\n", c.replace('`', "'")));
+            }
+            out.push('\n');
+        }
+        None => {}
+    }
+    if !b.terminal.trim().is_empty() {
+        out.push_str(&format!("## Terminal output (last {TERM_LINES} lines at most)\n\n"));
+        fence(&mut out, "", &b.terminal);
+    }
+    crate::credentials::redact(&out).into_owned()
+}
+
+/// A file name for a transcript: "termai-transcript-web-01-20261219-140509.md".
+fn transcript_file_name(host: &str) -> String {
+    let mut slug: String = host.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let secs = vault::now_secs();
+    let (y, m, d) = crate::sftp::civil((secs / 86400) as i64);
+    let t = secs % 86400;
+    let when = format!("{y}{m:02}{d:02}-{:02}{:02}{:02}", t / 3600, t % 3600 / 60, t % 60);
+    if slug.is_empty() {
+        format!("termai-transcript-{when}.md")
+    } else {
+        format!("termai-transcript-{slug}-{when}.md")
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -800,9 +1124,16 @@ impl Store {
         self.write_index();
     }
 
+    /// The stored attachments of a thread on disk go with it.
+    fn remove_attachments(path: &std::path::Path) {
+        let Some(t) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Saved>(&b).ok()) else { return };
+        crate::attach::remove_files(t.body.items.iter().flat_map(|i| i.files.iter().map(|f| f.file.as_str())));
+    }
+
     pub fn delete(&mut self, ids: &[String]) {
         for id in ids {
             if let Some(p) = self.file(id) {
+                Self::remove_attachments(&p);
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -813,6 +1144,7 @@ impl Store {
     pub fn clear(&mut self) {
         for id in self.list.iter().map(|m| m.id.clone()).collect::<Vec<_>>() {
             if let Some(p) = self.file(&id) {
+                Self::remove_attachments(&p);
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -969,6 +1301,7 @@ impl App {
         }
         let s = self.sessions.remove(pos);
         let Some(mut t) = s.paused else { return };
+        t.files = s.chat_attach;
         // What changed while it was paused: the mode, its name.
         t.body.agent_mode = s.agent_mode;
         if let Some(name) = s.thread.title {
@@ -1060,8 +1393,10 @@ impl App {
         let d = &mut self.draft;
         let text = std::mem::take(&mut d.text).trim().to_string();
         let mode = d.mode;
+        // Attachments go to the AI; a shell command has none.
+        let files = if mode == DraftMode::Shell { vec![] } else { std::mem::take(&mut d.files) };
         let then = match mode {
-            _ if text.is_empty() => None,
+            _ if text.is_empty() && files.is_empty() => None,
             DraftMode::Shell => Some(Queued::Command(text)),
             _ => Some(Queued::Prompt(text)),
         };
@@ -1073,11 +1408,12 @@ impl App {
                 if let Some(s) = self.session_mut(sid) {
                     s.agent_mode = agent;
                     s.queued = then;
+                    s.chat_attach = files;
                 }
             }
             Some(h) => {
                 let meta = Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: vault::now_secs(), ..Default::default() };
-                let t = Saved { meta, body: Body { agent_mode: agent, os_hint: h.os_hint.clone(), ..Default::default() }, then };
+                let t = Saved { meta, body: Body { agent_mode: agent, os_hint: h.os_hint.clone(), ..Default::default() }, then, files };
                 self.connect_host_with(h, Some(Box::new(t)), ctx);
             }
         }
@@ -1105,7 +1441,7 @@ impl App {
         let keep = (!live).then(|| Box::new(t.clone()));
         let Some(s) = self.session_mut(sid) else { return };
         let when = crate::pages::ago(vault::now_secs().saturating_sub(t.meta.updated));
-        let Saved { meta, body, then } = t;
+        let Saved { meta, body, then, files } = t;
         // A new thread (nothing in it yet) gets its id once it is used, like any session.
         let restored = !body.terminal.trim().is_empty() || !body.items.is_empty();
         s.thread = Link {
@@ -1119,6 +1455,7 @@ impl App {
         };
         s.agent_mode = body.agent_mode;
         s.queued = then;
+        s.chat_attach = files;
         s.paused = keep;
         s.term.view.classic = body.classic;
         if !live {
@@ -1188,6 +1525,57 @@ impl App {
         self.close_session(sid);
         if let Some(id) = id {
             self.threads.set_archived(&[id], true);
+        }
+    }
+
+    /// Export transcript (the session's header, the AI's ⋯ menu, /export): the open
+    /// session's full transcript, saved where the person picks.
+    pub fn export_session_transcript(&mut self, sid: u64, ctx: &egui::Context) {
+        let ai = &self.vault.settings.ai;
+        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
+        let mut parts = vec![];
+        if s.agent_mode && ai.agent_engine != "builtin" {
+            let name = if s.acp_name.is_empty() { ai.acp_agents.iter().find(|a| a.id == ai.agent_engine).map(|a| a.name.clone()).unwrap_or_else(|| ai.agent_engine.clone()) } else { s.acp_name.clone() };
+            parts.push(format!("{name} (coding agent over ACP{})", if s.acp.is_some() { ", running" } else { ", not running" }));
+            if let Some((used, size, cost)) = &s.acp_usage {
+                parts.push(format!("context {used}/{size}{}", cost.as_ref().map(|c| format!(", cost {c}")).unwrap_or_default()));
+            }
+        } else {
+            parts.push(format!("TermAI built-in, model {} at {}", ai.current_model(), vault::endpoint_label(ai.base_url())));
+        }
+        parts.push(format!("permissions {}", ai.autonomy));
+        parts.push(format!("effort {}", ai.effort));
+        if ai.fast_mode {
+            parts.push("fast mode".into());
+        }
+        let live = Live::of(s, parts.join(" · "));
+        let t = snapshot(s, s.thread.id.as_deref().unwrap_or(""), s.thread.created);
+        let text = transcript(&t, Some(&live));
+        let name = transcript_file_name(&t.meta.host);
+        self.save_transcript(&name, &text, ctx);
+    }
+
+    /// History › Export transcript…: the thread's open session when it has one (it
+    /// knows more), else the saved thread.
+    pub fn export_thread_transcript(&mut self, id: &str, ctx: &egui::Context) {
+        if let Some(sid) = self.shown_session(id) {
+            self.export_session_transcript(sid, ctx);
+            return;
+        }
+        match self.threads.load(id) {
+            Some(t) => {
+                let text = transcript(&t, None);
+                self.save_transcript(&transcript_file_name(&t.meta.host), &text, ctx);
+            }
+            None => self.toast_error(ctx, "Could not read this thread from disk."),
+        }
+    }
+
+    fn save_transcript(&mut self, name: &str, text: &str, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().set_title("Export transcript").set_file_name(name).add_filter("Markdown", &["md"]).save_file() else { return };
+        match vault::write_private(&path, text.as_bytes()) {
+            Ok(()) => self.toast_success(ctx, format!("Transcript saved to {}", path.display())),
+            Err(e) => self.toast_error(ctx, format!("Could not save the transcript: {e}")),
         }
     }
 
@@ -1275,8 +1663,8 @@ mod tests {
         assert_eq!(st.state, StepState::Skipped);
         assert!(matches!(&back[4].kind, ItemKind::Permission { answered: Some(_), .. }));
         // The model sees the same history as before (approval → stopped).
-        let before = crate::app::App::chat_history_items(&chat);
-        let after = crate::app::App::chat_history_items(&back);
+        let before = crate::app::App::chat_history_items(&chat, true);
+        let after = crate::app::App::chat_history_items(&back, true);
         assert_eq!(before.len(), after.len());
         assert!(before.iter().zip(&after).all(|(a, b)| a.role == b.role && a.text == b.text && a.tool_id == b.tool_id));
     }
@@ -1320,6 +1708,24 @@ mod tests {
     }
 
     #[test]
+    fn attachments_stay_on_their_prompt() {
+        let mut prompt = ChatItem::user("what is this?".into());
+        let mut gone = crate::attach::Attachment::build("bad.png".into(), vec![0, 1, 2], false);
+        gone.dropped = Some(crate::attach::UNREADABLE.into());
+        prompt.files = vec![crate::attach::Attachment::build("notes.md".into(), b"# hi".to_vec(), false), gone];
+        let json = serde_json::to_string(&item_out(&prompt, None)).unwrap();
+        let back = item_in(serde_json::from_str::<Item>(&json).unwrap());
+        assert_eq!(back.files.len(), 2);
+        assert_eq!((back.files[0].name.as_str(), back.files[0].kind, back.files[0].live()), ("notes.md", crate::attach::Kind::Text, true));
+        assert_eq!(back.files[1].dropped.as_deref(), Some(crate::attach::UNREADABLE));
+        // A prompt without attachments is saved as before.
+        assert!(!serde_json::to_string(&item_out(&ChatItem::user("hi".into()), None)).unwrap().contains("files"));
+        // A recap names them, and says which one was never read.
+        let told = story(&[prompt], "You", 2000);
+        assert!(told.contains("[attached: notes.md, bad.png (removed, not read)]"), "{told}");
+    }
+
+    #[test]
     fn recap_only_with_a_conversation() {
         assert_eq!(recap(&[ChatItem::notice("Starting Claude Code…")], 1000), "");
         let r = recap(&sample_chat(), 10_000);
@@ -1340,6 +1746,31 @@ mod tests {
         // Only shown (paused): no new session follows.
         let t = String::from_utf8(restored_output("x", "now", false)).unwrap();
         assert!(t.ends_with("x\r\n\x1b[0m\r\n") && !t.contains("New session"));
+    }
+
+    #[test]
+    fn transcript_has_everything_that_happened() {
+        let mut chat = sample_chat();
+        chat.push(ChatItem::notice("The service answered 429: rate limited"));
+        let mut thought = ChatItem::of(ItemKind::Thought);
+        thought.text = "Maybe the disk is full".into();
+        chat.push(thought);
+        let mut out = ChatItem::assistant("Output with a fence:\n```\nx\n```".into());
+        out.kind = ItemKind::Step(Box::new(Step { output: "a ``` b".into(), state: StepState::Failed, ..Step::new(ai::ToolCall { id: "c3".into(), name: "run_command".into(), args: serde_json::json!({"command": "cat log"}) }) }));
+        chat.push(out);
+        let body = Body { terminal: "$ df -h\n/dev/sda1 30%".into(), items: chat.iter().map(|c| item_out(c, None)).collect(), ..Default::default() };
+        let t = transcript(&Saved { meta: Meta { title: "Disk".into(), host: "web-01".into(), ..Default::default() }, body, then: None, files: vec![] }, None);
+        // Errors, thinking, tool arguments and results, and the terminal are all in it.
+        assert!(t.contains("### Notice") && t.contains("429: rate limited"));
+        assert!(t.contains("> Maybe the disk is full"));
+        assert!(t.contains("\"command\": \"df -h\""));
+        assert!(t.contains("Result sent to the AI:") && t.contains("exit 0"));
+        assert!(t.contains("### Permission asked") && t.contains("Answer: none"));
+        assert!(t.contains("Tool call `run_command` · failed"));
+        assert!(t.contains("/dev/sda1 30%"));
+        // Output holding ``` is fenced with a longer fence, so it can't end the block early.
+        assert!(t.contains("````text\na ``` b\n````"));
+        assert_eq!(transcript_file_name("Local · pwsh").split('-').take(4).collect::<Vec<_>>(), ["termai", "transcript", "local", "pwsh"]);
     }
 
     #[test]

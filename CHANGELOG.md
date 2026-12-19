@@ -29,6 +29,19 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.1.1] - 2026-12-19
+
+### Minor Feature
+
+- Attach images and files to a message for the AI. Paste a screenshot with Ctrl+V, drop files on the window, or use the paperclip beside the input. The AI sees pictures and reads text files, and any other file type can be attached for the model to work out. This works in Chat, with the built-in agent and with coding agents, and on the New thread screen.
+- An attachment the model can't read never blocks a conversation: it is taken out, marked on the message, and the AI carries on without it. You can also take a sent attachment out yourself with its ×.
+- **Export transcript** saves a thread's whole story as a Markdown file you can hand to another AI or attach to a bug report: every message, the AI's thinking, each command and tool call with its output and what went back to the AI, permission questions, notices and errors, the connection log, the commands run in the terminal and its recent output. Use the download icon in the session's header, **Export transcript…** in the AI's ⋯ menu, type `/export`, or pick it from a thread's menu in History or the sidebar. Passwords entered in credential cards are masked.
+- Completion now finds programs by path: typing `./TermA`, `../tools/`, `~/bin/` or `.\set` lists the files and folders there, with programs first. A bare name that matches a program in the current folder is offered as `./name`.
+
+### Bug Fixes
+
+- **Fix** on a failed command now hands it to the agent in Agent mode, which finds the cause and fixes it (asking before commands as your permissions say). **Explain** still answers in Chat.
+
 ## [1.1.0] - 2026-12-19
 
 ### Major Feature

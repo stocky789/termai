@@ -24,11 +24,20 @@ pub struct Msg {
     pub calls: Vec<ToolCall>,
     /// Set when this message is a tool's result: the call it answers.
     pub tool_id: Option<String>,
+    /// Pictures and files the person attached to it (attach.rs).
+    pub media: Vec<crate::attach::Media>,
 }
 
 impl Msg {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self { role, text: text.into(), calls: vec![], tool_id: None }
+        Self { role, text: text.into(), calls: vec![], tool_id: None, media: vec![] }
+    }
+    /// The assistant calling tools, and a tool's result.
+    pub fn calling(text: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { calls, ..Self::new(Role::Assistant, text) }
+    }
+    pub fn result(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { tool_id: Some(id.into()), ..Self::new(Role::User, text) }
     }
     pub fn user(text: impl Into<String>) -> Self {
         Self::new(Role::User, text)
@@ -91,6 +100,9 @@ pub struct Answer {
     pub secs: f32,
     /// Tools the model wants run (agent mode), in order.
     pub calls: Vec<ToolCall>,
+    /// Attachments (by id) the service refused: the answer was made without them, and
+    /// they must not be sent again (attach.rs).
+    pub dropped: Vec<String>,
 }
 
 pub struct SessionContext {
@@ -153,7 +165,7 @@ const STYLE: &str = "Write like a senior engineer messaging a colleague: short, 
 - Don't explain what a command does unless asked. Put commands in ```sh blocks.
 - Name exact values (versions, paths, sizes, ports) instead of describing them.";
 
-fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool) -> String {
+fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool, attachments: bool) -> String {
     let place = format!(
         "You are TermAI, an assistant built into a terminal app. The person is working in {} on \"{}\"{}.",
         ctx.shell,
@@ -185,7 +197,8 @@ fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool) -> String {
     };
     let full = if ctx.autonomy == "full" && matches!(mode, Mode::Agent | Mode::Chat) { format!("\n\n{FULL_AUTO_RULES}") } else { String::new() };
     let threads = if mode == Mode::Agent && tools && ctx.threads { format!("\n\n{}", crate::crosstalk::rules("")) } else { String::new() };
-    format!("{place}\n\n{rules}{permissions}{threads}{full}{screen}")
+    let attached = if attachments && mode != Mode::Command { format!("\n\n{}", crate::attach::RULES) } else { String::new() };
+    format!("{place}\n\n{rules}{permissions}{threads}{attached}{full}{screen}")
 }
 
 /// The agent's tools, in OpenAI function-calling form.
@@ -386,7 +399,9 @@ impl Compaction {
 
 /// Rough token count of a history (characters / 4, plus a little per message).
 pub fn estimate_tokens(h: &[Msg]) -> usize {
-    h.iter().map(|m| (m.text.len() + m.calls.iter().map(|c| c.name.len() + c.args.to_string().len()).sum::<usize>()) / 4 + 4).sum()
+    // A picture costs roughly 1.5k tokens whatever its size; other files go by their bytes.
+    let media = |m: &Msg| m.media.iter().map(|x| if x.image { 1500 } else { (x.data.len() / 3).min(60_000) }).sum::<usize>();
+    h.iter().map(|m| (m.text.len() + m.calls.iter().map(|c| c.name.len() + c.args.to_string().len()).sum::<usize>()) / 4 + 4 + media(m)).sum()
 }
 
 /// Keeps the start and end of a long text: `head` + `tail` lines and at most
@@ -571,6 +586,9 @@ pub struct Reply {
     pub result: Result<Answer, String>,
 }
 
+/// The error when no key is set (the settings page words it for itself).
+pub const NO_KEY: &str = "No API key is set. Add one in Settings → AI model, or set OPENAI_API_KEY.";
+
 pub fn api_key() -> Option<String> {
     crate::vault::secret_get(OPENAI_KEY)
         .ok()
@@ -645,11 +663,62 @@ pub fn effort_for_openai(e: &str) -> Option<&'static str> {
     }
 }
 
+/// Which attachments a request leaves out (after the service refused them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MediaCut {
+    /// All are sent.
+    Nothing,
+    /// The ones in messages from this index on (the turn being answered) are left out.
+    From(usize),
+    All,
+}
+
+impl MediaCut {
+    fn cuts(self, msg: usize) -> bool {
+        match self {
+            MediaCut::Nothing => false,
+            MediaCut::From(i) => msg >= i,
+            MediaCut::All => true,
+        }
+    }
+    /// The ids of what this cut leaves out of `history`.
+    fn dropped(self, history: &[Msg]) -> Vec<String> {
+        history.iter().enumerate().filter(|(i, _)| self.cuts(*i)).flat_map(|(_, m)| m.media.iter().map(|x| x.id.clone())).collect()
+    }
+    /// The next, wider cut to try after this one was refused too (None: nothing left to cut).
+    fn wider(self, history: &[Msg]) -> Option<MediaCut> {
+        let has = |from: usize, to: usize| history[from..to].iter().any(|m| !m.media.is_empty());
+        // The turn being answered: everything after the assistant's last message.
+        let new_from = history.iter().rposition(|m| m.role == Role::Assistant).map(|i| i + 1).unwrap_or(0);
+        match self {
+            MediaCut::Nothing if has(new_from, history.len()) && has(0, new_from) => Some(MediaCut::From(new_from)),
+            MediaCut::Nothing if has(0, history.len()) => Some(MediaCut::All),
+            MediaCut::From(_) => Some(MediaCut::All),
+            _ => None,
+        }
+    }
+}
+
+/// A user message's content: plain text, or text and attachment parts. Attachments
+/// that are cut are named as removed instead.
+fn user_content(m: &Msg, cut: bool) -> Value {
+    if m.media.is_empty() {
+        return json!(m.text);
+    }
+    if cut {
+        let gone: Vec<String> = m.media.iter().map(|x| crate::attach::removed_line(&x.name, &x.mime, crate::attach::UNREADABLE)).collect();
+        return json!(format!("{}\n{}", m.text, gone.join("\n")));
+    }
+    let mut parts = vec![json!({"type": "text", "text": m.text})];
+    parts.extend(m.media.iter().map(crate::attach::openai_part));
+    Value::Array(parts)
+}
+
 /// The JSON body for an OpenAI-compatible /chat/completions call.
-fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra]) -> Value {
+fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra], cut: MediaCut) -> Value {
     let tools = extras.contains(&Extra::Tools);
     let mut messages = vec![json!({"role": "system", "content": system})];
-    for m in history {
+    for (i, m) in history.iter().enumerate() {
         if let Some(id) = &m.tool_id {
             messages.push(if tools {
                 json!({"role": "tool", "tool_call_id": id, "content": m.text})
@@ -673,7 +742,11 @@ fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra]) 
             }
             continue;
         }
-        messages.push(json!({"role": if m.role == Role::User {"user"} else {"assistant"}, "content": m.text}));
+        if m.role == Role::User {
+            messages.push(json!({"role": "user", "content": user_content(m, cut.cuts(i))}));
+        } else {
+            messages.push(json!({"role": "assistant", "content": m.text}));
+        }
     }
     let mut body = json!({"model": s.openai_model, "messages": messages});
     if tools {
@@ -736,12 +809,17 @@ fn read_openai(v: &Value) -> Result<Answer, String> {
 
 /// Sends one request; on a 400/422 that names an extra (or any 400 while extras are on),
 /// drops the extras the service refused and tries again, noting what was dropped.
+///
+/// A request the service refuses because of an attachment (a model without vision, a
+/// file type or size it doesn't take) is sent again without the attachments: first
+/// without the new message's, then without any. The answer names what was left out
+/// (`Answer::dropped`) so it is never sent again and the conversation carries on.
 fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Result<Answer, String> {
     let started = std::time::Instant::now();
     let key = api_key();
     let base = s.openai_base_url.trim_end_matches('/');
     if key.is_none() && !is_local_url(base) {
-        return Err("Add your API key in Settings → AI (or set OPENAI_API_KEY).".into());
+        return Err(NO_KEY.into());
     }
     let service = format!("{base} {}", s.openai_model);
     let mut extras: Vec<Extra> = vec![];
@@ -756,10 +834,15 @@ fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Re
         extras.push(Extra::Tools);
     }
     let mut notes = vec![];
+    let attachments = history.iter().any(|m| !m.media.is_empty() || (m.role == Role::User && m.tool_id.is_none() && crate::attach::mentioned(&m.text)));
+    let mut cut = MediaCut::Nothing;
+    // The attachments were cut on an error that named nothing, and went back in once
+    // an extra turned out to be the cause.
+    let (mut cut_blind, mut restored) = (false, false);
     loop {
         let tools = extras.contains(&Extra::Tools);
-        let system = system_prompt(mode, ctx, tools);
-        let body = openai_body(s, &system, history, &extras);
+        let system = system_prompt(mode, ctx, tools, attachments);
+        let body = openai_body(s, &system, history, &extras, cut);
         let mut req = agent().post(format!("{base}/chat/completions")).header("Content-Type", "application/json");
         if let Some(k) = &key {
             req = req.header("Authorization", format!("Bearer {k}"));
@@ -773,13 +856,26 @@ fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Re
                 a.calls = text_actions(&a.text);
             }
             a.notes = notes;
+            a.dropped = cut.dropped(history);
             a.secs = started.elapsed().as_secs_f32();
             return Ok(a);
         }
         let msg = error_text(status, &v);
+        let lower = msg.to_lowercase();
+        let named: Vec<Extra> = extras.iter().copied().filter(|e| e.hints().iter().any(|h| lower.contains(h))).collect();
+        // An attachment the service doesn't take: the error says so, or it is a plain
+        // "bad request" that names nothing we could drop instead.
+        let says_media = crate::attach::blames_media(&msg, false);
+        let refused = !matches!(status, 401 | 403 | 429) && status >= 400 && says_media;
+        let unexplained = matches!(status, 400 | 404 | 413 | 415 | 422) && named.is_empty();
+        if refused || unexplained {
+            if let Some(wider) = cut.wider(history) {
+                cut_blind = !says_media;
+                cut = wider;
+                continue;
+            }
+        }
         if (status == 400 || status == 422) && !extras.is_empty() {
-            let lower = msg.to_lowercase();
-            let named: Vec<Extra> = extras.iter().copied().filter(|e| e.hints().iter().any(|h| lower.contains(h))).collect();
             // An error that names nothing: drop the small extras first, tool calling last.
             let others: Vec<Extra> = extras.iter().copied().filter(|e| *e != Extra::Tools).collect();
             let drop = if !named.is_empty() {
@@ -798,6 +894,10 @@ fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Re
                 }
             }
             extras.retain(|e| !drop.contains(e));
+            if cut != MediaCut::Nothing && cut_blind && !restored {
+                cut = MediaCut::Nothing;
+                restored = true;
+            }
             continue;
         }
         return Err(msg);
@@ -841,8 +941,16 @@ pub fn fetch_models(settings: AiSettings, ticket: u64, out: std::sync::mpsc::Sen
 }
 
 fn error_text(code: u16, v: &Value) -> String {
-    let msg = v["error"]["message"].as_str().or_else(|| v["message"].as_str()).unwrap_or("");
-    format!("The AI service answered {code}: {msg}")
+    let msg = v["error"]["message"].as_str().or_else(|| v["message"].as_str()).map(str::trim).unwrap_or("");
+    if !msg.is_empty() {
+        return format!("The AI service answered {code}: {msg}");
+    }
+    match code {
+        401 => format!("The AI service answered {code}: the API key is missing or wrong"),
+        403 => format!("The AI service answered {code}: access refused for this key"),
+        404 => format!("The AI service answered {code}: not found, check the base URL"),
+        _ => format!("The AI service answered {code}"),
+    }
 }
 
 /// A piece of an AI answer: plain text, or a code block (with its index among
@@ -1072,6 +1180,110 @@ mod tests {
         assert_eq!(a.notes.len(), 1);
     }
 
+    /// Answers each request on `l` with the next of `replies`; returns the request bodies.
+    fn fake_service(l: std::net::TcpListener, replies: Vec<(&'static str, &'static str)>) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
+            let mut seen = vec![];
+            for (code, reply) in replies {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                loop {
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                seen.push(text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default());
+                write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
+            }
+            seen
+        })
+    }
+
+    fn picture(id: &str, name: &str) -> crate::attach::Media {
+        crate::attach::Media { id: id.into(), name: name.into(), mime: "image/png".into(), image: true, data: std::sync::Arc::new(vec![1, 2, 3]), path: None }
+    }
+
+    fn plain_ctx() -> SessionContext {
+        SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into(), threads: false }
+    }
+
+    /// A picture goes out as an image part, with the attachment rules in the system prompt.
+    #[test]
+    fn attachments_are_sent_as_content_parts() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = fake_service(l, vec![("200 OK", r#"{"choices":[{"message":{"content":"a cat"}}]}"#)]);
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        let h = vec![Msg { media: vec![picture("p1", "cat.png")], ..Msg::user("[Attached: cat.png (image/png, 3 B)]\n\nwhat is this?") }];
+        let a = call(&s, Mode::Chat, &plain_ctx(), &h).unwrap();
+        let seen = server.join().unwrap();
+        let body: Value = serde_json::from_str(&seen[0]).unwrap();
+        let parts = &body["messages"][1]["content"];
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQID");
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("Attachments:"));
+        assert!(a.dropped.is_empty());
+    }
+
+    /// The service refuses the picture: the request goes again without it, the answer
+    /// says which attachment was left out, and the conversation carries on.
+    #[test]
+    fn a_refused_attachment_is_left_out_and_the_chat_carries_on() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = fake_service(l, vec![
+            ("400 Bad Request", r#"{"error":{"message":"Invalid image data"}}"#),
+            ("400 Bad Request", r#"{"error":{"message":"Invalid image data"}}"#),
+            ("200 OK", r#"{"choices":[{"message":{"content":"I couldn't read it."}}]}"#),
+        ]);
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        // An older picture that was fine before, an answer, then the new message's picture.
+        let h = vec![
+            Msg { media: vec![picture("old", "old.png")], ..Msg::user("first") },
+            Msg::new(Role::Assistant, "ok"),
+            Msg { media: vec![picture("new", "new.png")], ..Msg::user("and this?") },
+        ];
+        let a = call(&s, Mode::Chat, &plain_ctx(), &h).unwrap();
+        let seen = server.join().unwrap();
+        // Second try: only the new message's picture is cut. Third: all of them.
+        assert!(seen[0].contains("image_url"));
+        let second: Value = serde_json::from_str(&seen[1]).unwrap();
+        assert!(second["messages"][1]["content"].is_array(), "{}", seen[1]);
+        assert!(second["messages"][3]["content"].as_str().unwrap().contains("[Attachment \"new.png\" (image/png) was removed"), "{}", seen[1]);
+        assert!(!seen[2].contains("image_url") && seen[2].contains("old.png"), "{}", seen[2]);
+        assert_eq!(a.text, "I couldn't read it.");
+        assert_eq!(a.dropped, vec!["old".to_string(), "new".to_string()]);
+        assert!(a.notes.is_empty());
+    }
+
+    /// An error that is not about attachments leaves them alone.
+    #[test]
+    fn other_errors_keep_the_attachments() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = fake_service(l, vec![("429 Too Many Requests", r#"{"error":{"message":"Rate limit reached"}}"#)]);
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        let h = vec![Msg { media: vec![picture("p1", "cat.png")], ..Msg::user("what is this?") }];
+        let e = call(&s, Mode::Chat, &plain_ctx(), &h).unwrap_err();
+        assert!(e.contains("429"), "{e}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     /// Manual probe against the person's own configured service: `cargo test probe_live -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -1125,10 +1337,10 @@ mod tests {
     #[test]
     fn full_auto_tells_the_ai_not_to_ask() {
         let mut ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into(), threads: false };
-        let p = system_prompt(Mode::Agent, &ctx, true);
+        let p = system_prompt(Mode::Agent, &ctx, true, false);
         assert!(p.contains("FULL AUTO") && !p.contains("Avoid destructive"), "{p}");
         ctx.autonomy = "ask".into();
-        let p = system_prompt(Mode::Agent, &ctx, true);
+        let p = system_prompt(Mode::Agent, &ctx, true, false);
         assert!(!p.contains("FULL AUTO") && p.contains("Avoid destructive"));
         let mut s = AiSettings::default();
         s.autonomy = "full".into();
@@ -1171,8 +1383,8 @@ mod tests {
         let first = ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "apt-get upgrade -y", "wait_seconds": 60}) };
         let hist = vec![
             Msg::user("upgrade the server"),
-            Msg { role: Role::Assistant, text: String::new(), calls: vec![first], tool_id: None },
-            Msg { role: Role::User, text: "Still running after 60 s".into(), calls: vec![], tool_id: Some("call_1".into()) },
+            Msg::calling(String::new(), vec![first]),
+            Msg::result("call_1", "Still running after 60 s"),
         ];
         let a = call(&s, Mode::Agent, &ctx, &hist).unwrap();
         assert_eq!(a.calls.len(), 1);
@@ -1208,9 +1420,9 @@ mod tests {
         for i in 0..n {
             let id = format!("c{i}");
             let call = ToolCall { id: id.clone(), name: "run_command".into(), args: json!({"command": format!("docker logs app{i}")}) };
-            h.push(Msg { role: Role::Assistant, text: String::new(), calls: vec![call], tool_id: None });
+            h.push(Msg::calling(String::new(), vec![call]));
             let out: String = (0..lines).map(|l| format!("app{i} log line {l} with some text in it\n")).collect();
-            h.push(Msg { role: Role::User, text: format!("Finished, exit code {}, after 1.0 s.\nOutput:\n{out}", i % 2), calls: vec![], tool_id: Some(id) });
+            h.push(Msg::result(id, format!("Finished, exit code {}, after 1.0 s.\nOutput:\n{out}", i % 2)));
         }
         h
     }
@@ -1278,8 +1490,8 @@ mod tests {
         let mut h = vec![Msg::user("write the config")];
         let content: String = (0..3000).map(|i| format!("key{i} = value\n")).collect();
         let call = ToolCall { id: "w".into(), name: "write_file".into(), args: json!({"path": "/etc/app.conf", "content": content}) };
-        h.push(Msg { role: Role::Assistant, text: String::new(), calls: vec![call], tool_id: None });
-        h.push(Msg { role: Role::User, text: "Created /etc/app.conf (3000 lines).".into(), calls: vec![], tool_id: Some("w".into()) });
+        h.push(Msg::calling(String::new(), vec![call]));
+        h.push(Msg::result("w", "Created /etc/app.conf (3000 lines)."));
         h.extend(long_run(5, 1).into_iter().skip(1));
         let c = compact_history(&mut h, 2_000);
         assert!(c.happened());

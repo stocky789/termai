@@ -64,6 +64,8 @@ pub struct ChatItem {
     pub turn: Option<TurnInfo>,
     /// On a prompt: it came from another thread's agent, not from the person (crosstalk.rs).
     pub via: Option<crate::crosstalk::Peer>,
+    /// On a prompt: the images and files attached to it (attach.rs).
+    pub files: Vec<crate::attach::Attachment>,
 }
 
 /// What the AI card of one turn shows in its header.
@@ -184,18 +186,18 @@ pub fn key_bytes(k: &str) -> Option<&'static [u8]> {
 
 impl ChatItem {
     pub fn user(text: String) -> Self {
-        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
+        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
     }
     pub fn assistant(text: String) -> Self {
         let commands = ai::extract_commands(&text);
         let ran = vec![false; commands.len()];
-        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
+        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
     }
     pub fn notice(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
+        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
     }
     pub fn of(kind: ItemKind) -> Self {
-        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
+        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
     }
     pub fn is_message(&self) -> bool {
         matches!(self.kind, ItemKind::Message)
@@ -289,6 +291,13 @@ pub struct Session {
     /// Sent once the session is connected (threads::App::dispatch_queued).
     pub queued: Option<crate::threads::Queued>,
     pub chat_input: String,
+    /// Images and files waiting to go with the next message (attach.rs).
+    pub chat_attach: Vec<crate::attach::Attachment>,
+    /// Attachments (by id) the running coding agent holds in its own conversation: when
+    /// it can't read one, they are taken out and it restarts without them.
+    pub acp_media: Vec<String>,
+    /// Turns of the coding agent that failed in a row.
+    pub acp_errors: u8,
     pub agent_mode: bool,
     pub agent: Option<AgentRun>,
     pub bar_input: String,
@@ -430,6 +439,9 @@ pub struct App {
     /// Whether an AI key is saved in the credential store, read once (not every frame);
     /// None = ask again.
     pub ai_key_state: Option<Result<bool, String>>,
+    /// Creating the default keyring (its prompt is open): the outcome arrives here.
+    #[cfg(target_os = "linux")]
+    pub keyring_job: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     pub ai_test_result: Option<String>,
     /// The model list being fetched: (ticket, base URL it was asked from).
     pub models_fetch: Option<(u64, String)>,
@@ -542,6 +554,8 @@ impl App {
             next_ticket: 1,
             ai_key_input: String::new(),
             ai_key_state: None,
+            #[cfg(target_os = "linux")]
+            keyring_job: None,
             ai_test_result: None,
             models_fetch: None,
             models_error: None,
@@ -1349,27 +1363,32 @@ impl App {
     }
 
     pub fn chat_history(s: &Session) -> Vec<Msg> {
-        Self::chat_history_items(&s.chat)
+        Self::chat_history_items(&s.chat, s.is_local)
     }
 
-    /// The conversation as the model gets it.
-    pub fn chat_history_items(chat: &[ChatItem]) -> Vec<Msg> {
+    /// The conversation as the model gets it. `local`: the session is on this computer
+    /// (attachments then come with the path they are kept at).
+    pub fn chat_history_items(chat: &[ChatItem], local: bool) -> Vec<Msg> {
         let mut out = vec![];
         for c in chat {
             match &c.kind {
-                ItemKind::Message | ItemKind::Nudge => match &c.via {
+                ItemKind::Message | ItemKind::Nudge => {
+                    let (text, media) = crate::attach::compose(&c.text, &c.files, local);
                     // From another thread's agent: the model is told who is speaking.
-                    Some(p) => out.push(Msg::new(c.role, format!("{}{}", p.preamble(), c.text))),
-                    None => out.push(Msg::new(c.role, c.text.clone())),
-                },
+                    let text = match &c.via {
+                        Some(p) => format!("{}{text}", p.preamble()),
+                        None => text,
+                    };
+                    out.push(Msg { media, ..Msg::new(c.role, text) });
+                }
                 ItemKind::Step(st) => {
-                    out.push(Msg { role: Role::Assistant, text: c.text.clone(), calls: vec![st.call.clone()], tool_id: None });
+                    out.push(Msg::calling(c.text.clone(), vec![st.call.clone()]));
                     // Every call needs an answer, also when the person stopped the agent.
                     let r = st.result.clone().unwrap_or_else(|| match st.state {
                         StepState::Approval => STOPPED_AT_APPROVAL.to_string(),
                         _ => STOPPED_RUNNING.to_string(),
                     });
-                    out.push(Msg { role: Role::User, text: r, calls: vec![], tool_id: Some(st.call.id.clone()) });
+                    out.push(Msg::result(st.call.id.clone(), r));
                 }
                 _ => {}
             }
@@ -1386,7 +1405,7 @@ impl App {
     pub(crate) fn send_chat_via(&mut self, sid: u64, text: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
         let engine = self.vault.settings.ai.agent_engine.clone();
         let Some(s) = self.session_mut(sid) else { return };
-        if text.trim().is_empty() || s.thinking {
+        if (text.trim().is_empty() && s.chat_attach.is_empty()) || s.thinking {
             return;
         }
         // A paused thread: reconnect, then send it.
@@ -1409,8 +1428,10 @@ impl App {
                 return;
             }
         }
+        // What was attached goes with this message.
+        let files = self.session_mut(sid).map(|s| std::mem::take(&mut s.chat_attach)).unwrap_or_default();
         if acp_engine {
-            self.send_acp(sid, text, engine, via, ctx);
+            self.send_acp(sid, text, engine, via, files, None, ctx);
             return;
         }
         let plan = self.vault.settings.ai.autonomy == "plan";
@@ -1418,6 +1439,7 @@ impl App {
         let Some(s) = self.session_mut(sid) else { return };
         let mut item = ChatItem::user(text);
         item.via = via;
+        item.files = files;
         s.chat.push(item);
         s.thinking = true;
         let mode = if s.agent_mode && plan {
@@ -1433,7 +1455,7 @@ impl App {
         self.ask_ai(sid, mode, hist, AiPurpose::Chat, ctx);
     }
 
-    /// Handles /clear, /model, /effort, /fast, /mode, /plan, /help. False when it isn't one of ours.
+    /// Handles /clear, /model, /effort, /fast, /mode, /plan, /export, /help. False when it isn't one of ours.
     fn builtin_slash(&mut self, sid: u64, name: &str, arg: &str, ctx: &egui::Context) -> bool {
         let note = |app: &mut App, t: String| {
             if let Some(s) = app.session_mut(sid) {
@@ -1442,6 +1464,7 @@ impl App {
         };
         match name {
             "clear" | "new" => self.new_chat(sid),
+            "export" => self.export_session_transcript(sid, ctx),
             "model" => {
                 if arg.is_empty() {
                     let ai = &self.vault.settings.ai;
@@ -1495,7 +1518,7 @@ impl App {
             }
             "help" | "?" => note(
                 self,
-                "Commands: /clear · /cmd <task> · /model <name> · /effort <auto|low|medium|high|xhigh|max> · /fast [on|off] · /mode <ask|read_only|safe|full|plan> · /plan · /explain. A coding agent's own commands are listed when you type /."
+                "Commands: /clear · /cmd <task> · /model <name> · /effort <auto|low|medium|high|xhigh|max> · /fast [on|off] · /mode <ask|read_only|safe|full|plan> · /plan · /explain · /export. A coding agent's own commands are listed when you type /."
                     .into(),
             ),
             "cmd" | "command" => {
@@ -1579,7 +1602,7 @@ impl App {
         }
         if agent_fast {
             // The agent has its own /fast toggle.
-            self.send_acp(sid, "/fast".into(), engine, None, ctx);
+            self.send_acp(sid, "/fast".into(), engine, None, vec![], None, ctx);
             return;
         }
         if let Some(s) = self.session_mut(sid) {
@@ -1969,6 +1992,8 @@ impl App {
             AiPurpose::Test => {
                 self.ai_test_result = Some(match r.result {
                     Ok(a) => format!("✔ Connected. The model answered: {}", a.text.chars().take(80).collect::<String>()),
+                    // On the page where the key goes: no "go to Settings".
+                    Err(e) if e == ai::NO_KEY => "✖ No API key is saved.".to_string(),
                     Err(e) => format!("✖ {e}"),
                 });
             }
@@ -2003,6 +2028,11 @@ impl App {
                 s.thinking = false;
                 match r.result {
                     Ok(a) => {
+                        // What the service refused is out of the conversation for good.
+                        let gone = drop_attachments(&mut s.chat, &a.dropped, crate::attach::UNREADABLE);
+                        if !gone.is_empty() {
+                            s.chat.push(ChatItem::notice(unreadable_notice(&gone, ai_settings.current_model())));
+                        }
                         for n in &a.notes {
                             s.chat.push(ChatItem::notice(n.clone()));
                         }
@@ -2128,7 +2158,14 @@ impl App {
                 (if code.map(|c| c != 0).unwrap_or(false) { StepState::Failed } else { StepState::Done }, header, code)
             } else if let Some(r) = &run {
                 let took = now - r.began;
+                // cred_app::prompt_answered, by field (the agent is borrowed).
+                let answered = s.term.last_output <= s.cred_handled;
                 let why = match crate::credentials::classify(&last_line, &[], Some(&r.command)) {
+                    Some(d) if asking && answered => format!(
+                        " The {} prompt on screen (\"{}\") was already answered and nothing has printed since: what reads the keyboard now is unknown (its output may not reach this screen). Don't type a secret again.",
+                        d.kind.word(),
+                        d.prompt.trim()
+                    ),
                     Some(d) if asking => format!(
                         " It is waiting at a {} prompt (\"{}\"): call ask_secret so TermAI asks the person securely; never type secrets with send_input.",
                         d.kind.word(),
@@ -2142,7 +2179,7 @@ impl App {
                     format!(
                         "Still running after {} (last output {} ago).{why} Use wait to keep watching, send_input to type into it, or send_input with key ctrl_c to stop it.",
                         secs_label(took),
-                        secs_label(quiet)
+                        secs_label(now - s.term.last_output.max(r.began))
                     ),
                     None,
                 )
@@ -3239,6 +3276,9 @@ impl Session {
             chat_archive: vec![],
             acp_shell_blocks: HashMap::new(),
             chat_input: String::new(),
+            chat_attach: vec![],
+            acp_media: vec![],
+            acp_errors: 0,
             agent_mode: false,
             agent: None,
             bar_input: String::new(),
@@ -3561,6 +3601,46 @@ impl App {
     }
 }
 
+/// Marks attachments (by id) as taken out of the conversation; returns their names.
+pub fn drop_attachments(chat: &mut [ChatItem], ids: &[String], why: &str) -> Vec<String> {
+    let mut names = vec![];
+    for a in chat.iter_mut().flat_map(|c| c.files.iter_mut()).filter(|a| a.live() && ids.contains(&a.id)) {
+        a.dropped = Some(why.to_string());
+        names.push(a.name.clone());
+    }
+    names
+}
+
+/// "shot.png couldn't be read by gpt-x and was removed from this conversation."
+fn unreadable_notice(names: &[String], who: &str) -> String {
+    format!("{} couldn't be read by {who} and {} removed from this conversation.", names.join(", "), if names.len() == 1 { "was" } else { "were" })
+}
+
+/// Ends the session's coding agent; the next message starts a new one, which gets a
+/// recap of the conversation.
+fn close_acp(s: &mut Session) {
+    s.acp = None;
+    s.acp_prompted = false;
+    s.acp_controls = Default::default();
+    s.acp_commands.clear();
+    s.acp_media.clear();
+    s.acp_errors = 0;
+    s.thinking = false;
+    s.acp_open_msg = false;
+}
+
+/// A coding agent failed on attachments it holds: they are taken out of the
+/// conversation and the agent is ended, since its own history still has them.
+pub(crate) fn acp_scrub(s: &mut Session) {
+    let ids = std::mem::take(&mut s.acp_media);
+    let gone = drop_attachments(&mut s.chat, &ids, crate::attach::UNREADABLE);
+    let who = if s.acp_name.is_empty() { "the agent".to_string() } else { s.acp_name.clone() };
+    close_acp(s);
+    if !gone.is_empty() {
+        s.chat.push(ChatItem::notice(unreadable_notice(&gone, &who)));
+    }
+}
+
 impl App {
     /// Starts the coding agent for this session (if it isn't running already) and opens
     /// its session, so its modes, models and options show up.
@@ -3612,6 +3692,8 @@ impl App {
         }
         c.connect();
         s.acp = Some(c);
+        s.acp_media.clear();
+        s.acp_errors = 0;
         s.acp_engine = agent.id.clone();
         s.acp_name = agent.name.clone();
         s.acp_prompted = false;
@@ -3655,10 +3737,12 @@ impl App {
     }
 
     /// Agent mode with an ACP agent: start it for this session if needed, then send the goal.
-    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
+    /// `files`: what the person attached to it. `again`: the prompt (a chat item) is
+    /// sent a second time, to an agent restarted without attachments it couldn't read.
+    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, files: Vec<crate::attach::Attachment>, again: Option<usize>, ctx: &egui::Context) {
         let Some(agent) = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).cloned() else {
             if let Some(s) = self.session_mut(sid) {
-                s.chat.push(ChatItem::notice("That agent isn't set up any more. Pick one in Settings → AI."));
+                s.chat.push(ChatItem::notice("That agent isn't set up any more. Pick one in Settings → Agents."));
             }
             return;
         };
@@ -3673,9 +3757,12 @@ impl App {
         let tools_off = is_claude_agent(&agent.id, &agent.command);
         if let Err(e) = self.start_acp(sid, &agent, ctx) {
             if let Some(s) = self.session_mut(sid) {
-                let mut item = ChatItem::user(text);
-                item.via = via;
-                s.chat.push(item);
+                if again.is_none() {
+                    let mut item = ChatItem::user(text);
+                    item.via = via;
+                    item.files = files;
+                    s.chat.push(item);
+                }
                 s.chat.push(ChatItem::notice(e));
             }
             return;
@@ -3691,13 +3778,24 @@ impl App {
         let moved = !first && !s.is_local && cwd.is_some() && cwd != s.acp_cwd;
         s.acp_cwd = cwd.clone();
         let shown = text.clone();
+        // The attachments: listed in the text (text files with their content), pictures
+        // and other files beside it.
+        let files = match again {
+            Some(i) => s.chat.get(i).map(|c| c.files.clone()).unwrap_or_default(),
+            None => files,
+        };
+        let (text, media) = crate::attach::compose(&text, &files, s.is_local);
+        let about_files = if files.is_empty() { String::new() } else { format!("<context>\n{}\n</context>\n\n", crate::attach::RULES) };
+        s.acp_media.extend(media.iter().map(|m| m.id.clone()));
         // From another thread's agent: the agent is told who is speaking.
         let text = match &via {
             Some(p) => format!("{}{text}", p.preamble()),
             None => text,
         };
         // An agent that starts without the conversation so far (resumed thread, restart).
-        let recap = if first { crate::threads::recap(&s.chat, crate::threads::RECAP_CHARS) } else { String::new() };
+        let before = &s.chat[..again.unwrap_or(s.chat.len()).min(s.chat.len())];
+        let recap = if first { crate::threads::recap(before, crate::threads::RECAP_CHARS) } else { String::new() };
+        let text = format!("{about_files}{text}");
         let text_sent = if moved { format!("<context>\nThe person's shell on the server is now in `{}`.\n</context>\n\n{text}", cwd.as_deref().unwrap_or("")) } else { text };
         let text = &text_sent;
         let prompt = if first {
@@ -3723,13 +3821,50 @@ impl App {
             if recent.trim().is_empty() { format!("{full}{text}") } else { format!("<context>\nTerminal output since your last message:\n```\n{}\n```\n</context>\n\n{full}{text}", recent.trim()) }
         };
         s.acp_mark = s.term.mark();
-        let mut item = ChatItem::user(shown);
-        item.via = via;
-        s.chat.push(item);
+        if again.is_none() {
+            let mut item = ChatItem::user(shown);
+            item.via = via;
+            item.files = files;
+            s.chat.push(item);
+        }
         s.thinking = true;
         s.acp_open_msg = false;
         if let Some(c) = s.acp.as_ref() {
-            c.prompt(prompt);
+            c.prompt(prompt, media);
+        }
+    }
+
+    /// After a coding agent was restarted without attachments it couldn't read: its
+    /// last prompt goes to the new one, so the person doesn't have to ask twice.
+    fn acp_retry(&mut self, sid: u64, ctx: &egui::Context) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let Some(idx) = s.chat.iter().rposition(|c| c.role == Role::User && c.is_message() && !c.is_output) else { return };
+        let (text, via, engine) = (s.chat[idx].text.clone(), s.chat[idx].via.clone(), s.acp_engine.clone());
+        if !engine.is_empty() {
+            self.send_acp(sid, text, engine, via, vec![], Some(idx), ctx);
+        }
+    }
+
+    /// Reads what was pasted, dropped or picked onto the session's next message.
+    pub fn attach(&mut self, sid: u64, incoming: Vec<crate::attach::Incoming>, ctx: &egui::Context) {
+        let keep = self.threads.enabled();
+        let Some(s) = self.session_mut(sid) else { return };
+        for e in crate::attach::add(&mut s.chat_attach, incoming, keep) {
+            self.toast_error(ctx, e);
+        }
+    }
+
+    /// The × on a sent attachment: it leaves the conversation (a coding agent that
+    /// already has it restarts with the next message).
+    pub fn unattach(&mut self, sid: u64, item: usize, id: &str) {
+        let Some(s) = self.session_mut(sid) else { return };
+        if s.thinking || s.agent.is_some() {
+            return;
+        }
+        let Some(a) = s.chat.get_mut(item).and_then(|c| c.files.iter_mut().find(|a| a.id == id)) else { return };
+        a.dropped = Some("the person took it out of the conversation".into());
+        if s.acp_media.iter().any(|m| m == id) {
+            close_acp(s);
         }
     }
 
@@ -3741,6 +3876,7 @@ impl App {
         let mut models_changed = false;
         let mut cred_calls = vec![];
         let mut cross_calls = vec![];
+        let mut retries = vec![];
         for s in &mut self.sessions {
             let Some(c) = s.acp.as_ref() else { continue };
             let evs: Vec<crate::acp::AcpEvent> = c.events.try_iter().collect();
@@ -3947,6 +4083,15 @@ impl App {
                     E::TurnDone(reason) => {
                         s.thinking = false;
                         s.acp_open_msg = false;
+                        // Claude Code reports a request its service refused as its answer
+                        // ("API Error: 400 … Could not process image").
+                        let api_error = s.chat.last().filter(|c| c.is_message() && c.role == Role::Assistant).map(|c| c.text.trim_start()).is_some_and(|t| t.starts_with("API Error") && crate::attach::blames_media(t, true));
+                        if api_error && !s.acp_media.is_empty() {
+                            acp_scrub(s);
+                            retries.push(s.id);
+                            break;
+                        }
+                        s.acp_errors = 0;
                         match reason.as_str() {
                             "end_turn" => {}
                             "cancelled" => s.chat.push(ChatItem::notice("Stopped.")),
@@ -3956,9 +4101,22 @@ impl App {
                         }
                     }
                     E::Error(e) => {
+                        // A turn that failed while the agent holds attachments: when the
+                        // error points at them (or it is the second failure in a row), they
+                        // go, so the conversation can't get stuck on one it can't read.
+                        let in_turn = s.thinking && !e.starts_with("Couldn't change");
+                        let scrub = in_turn && !s.acp_media.is_empty() && (crate::attach::blames_media(&e, true) || s.acp_errors > 0);
+                        if in_turn {
+                            s.acp_errors = s.acp_errors.saturating_add(1);
+                        }
                         s.thinking = false;
                         s.acp_open_msg = false;
                         s.chat.push(ChatItem::notice(e));
+                        if scrub {
+                            acp_scrub(s);
+                            retries.push(s.id);
+                            break;
+                        }
                     }
                     E::Exited(m) => {
                         s.thinking = false;
@@ -3976,6 +4134,9 @@ impl App {
         }
         if models_changed {
             self.mark_dirty(ctx);
+        }
+        for sid in retries {
+            self.acp_retry(sid, ctx);
         }
         for (sid, call) in cred_calls {
             self.acp_cred_call(sid, call, ctx);

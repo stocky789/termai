@@ -908,6 +908,12 @@ pub fn result_no_prompt() -> String {
     json!({"status": "no_password_prompt", "error": "Nothing was typed: the terminal is not waiting at a password prompt, so the value would show on screen. Check the screen (the command may have finished, or it reads the secret in a way that shows typing). Run it so that it asks with its own password prompt, and call this only while that prompt shows."}).to_string()
 }
 
+/// Nothing was typed: the prompt on screen was already answered and nothing has
+/// printed since, so whatever reads the keyboard now is unknown.
+pub fn result_prompt_answered() -> String {
+    json!({"status": "prompt_already_answered", "error": "Nothing was typed: the prompt on screen was already answered and nothing has printed since. Whatever reads the keyboard now is unknown (the program may be running something whose output doesn't reach this screen, such as a full-screen program piped into head), so a secret typed there could end up anywhere. Don't type a secret again; find out what is running first."}).to_string()
+}
+
 pub fn result_sent() -> String {
     json!({"status": "sent"}).to_string()
 }

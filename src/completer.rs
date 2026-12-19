@@ -427,7 +427,10 @@ fn list_local(path: &str) -> Vec<Entry> {
         let ft = e.file_type().ok();
         let link = ft.map(|t| t.is_symlink()).unwrap_or(false);
         let dir = ft.map(|t| t.is_dir()).unwrap_or(false) || (link && std::fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false));
-        out.push(Entry { name, dir, hidden: hidden_attr(&e) });
+        // PATH scanning counts every file as a program on Windows; listings don't (the
+        // engine goes by extension there).
+        let exec = cfg!(unix) && !dir && is_executable(&e);
+        out.push(Entry { name, dir, exec, hidden: hidden_attr(&e) });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
@@ -613,8 +616,9 @@ async fn list_remote(ssh: &SshHandle, cell: &SftpCell, path: &str, home: Option<
         if shell != Shell::Posix {
             return None;
         }
-        let out = ssh_exec(ssh, format!("ls -1Ap -- {}", complete::quote(&path, Shell::Posix))).await?;
-        return Some(out.lines().filter(|l| !l.is_empty()).map(|l| Entry { name: l.trim_end_matches('/').to_string(), dir: l.ends_with('/'), hidden: false }).collect());
+        // -F marks folders `/` and programs `*`; -L follows links to what they point at.
+        let out = ssh_exec(ssh, format!("ls -1ALF -- {}", complete::quote(&path, Shell::Posix))).await?;
+        return Some(out.lines().filter(|l| !l.is_empty()).map(ls_entry).collect());
     };
     let target = to_sftp_path(&path);
     let mut out = vec![];
@@ -626,18 +630,37 @@ async fn list_remote(ssh: &SshHandle, cell: &SftpCell, path: &str, home: Option<
         }
         let md = e.metadata();
         let mut dir = md.is_dir();
-        if md.is_symlink() && links < 64 {
-            links += 1;
-            let full = if target.ends_with('/') { format!("{target}{name}") } else { format!("{target}/{name}") };
-            dir = s.metadata(full).await.map(|m| m.is_dir()).unwrap_or(false);
+        let mut mode = md.permissions;
+        if md.is_symlink() {
+            // A link's own mode is 0777: what it points at decides.
+            mode = None;
+            if links < 64 {
+                links += 1;
+                let full = if target.ends_with('/') { format!("{target}{name}") } else { format!("{target}/{name}") };
+                if let Ok(m) = s.metadata(full).await {
+                    dir = m.is_dir();
+                    mode = m.permissions;
+                }
+            }
         }
-        out.push(Entry { name, dir, hidden: false });
+        let exec = !dir && mode.is_some_and(|m| m & 0o111 != 0);
+        out.push(Entry { name, dir, exec, hidden: false });
         if out.len() >= 5000 {
             break;
         }
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     Some(out)
+}
+
+/// A line of `ls -1ALF`: the name without its type mark (`/` folder, `*` program,
+/// `|` pipe, `=` socket, `@` broken link).
+fn ls_entry(l: &str) -> Entry {
+    let (name, mark) = match l.char_indices().last() {
+        Some((i, c @ ('/' | '*' | '|' | '=' | '@'))) => (&l[..i], Some(c)),
+        _ => (l, None),
+    };
+    Entry { name: name.to_string(), dir: mark == Some('/'), exec: mark == Some('*'), hidden: false }
 }
 
 /// PowerShell's -EncodedCommand: base64 of the UTF-16LE script (no quoting trouble

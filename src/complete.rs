@@ -645,6 +645,8 @@ pub enum Want {
 pub struct Entry {
     pub name: String,
     pub dir: bool,
+    /// A file with an execute bit (POSIX listings; Windows runs by extension instead).
+    pub exec: bool,
     /// Hidden or system (Windows attributes); dot-files count as hidden anyway.
     pub hidden: bool,
 }
@@ -936,9 +938,12 @@ pub fn complete(input: &str, caret: usize, src: &Sources) -> Completion {
     let mut auto = !w.is_empty();
     match &ctx.expect {
         Expect::Nothing => auto = false,
+        // `./run.sh`, `~/bin/x`, `../tool`, `.\app.exe`: a program by its path.
+        Expect::Command if path_like(w, src) => paths(&mut out, w, ArgKind::Path, false, true),
         Expect::Command => {
             if !w.is_empty() {
                 commands(&mut out, w);
+                programs_here(&mut out, w);
             }
         }
         Expect::Option { chain, used } => options(&mut out, w, chain, used),
@@ -961,13 +966,13 @@ pub fn complete(input: &str, caret: usize, src: &Sources) -> Completion {
                     auto |= arg_auto(a);
                     arg_items(&mut out, w, a, &ctx, None, cd);
                 }
-                None if !*subs && !w.is_empty() => paths(&mut out, w, ArgKind::Path, false),
+                None if !*subs && !w.is_empty() => paths(&mut out, w, ArgKind::Path, false, false),
                 None => {}
             }
         }
         Expect::Path => {
             if !w.is_empty() {
-                paths(&mut out, w, ArgKind::Path, false);
+                paths(&mut out, w, ArgKind::Path, false, false);
             }
         }
     }
@@ -1100,7 +1105,7 @@ fn arg_items(out: &mut Out, w: &str, a: &'static Arg, ctx: &Ctx, opt: Option<&'s
         }
     };
     match a.kind {
-        ArgKind::Path | ArgKind::File | ArgKind::Dir => paths(out, w, a.kind, cd),
+        ArgKind::Path | ArgKind::File | ArgKind::Dir => paths(out, w, a.kind, cd, false),
         ArgKind::Command => {
             if !w.is_empty() {
                 commands(out, w);
@@ -1157,12 +1162,59 @@ fn hosts(out: &mut Out, w: &str) {
     }
 }
 
+/// The separators a path may use in this session.
+fn seps(src: &Sources) -> &'static [char] {
+    if src.win || src.shell != Shell::Posix {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
+/// A command word written as a path (`./x`, `../x`, `~/x`, `/usr/bin/x`, `.\x`).
+fn path_like(w: &str, src: &Sources) -> bool {
+    w.contains(seps(src)) || w == "~"
+}
+
+/// Extensions Windows runs as programs.
+const WIN_EXEC: &[&str] = &["exe", "bat", "cmd", "com", "ps1", "msi"];
+
+/// Whether a listed file can be run: its execute bit, or on Windows its extension.
+fn runnable(e: &Entry, src: &Sources) -> bool {
+    !e.dir && (e.exec || ((src.win || src.shell != Shell::Posix) && e.name.rsplit_once('.').is_some_and(|(_, x)| WIN_EXEC.iter().any(|w| w.eq_ignore_ascii_case(x)))))
+}
+
+/// A bare command word that names a program in the current folder: offered as
+/// `./name` (POSIX and PowerShell need the path; cmd runs it by name), after the
+/// commands it may also match.
+fn programs_here(out: &mut Out, w: &str) {
+    let src = out.src;
+    if w.chars().count() < 2 {
+        return;
+    }
+    let Some(cwd) = src.cwd else { return };
+    let key = normalize(cwd);
+    out.wants.push(Want::Dir(key.clone()));
+    let Some(list) = src.dirs.get(&key) else { return };
+    let lower = w.to_lowercase();
+    let lead = match src.shell {
+        Shell::Cmd => "",
+        _ if src.win => ".\\",
+        _ => "./",
+    };
+    for e in list.iter().filter(|e| runnable(e, src) && e.name.to_lowercase().starts_with(&lower)) {
+        let raw = format!("{lead}{}", e.name);
+        out.push(Kind::File, w, &raw, Some(&e.name), format!("{} ", quote(&raw, src.shell)), "Program in this folder", -40);
+    }
+}
+
 /// Files and folders for the word (Dir: folders only). `cd` adds recent folders when
-/// nothing is typed, and z-style jumps when no folder here matches.
-fn paths(out: &mut Out, w: &str, kind: ArgKind, cd: bool) {
+/// nothing is typed, and z-style jumps when no folder here matches. `run`: the word is
+/// the command, so programs come first and other files after them.
+fn paths(out: &mut Out, w: &str, kind: ArgKind, cd: bool, run: bool) {
     let src = out.src;
     let shell = src.shell;
-    let seps: &[char] = if src.win || shell != Shell::Posix { &['/', '\\'] } else { &['/'] };
+    let seps = seps(src);
     let split = w.rfind(seps).map(|p| p + 1).unwrap_or(0);
     let (dir_part, base) = w.split_at(split);
     // The separator a folder gets: `\` on Windows unless the person typed `/`.
@@ -1201,7 +1253,12 @@ fn paths(out: &mut Out, w: &str, kind: ArgKind, cd: bool) {
                 let full = if key.ends_with('/') { format!("{key}{}", e.name) } else { format!("{key}/{}", e.name) };
                 let bias = src.recent.iter().find(|d| d.path == full).map(|d| (frecency(d, src.now) * 10.0).min(200.0) as i32).unwrap_or(0) + if e.dir { 5 } else { 0 };
                 let (display, insert) = if e.dir { (format!("{}{sep}", e.name), quote(&format!("{raw}{sep}"), shell)) } else { (e.name.clone(), format!("{} ", quote(&raw, shell))) };
-                if out.push(if e.dir { Kind::Dir } else { Kind::File }, base, &display, Some(&e.name), insert, "", bias) && e.dir && e.name.to_lowercase().starts_with(&lower_base) {
+                let (desc, bias) = match (run, e.dir, runnable(e, src)) {
+                    (true, false, true) => ("Program", bias + 60),
+                    (true, false, false) => ("", bias - 60),
+                    _ => ("", bias),
+                };
+                if out.push(if e.dir { Kind::Dir } else { Kind::File }, base, &display, Some(&e.name), insert, desc, bias) && e.dir && e.name.to_lowercase().starts_with(&lower_base) {
                     child_prefix = true;
                 }
             }
@@ -1480,15 +1537,17 @@ mod tests {
     }
 
     fn e(name: &str, dir: bool) -> Entry {
-        Entry { name: name.into(), dir, hidden: false }
+        Entry { name: name.into(), dir, exec: false, hidden: false }
     }
 
     fn fx() -> Fx {
         let mut dirs = HashMap::new();
         dirs.insert("/home/me".into(), vec![e("apps", true), e("my notes", true), e("logs", true), e(".ssh", true), e("deploy.sh", false), e("README.md", false), e(".bashrc", false)]);
         dirs.insert("/home/me/apps".into(), vec![e("shop-api", true), e("web", true)]);
-        dirs.insert("C:/".into(), vec![e("Users", true), e("Windows", true), e("pagefile.sys", false), Entry { name: "$Recycle.Bin".into(), dir: true, hidden: true }]);
-        dirs.insert("C:/Users/me".into(), vec![e("Documents", true), e("Downloads", true), e("NTUSER.DAT", false)]);
+        dirs.insert("C:/".into(), vec![e("Users", true), e("Windows", true), e("pagefile.sys", false), Entry { name: "$Recycle.Bin".into(), dir: true, exec: false, hidden: true }]);
+        dirs.insert("C:/Users/me".into(), vec![e("Documents", true), e("Downloads", true), e("NTUSER.DAT", false), e("setup.exe", false)]);
+        let x = |name: &str| Entry { name: name.into(), dir: false, exec: true, hidden: false };
+        dirs.insert("/home/me/Downloads".into(), vec![x("TermAI-1.1.0-x86_64.AppImage"), e("Termux-notes.txt", false), e("Templates", true)]);
         let mut dynamic = HashMap::new();
         dynamic.insert(Want::Dyn(Dyn::GitBranch, Some("/home/me".into())), parse_dyn(Dyn::GitBranch, "refs/heads/main\nrefs/heads/feature/login\nrefs/remotes/origin/HEAD\nrefs/remotes/origin/main\n"));
         let recent = vec![
@@ -1540,6 +1599,36 @@ mod tests {
         let h: Vec<&Item> = c.items.iter().filter(|i| i.kind == Kind::History).collect();
         assert_eq!(h[0].display, "git checkout feature/login");
         assert!(h[0].whole_line);
+    }
+
+    #[test]
+    fn programs_by_path_and_in_this_folder() {
+        let f = fx();
+        // `./TermA`: the folder's entries, the program first, with a path the shell runs.
+        let c = run(&f, "./TermA", Shell::Posix, "/home/me/Downloads");
+        assert!(c.auto);
+        assert_eq!(c.items[0].display, "TermAI-1.1.0-x86_64.AppImage");
+        assert_eq!(c.items[0].insert, "./TermAI-1.1.0-x86_64.AppImage ");
+        assert_eq!(c.items[0].desc, "Program");
+        assert!(c.wants.contains(&Want::Dir("/home/me/Downloads".into())));
+        // `./` alone: programs, then folders, then other files.
+        let c = run(&f, "./", Shell::Posix, "/home/me/Downloads");
+        assert_eq!(disp(&c), ["TermAI-1.1.0-x86_64.AppImage", "Templates/", "Termux-notes.txt"]);
+        // Other folders by path: `../`, `~/`, absolute.
+        let c = run(&f, "~/de", Shell::Posix, "/srv");
+        assert_eq!(c.items[0].insert, "~/deploy.sh ");
+        let c = run(&f, "../Downloads/Ter", Shell::Posix, "/home/me/apps");
+        assert_eq!(c.items[0].insert, "../Downloads/TermAI-1.1.0-x86_64.AppImage ");
+        // A bare word: commands first, then `./program` from this folder (not plain files).
+        let c = run(&f, "TermA", Shell::Posix, "/home/me/Downloads");
+        let it = c.items.iter().find(|i| i.desc == "Program in this folder").expect("program here");
+        assert_eq!(it.insert, "./TermAI-1.1.0-x86_64.AppImage ");
+        assert!(!disp(&c).iter().any(|d| d.contains("Termux")));
+        // Windows: runnable by extension, `.\` for PowerShell.
+        let c = run(&f, "set", Shell::PowerShell, "C:/Users/me");
+        assert!(c.items.iter().any(|i| i.insert == ".\\setup.exe "), "{:?}", disp(&c));
+        let c = run(&f, ".\\se", Shell::PowerShell, "C:/Users/me");
+        assert_eq!(c.items[0].insert, ".\\setup.exe ");
     }
 
     #[test]
