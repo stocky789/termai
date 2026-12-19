@@ -504,7 +504,6 @@ fn check_simple(src: &str, sc: &Simple) -> Option<DangerInfo> {
         }
     }
     add(check_program(sc));
-    drop(add);
     // Anything else run with sudo that isn't plainly read-only: a privileged write.
     if best.is_none() && sc.sudo && !sc.prog.is_empty() {
         // The command's own words (redirections judged separately; /dev/null is harmless).
