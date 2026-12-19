@@ -29,6 +29,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.2.2] - 2026-12-19
+
+### Miscellaneous
+
+- Linux builds no longer fail when the build machine's Microsoft package sources are unavailable.
+
 ## [1.2.1] - 2026-12-19
 
 ### Bug Fixes
