@@ -1,0 +1,72 @@
+[package]
+name = "termai"
+version = "0.1.0"
+edition = "2021"
+description = "TermAI - an open-source SSH client and terminal with built-in AI help"
+license = "GPL-3.0-or-later"
+authors = ["The TermAI contributors"]
+
+# Shown in the Windows exe's Properties › Details (build.rs).
+[package.metadata.termai]
+publisher = "The TermAI contributors"
+copyright_year = "2026"
+
+# The .deb (packaging/linux/package.sh deb, which renders the icons first). libgl1, libegl1,
+# libxkbcommon* and libwayland* are listed by hand: winit and glutin load them with dlopen,
+# so dpkg-shlibdeps can't see them.
+[package.metadata.deb]
+maintainer = "The TermAI contributors"
+copyright = "2026, The TermAI contributors"
+license-file = ["LICENSE", "0"]
+extended-description = "An open-source SSH client and terminal with built-in AI help."
+section = "net"
+priority = "optional"
+depends = "$auto, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1"
+recommends = "gnome-keyring, xdg-desktop-portal"
+assets = [
+  ["target/release/termai", "usr/bin/", "755"],
+  ["packaging/linux/termai.desktop", "usr/share/applications/", "644"],
+  ["target/linux-icons/hicolor/scalable/apps/termai.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+  ["target/linux-icons/hicolor/16x16/apps/termai.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+  ["target/linux-icons/hicolor/24x24/apps/termai.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+  ["target/linux-icons/hicolor/32x32/apps/termai.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+  ["target/linux-icons/hicolor/48x48/apps/termai.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+  ["target/linux-icons/hicolor/64x64/apps/termai.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+  ["target/linux-icons/hicolor/128x128/apps/termai.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+  ["target/linux-icons/hicolor/256x256/apps/termai.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+  ["target/linux-icons/hicolor/512x512/apps/termai.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+]
+
+[build-dependencies]
+resvg = { version = "0.51", default-features = false }
+winresource = "0.1"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11", "clipboard", "links", "persistence"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+vt100 = "0.18"
+portable-pty = "0.9"
+ureq = { version = "3", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+# SVG host icons; no svgz (unbounded gzip), external files are never loaded (host_icons.rs).
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+ring = "0.17"
+data-encoding = "2"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+ttf-parser = "0.25"
+rand = { version = "0.10", features = ["thread_rng"] }
+
+# The window handle, to ask Windows for the blurred backdrop of glass themes (glass.rs).
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"

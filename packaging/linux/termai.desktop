@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TermAI
+GenericName=SSH Client and Terminal
+Comment=SSH client and terminal with built-in AI help
+Exec=termai
+Icon=termai
+Terminal=false
+Categories=System;TerminalEmulator;Network;
+Keywords=ssh;terminal;sftp;ai;
+StartupWMClass=termai
+StartupNotify=true

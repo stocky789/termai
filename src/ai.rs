@@ -1,0 +1,1305 @@
+//! The AI helper: talks to any OpenAI-compatible service (OpenAI/ChatGPT,
+//! OpenRouter, Groq, Ollama, LM Studio, Claude proxies…), using the
+//! person's own key. No account, no subscription, nothing sent anywhere else.
+
+use eframe::egui;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+use crate::vault::AiSettings;
+
+pub const OPENAI_KEY: &str = "ai-openai-key";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug)]
+pub struct Msg {
+    pub role: Role,
+    pub text: String,
+    /// Tools the assistant called in this message (agent mode).
+    pub calls: Vec<ToolCall>,
+    /// Set when this message is a tool's result: the call it answers.
+    pub tool_id: Option<String>,
+}
+
+impl Msg {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into(), calls: vec![], tool_id: None }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::new(Role::User, text)
+    }
+}
+
+/// One tool call from the model: which tool, with which arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+impl ToolCall {
+    pub fn str(&self, key: &str) -> String {
+        match &self.args[key] {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            v => v.to_string(),
+        }
+    }
+    pub fn num(&self, key: &str) -> Option<f64> {
+        let v = &self.args[key];
+        v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches('s').parse().ok()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Plain words to one shell command, shown in the command bar.
+    Command,
+    /// Explain a piece of output, an error or a command.
+    Explain,
+    /// Chat beside the session; may suggest commands with Run buttons.
+    Chat,
+    /// Agent: works towards a goal, running commands you approve and reading their output.
+    Agent,
+    /// Agent in "plan only" autonomy: a plan with commands, nothing runs.
+    Plan,
+}
+
+/// Token counts the service reported for one answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+/// One answer, with what came along with it.
+#[derive(Clone, Debug, Default)]
+pub struct Answer {
+    pub text: String,
+    /// The model's reasoning, when the service returns it.
+    pub thinking: String,
+    pub usage: Option<Usage>,
+    /// Things worth telling the person (e.g. "this service ignores fast mode").
+    pub notes: Vec<String>,
+    pub secs: f32,
+    /// Tools the model wants run (agent mode), in order.
+    pub calls: Vec<ToolCall>,
+}
+
+pub struct SessionContext {
+    pub host: String,
+    pub os_hint: String,
+    pub shell: String,
+    pub screen: String,
+    /// The person's permission setting ("full" = run anything without asking).
+    pub autonomy: String,
+}
+
+/// Told to the AI when the person chose Full auto: no confirmations, no interactive prompts.
+pub const FULL_AUTO_RULES: &str = "The person has chosen FULL AUTO: they have already approved every command, including ones that change, restart, install or delete things. Do not ask for confirmation or permission and do not stop to warn; just run what the goal needs. Only ask when you truly lack information only the person has (never for a password or other secret: those are asked for securely by TermAI, see Credentials). Keep commands non-interactive so nothing waits for a keypress: use -y / --yes / --noconfirm, DEBIAN_FRONTEND=noninteractive, --no-pager, and avoid editors and pagers.";
+
+/// How the built-in agent works (written for TermAI; the behaviour follows what
+/// terminal agents like Warp's do: keep going with tools until the job is done,
+/// watch long-running commands instead of giving up, and talk only at the end).
+const AGENT_RULES: &str = "You are an autonomous agent working in the person's real terminal session (it may be an SSH connection to a server). Reach the person's goal yourself by using the tools; keep going until it is fully done and checked.
+
+How to work:
+- Keep working through as many steps as the goal needs. Do not stop after one check, and do not hand the work back early. After each result, decide the next step and call the next tool straight away.
+- Do not chat while working. Between tool calls write nothing at all. No greetings, no plans, no progress reports, no \"let me…\" messages.
+- Long-running commands (installs, upgrades, builds, downloads, restarts, log waits): run_command reports back after wait_seconds even if the command has not finished. If it is still running, call wait to keep watching, again and again if needed. Patience is normal: big jobs take many minutes. Only stop a command (send_input with key ctrl_c) when it is clearly stuck or wrong.
+- If a command is waiting for input (a [Y/n] prompt, a pager, a menu), answer it with send_input. Prefer commands that never ask: -y, --yes, --no-pager, DEBIAN_FRONTEND=noninteractive, SYSTEMD_PAGER=cat, and no editors.
+- When something fails, read the error, find the cause, fix it and try again. After repeated failures, try a different approach. To wait for something to come up (a service, a port, a container), use wait or a short polling loop and then check again.
+- Commands run one at a time in the same shell, so the working directory and variables carry over. Never start a new command while one is still running: wait for it, answer it or stop it first.
+- Files: look at them with read_file and change them with edit_file (replace one exact piece of text) or write_file (a whole new file), not with cat, sed, echo or heredocs. Read a file before editing it, and copy old_text exactly from what you read (without the line numbers). The file tools work on the session's machine as the login user: when a file needs root, or the shell is inside sudo -i, su or a nested ssh, use run_command with sudo instead. Use run_command for everything that isn't reading or changing a file.
+- Verify the result before you finish (status, logs, a test request…).
+- Use ask_user only when you truly need something only the person knows (a choice between options with real trade-offs, a name or address). Then stop and wait for their answer. Never use it for passwords or other secrets.
+
+Credentials (passwords, passphrases, usernames, tokens, 2FA codes):
+- Just run the command that needs them (plain `sudo …`, `git push`, `ssh`, `mysql -p`, `docker login -u NAME --password-stdin`). When it waits at a prompt, call ask_secret (kind, a label such as \"sudo password for deploy\", and a target such as \"deploy@web-01\"): TermAI shows the person a secure field and types what they enter straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\"; then call wait to see how the command went.
+- For logins with several prompts, call request_credentials first (one card, e.g. username + token), then send_secret with each handle when its prompt appears (submit \"eof\" for --password-stdin).
+- NEVER ask the person to type or paste a secret into the chat, never send one with send_input, and never put one on a command line, in an environment variable or in a file: no `sudo -S`, no `echo … |`, no --password=…, no -p<password>. If they decline, pick another way or stop.
+- If TermAI already shows its secure prompt for a waiting command (you are told the person is entering credentials), don't type into the command; wait.
+
+When the goal is reached, or it truly cannot be reached, reply once WITHOUT calling a tool. That reply ends your turn, so never use it for an in-between update.
+
+{STYLE}
+For the final reply: lead with the result or answer in the first sentence. Then add only what the person must know or still do. Don't list every step you took (the app already shows each command and its output), don't repeat output they can see, and don't add a \"Summary\" section.";
+
+/// The same agent for services without tool calling: actions written as text.
+const AGENT_TEXT_ACTIONS: &str = "This service has no tool calling, so act through text. Each reply holds exactly ONE action and nothing else:
+- run a command: a ```sh code block with the command (add a line WAIT: <seconds> above it to watch it longer than 30 seconds)
+- keep watching a running command: a line WAIT: <seconds>
+- type into a running program: a line SEND: <text> (it is followed by Enter), or KEY: ctrl_c / ctrl_d / enter / q / y / n
+- read a file: a line READ: <path> (change files with commands)
+- ask the person: a line QUESTION: <question>
+The result of each action comes back as the next message. Your final summary (no action) starts with DONE:.
+When a command waits for a password, passphrase, username or code, never SEND it and never ask for it: TermAI asks the person securely and types it in itself. Just WAIT.";
+
+/// How every answer should read: short and plain (the person found long answers
+/// tiring, 2026-12-18).
+const STYLE: &str = "Write like a senior engineer messaging a colleague: short, plain and direct.
+- Usually 1–3 sentences. Go longer only when the person asked for detail or there are several separate findings.
+- No headings, no tables, no bold, no emoji. Use a short bullet list only for 3 or more separate items.
+- No preamble (\"Great question\", \"Sure\", restating the request) and no closing offers (\"Let me know if…\", \"Want me to…?\").
+- Don't explain what a command does unless asked. Put commands in ```sh blocks.
+- Name exact values (versions, paths, sizes, ports) instead of describing them.";
+
+fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool) -> String {
+    let place = format!(
+        "You are TermAI, an assistant built into a terminal app. The person is working in {} on \"{}\"{}.",
+        ctx.shell,
+        ctx.host,
+        if ctx.os_hint.is_empty() { String::new() } else { format!(" (system: {})", ctx.os_hint) }
+    );
+    let rules_text = AGENT_RULES.replace("{STYLE}", STYLE);
+    let agent = if tools { rules_text } else { format!("{rules_text}\n\n{AGENT_TEXT_ACTIONS}") };
+    let rules = match mode {
+        Mode::Command => "Turn the request into a single shell command for this system. Reply with the command only: no explanation, no code fences, no leading $. Join steps with && when needed. Prefer safe, non-destructive forms.".to_string(),
+        Mode::Explain => format!("Explain the given terminal text in 1–3 sentences: what it means or what went wrong. If something needs fixing, give the command that fixes it in a ```sh code block.\n\n{STYLE}"),
+        Mode::Chat => format!("Answer the question directly. When a command would help, put each one in its own ```sh code block so the app can show a Run button. Warn in a few words before anything destructive.\n\n{STYLE}"),
+        Mode::Agent => agent,
+        Mode::Plan => "Plan only: do not run anything. Write a short numbered plan toward the person's goal, one line per step. Put each command in its own ```sh code block under its step, and mark steps that change or delete things. The person will run the steps themselves. No introduction or closing remarks.".to_string(),
+    };
+    let permissions = if mode != Mode::Agent {
+        String::new()
+    } else {
+        match ctx.autonomy.as_str() {
+            "full" => String::new(),
+            "ask" => "\n\nThe person approves each command before it runs. If they skip one, you are told; then pick another way. Avoid destructive commands unless the goal needs them.".to_string(),
+            _ => "\n\nSome commands run straight away and others wait for the person's OK; you just call the tools. If they skip one, you are told; then pick another way. Avoid destructive commands unless the goal needs them.".to_string(),
+        }
+    };
+    let screen = if ctx.screen.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRecent terminal output (most recent last):\n```\n{}\n```", ctx.screen.trim_end())
+    };
+    let full = if ctx.autonomy == "full" && matches!(mode, Mode::Agent | Mode::Chat) { format!("\n\n{FULL_AUTO_RULES}") } else { String::new() };
+    format!("{place}\n\n{rules}{permissions}{full}{screen}")
+}
+
+/// The agent's tools, in OpenAI function-calling form.
+pub fn agent_tools() -> Value {
+    let f = |name: &str, description: &str, parameters: Value| json!({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}});
+    json!([
+        f(
+            "run_command",
+            "Run one shell command in the person's terminal session and get its output and exit code. If it has not finished after wait_seconds you get the output so far and it keeps running; then use wait, send_input, or send_input with key ctrl_c.",
+            json!({"type": "object", "properties": {
+                "command": {"type": "string", "description": "The command line to run."},
+                "description": {"type": "string", "description": "A short plain-English summary of what this command does, shown to the person instead of the raw command (e.g. \"Check firewall rules\"). Under 8 words."},
+                "wait_seconds": {"type": "integer", "description": "How long to watch before reporting back if it is still running (default 30, max 600). Use more for installs, builds and other long jobs."}
+            }, "required": ["command"]})
+        ),
+        f(
+            "wait",
+            "Keep watching the command that is still running (or simply pause when nothing runs) for up to this many seconds. Comes back early when the command finishes or looks like it is waiting for input. Returns the new output.",
+            json!({"type": "object", "properties": {
+                "seconds": {"type": "integer", "description": "1 to 600."}
+            }, "required": ["seconds"]})
+        ),
+        f(
+            "send_input",
+            "Type into the program that is running in the terminal: answer a prompt, drive a menu or pager, or press a control key. Returns the screen afterwards. Never for passwords, passphrases, tokens or codes: use ask_secret.",
+            json!({"type": "object", "properties": {
+                "text": {"type": "string", "description": "Text to type. Enter is pressed after it unless enter is false."},
+                "enter": {"type": "boolean", "description": "Press Enter after the text (default true)."},
+                "key": {"type": "string", "enum": ["ctrl_c", "ctrl_d", "ctrl_z", "enter", "escape", "tab", "up", "down", "q", "space"], "description": "A single key to press instead of text."}
+            }})
+        ),
+        f(
+            "ask_secret",
+            "ALWAYS use this when a command you ran is waiting for a password, passphrase, username, token or 2FA code. TermAI shows the person a secure field and types their answer straight into the running command (followed by Enter); you never see a secret. Returns {\"status\":\"entered\"} (for kind username also \"value\"), {\"status\":\"declined\"} (Ctrl+C was sent), or {\"status\":\"no_running_command\"} (start the command with run_command first). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
+            json!({"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["password", "passphrase", "username", "otp", "token", "other"], "description": "What the prompt asks for (default password)."},
+                "label": {"type": "string", "description": "Shown to the person, e.g. \"sudo password for deploy on web-01\"."},
+                "target": {"type": "string", "description": "What it is for, e.g. \"deploy@web-01\", \"https://github.com\", \"~/.ssh/id_ed25519\" (lets TermAI offer a saved value)."},
+                "submit": {"type": "string", "enum": ["enter", "none", "eof"], "description": "After the value: enter (default), none, or eof (Ctrl+D, for --password-stdin)."}
+            }, "required": ["label"]})
+        ),
+        f(
+            "request_credentials",
+            "Collect several credentials in ONE secure card before their prompts appear (e.g. username + token for docker login or git). Nothing is typed yet. Returns handles for the secrets (pass each to send_secret when its prompt shows) and usernames in plain text. Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
+            json!({"type": "object", "properties": {
+                "label": {"type": "string", "description": "Shown to the person, e.g. \"Sign in to GitHub\"."},
+                "target": {"type": "string", "description": "What it is for, e.g. \"https://github.com\"."},
+                "fields": {"type": "array", "items": {"type": "object", "properties": {
+                    "id": {"type": "string", "description": "Short id, e.g. user or pass."},
+                    "kind": {"type": "string", "enum": ["password", "passphrase", "username", "otp", "token", "other"]},
+                    "label": {"type": "string", "description": "e.g. \"GitHub username\", \"Personal access token\"."}
+                }, "required": ["id", "kind", "label"]}}
+            }, "required": ["label", "fields"]})
+        ),
+        f(
+            "send_secret",
+            "Type a secret collected with request_credentials (by its handle) into the running command, e.g. at its password prompt, or with submit eof for --password-stdin. You never see the value. Returns {\"status\":\"sent\"} or an error (unknown or expired handle, nothing running). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
+            json!({"type": "object", "properties": {
+                "handle": {"type": "string", "description": "A handle from request_credentials."},
+                "submit": {"type": "string", "enum": ["enter", "none", "eof"], "description": "After the value: enter (default), none, or eof (Ctrl+D)."}
+            }, "required": ["handle"]})
+        ),
+        f(
+            "ask_user",
+            "Ask the person something only they can answer, then stop until they reply. Do not use it for permission (the app handles that) or progress updates.",
+            json!({"type": "object", "properties": {
+                "question": {"type": "string"}
+            }, "required": ["question"]})
+        ),
+        f(
+            "read_file",
+            "Read a text file on the session's machine (over SFTP for SSH sessions). Returns numbered lines, at most 2000 lines or about 50 KB per call; use offset and limit for big files. Relative paths start in the shell's current folder.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Absolute path, ~/path, or a path relative to the shell's current folder."},
+                "offset": {"type": "integer", "description": "First line to read, counting from 1 (default 1)."},
+                "limit": {"type": "integer", "description": "How many lines to read (default and max 2000)."}
+            }, "required": ["path"]})
+        ),
+        f(
+            "edit_file",
+            "Change a file by replacing one exact piece of text. old_text must appear exactly once in the file (copy it from read_file without the line numbers, with its indentation; add surrounding lines if it is not unique). The person may see the diff and approve it first.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string", "description": "The exact text to replace."},
+                "new_text": {"type": "string", "description": "The text to put in its place (may be empty to delete)."}
+            }, "required": ["path", "old_text", "new_text"]})
+        ),
+        f(
+            "write_file",
+            "Create a file, or replace a file's whole content. An existing file keeps its owner and permissions; missing folders are created. Prefer edit_file for changes to an existing file.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string", "description": "The complete new content of the file."}
+            }, "required": ["path", "content"]})
+        )
+    ])
+}
+
+/// Reads actions from a text reply (for services without tool calling).
+pub fn text_actions(text: &str) -> Vec<ToolCall> {
+    let id = || format!("text-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let line_value = |prefix: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(prefix).map(|v| v.trim().to_string()));
+    if text.trim_start().starts_with("DONE:") {
+        return vec![];
+    }
+    let wait = line_value("WAIT:").and_then(|v| v.trim_end_matches('s').trim().parse::<f64>().ok());
+    if let Some(cmd) = extract_commands(text).into_iter().next() {
+        let mut args = json!({"command": cmd});
+        if let Some(w) = wait {
+            args["wait_seconds"] = json!(w);
+        }
+        return vec![ToolCall { id: id(), name: "run_command".into(), args }];
+    }
+    if let Some(p) = line_value("READ:").filter(|p| !p.is_empty()) {
+        return vec![ToolCall { id: id(), name: "read_file".into(), args: json!({"path": p}) }];
+    }
+    if let Some(q) = line_value("QUESTION:") {
+        return vec![ToolCall { id: id(), name: "ask_user".into(), args: json!({"question": q}) }];
+    }
+    if let Some(t) = line_value("SEND:") {
+        return vec![ToolCall { id: id(), name: "send_input".into(), args: json!({"text": t}) }];
+    }
+    if let Some(k) = line_value("KEY:") {
+        return vec![ToolCall { id: id(), name: "send_input".into(), args: json!({"key": k.to_lowercase()}) }];
+    }
+    if let Some(w) = wait {
+        return vec![ToolCall { id: id(), name: "wait".into(), args: json!({"seconds": w}) }];
+    }
+    vec![]
+}
+
+/// Whether an agent reply without a tool call reads like an in-between message
+/// ("Let me check the logs:") rather than the final summary.
+pub fn looks_unfinished(text: &str) -> bool {
+    let t = text.trim();
+    if t.starts_with("DONE:") {
+        return false;
+    }
+    if t.is_empty() {
+        return true;
+    }
+    let last = t.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let tail: String = t.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect::<String>().to_lowercase();
+    // "Let me know…" closes a summary; "Let me check…" announces a next step.
+    let tail = tail.replace("let me know", "");
+    last.ends_with(':')
+        || last.ends_with("...")
+        || last.ends_with('…')
+        || ["let me ", "i'll now", "i will now", "next, i", "now i'll", "now let", "i'm going to ", "i am going to "].iter().any(|p| tail.contains(p))
+}
+
+// ---------- keeping long agent runs within context ----------
+
+/// Tokens (estimated as characters / 4) the built-in agent's conversation may use per
+/// request, system prompt and tools included. Beyond it old step output is compacted.
+pub const AGENT_CONTEXT_BUDGET: usize = 100_000;
+/// The newest tool results always go in whole.
+pub const COMPACT_KEEP_RECENT: usize = 4;
+/// Old outputs keep this many lines from the start and from the end.
+const COMPACT_HEAD: usize = 8;
+const COMPACT_TAIL: usize = 12;
+/// …and at most this many characters.
+const COMPACT_MAX_CHARS: usize = 3000;
+/// Old steps are folded in blocks of this many, so the folded part (and the
+/// service's prompt cache) changes rarely.
+const COMPACT_BLOCK: usize = 16;
+/// The summary that replaces dropped steps lists at most this many of them.
+const COMPACT_SUMMARY_LINES: usize = 60;
+
+/// What compaction did to one request's history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compaction {
+    /// Old tool outputs cut to their start and end.
+    pub trimmed: usize,
+    /// Old steps cut to their first line (the status, e.g. the exit code).
+    pub folded: usize,
+    /// Old steps replaced by one summary message.
+    pub dropped: usize,
+    /// Estimated tokens before and after.
+    pub before: usize,
+    pub after: usize,
+}
+
+impl Compaction {
+    pub fn happened(&self) -> bool {
+        self.trimmed + self.folded + self.dropped > 0
+    }
+}
+
+/// Rough token count of a history (characters / 4, plus a little per message).
+pub fn estimate_tokens(h: &[Msg]) -> usize {
+    h.iter().map(|m| (m.text.len() + m.calls.iter().map(|c| c.name.len() + c.args.to_string().len()).sum::<usize>()) / 4 + 4).sum()
+}
+
+/// Keeps the start and end of a long text: `head` + `tail` lines and at most
+/// `max` characters, marking what was cut. None when it is short enough already.
+fn trim_text(t: &str, head: usize, tail: usize, max: usize) -> Option<String> {
+    let lines: Vec<&str> = t.lines().collect();
+    let mut out = if lines.len() > head + tail + 1 {
+        let cut = lines.len() - head - tail;
+        format!("{}\n[… {cut} lines trimmed …]\n{}", lines[..head].join("\n"), lines[lines.len() - tail..].join("\n"))
+    } else {
+        t.to_string()
+    };
+    if out.len() > max {
+        let mut a = max / 2;
+        while !out.is_char_boundary(a) {
+            a -= 1;
+        }
+        let mut b = out.len() - max / 2;
+        while !out.is_char_boundary(b) {
+            b += 1;
+        }
+        out = format!("{}\n[… {} characters trimmed …]\n{}", &out[..a], b - a, &out[b..]);
+    }
+    (out.len() < t.len()).then_some(out)
+}
+
+/// The first line of a tool result: its status ("Finished, exit code 0, after 2 s.").
+fn first_line(t: &str) -> &str {
+    t.lines().next().unwrap_or("").trim()
+}
+
+/// Shrinks the big string arguments of a call (write_file content, edit texts).
+fn shrink_args(c: &mut ToolCall, head: usize, tail: usize, max: usize) -> bool {
+    let mut any = false;
+    if let Some(o) = c.args.as_object_mut() {
+        for v in o.values_mut() {
+            if let Some(s) = v.as_str() {
+                if let Some(t) = trim_text(s, head, tail, max) {
+                    *v = json!(t);
+                    any = true;
+                }
+            }
+        }
+    }
+    any
+}
+
+/// Fits the built-in agent's history into `budget` tokens. Never touches the
+/// person's messages, the model's own words or the newest COMPACT_KEEP_RECENT
+/// tool results. In order, while over budget:
+/// 1. old tool outputs (and big file contents in old calls) keep only their start and end;
+/// 2. old steps, oldest first and in blocks, keep only their status line;
+/// 3. those folded steps are replaced by one message listing what was run.
+///
+/// Deterministic, so the same history always compacts the same way.
+pub fn compact_history(h: &mut Vec<Msg>, budget: usize) -> Compaction {
+    let before = estimate_tokens(h);
+    let mut c = Compaction { before, after: before, ..Default::default() };
+    if before <= budget {
+        return c;
+    }
+    let results: Vec<usize> = h.iter().enumerate().filter(|(_, m)| m.tool_id.is_some()).map(|(i, _)| i).collect();
+    let old: Vec<usize> = results[..results.len().saturating_sub(COMPACT_KEEP_RECENT)].to_vec();
+    // The assistant message that made the call a result answers.
+    let call_of = |h: &Vec<Msg>, r: usize| -> Option<usize> {
+        let id = h[r].tool_id.clone()?;
+        (0..r).rev().find(|&i| h[i].calls.iter().any(|c| c.id == id))
+    };
+    // 1. Trim old outputs.
+    for &r in &old {
+        let mut cut = false;
+        if let Some(t) = trim_text(&h[r].text, COMPACT_HEAD, COMPACT_TAIL, COMPACT_MAX_CHARS) {
+            h[r].text = t;
+            cut = true;
+        }
+        if let Some(a) = call_of(h, r) {
+            for call in &mut h[a].calls {
+                cut |= shrink_args(call, COMPACT_HEAD, COMPACT_TAIL, COMPACT_MAX_CHARS);
+            }
+        }
+        c.trimmed += cut as usize;
+    }
+    // 2. Fold old steps to their status line, a block at a time.
+    let mut folded = 0;
+    while estimate_tokens(h) > budget && folded < old.len() {
+        let end = (folded + COMPACT_BLOCK).min(old.len());
+        for &r in &old[folded..end] {
+            let status = first_line(&h[r].text).to_string();
+            h[r].text = format!("{status} [output removed to save space]");
+            if let Some(a) = call_of(h, r) {
+                for call in &mut h[a].calls {
+                    shrink_args(call, 0, 0, 200);
+                }
+            }
+        }
+        folded = end;
+    }
+    c.folded = folded;
+    // 3. Replace the folded steps by one summary.
+    if estimate_tokens(h) > budget && folded > 0 {
+        let mut drop: Vec<usize> = vec![];
+        let mut lines: Vec<String> = vec![];
+        for &r in &old[..folded] {
+            let a = call_of(h, r);
+            let what = a
+                .and_then(|a| h[a].calls.first())
+                .map(|call| match call.name.as_str() {
+                    "run_command" => format!("ran `{}`", call.str("command").lines().next().unwrap_or("")),
+                    "read_file" | "edit_file" | "write_file" => format!("{} {}", call.name, call.str("path")),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            lines.push(format!("- {what} → {}", first_line(&h[r].text).trim_end_matches(" [output removed to save space]")));
+            drop.push(r);
+            // Only a message that carries nothing but the call goes; the model's words stay.
+            // (One that kept its words but lost its call stays as plain text.)
+            if let Some(a) = a {
+                if h[a].calls.len() == 1 && h[a].text.trim().is_empty() {
+                    drop.push(a);
+                } else {
+                    let id = h[r].tool_id.clone().unwrap_or_default();
+                    h[a].calls.retain(|c| c.id != id);
+                }
+            }
+        }
+        let at = drop.iter().copied().min().unwrap_or(0);
+        let n = lines.len();
+        let shown: Vec<String> = lines.into_iter().skip(n.saturating_sub(COMPACT_SUMMARY_LINES)).collect();
+        let more = if n > shown.len() { format!(" ({} earlier ones not listed)", n - shown.len()) } else { String::new() };
+        let summary = format!("[Earlier steps were removed to save space. {n} steps{more}:]\n{}", shown.join("\n"));
+        drop.sort_unstable();
+        drop.dedup();
+        for i in drop.into_iter().rev() {
+            h.remove(i);
+        }
+        h.insert(at.min(h.len()), Msg::user(summary));
+        c.dropped = n;
+    }
+    c.after = estimate_tokens(h);
+    c
+}
+
+/// The last compaction per session, so the chat notes it only when it grows.
+static LAST_COMPACTION: std::sync::Mutex<Vec<(u64, Compaction)>> = std::sync::Mutex::new(Vec::new());
+
+/// True when this compaction went further than the last one for the session
+/// (the first time outputs are trimmed, or more steps folded or dropped).
+pub fn compaction_news(sid: u64, c: Compaction) -> bool {
+    let Ok(mut l) = LAST_COMPACTION.lock() else { return false };
+    let prev = l.iter().find(|(s, _)| *s == sid).map(|x| x.1).unwrap_or_default();
+    l.retain(|(s, _)| *s != sid);
+    l.push((sid, c));
+    c.happened() && ((c.trimmed > 0 && prev.trimmed == 0) || c.folded > prev.folded || c.dropped > prev.dropped)
+}
+
+/// How a tool call looks when written as text (history for services without tools).
+fn call_as_text(c: &ToolCall) -> String {
+    match c.name.as_str() {
+        "run_command" => {
+            let w = c.num("wait_seconds").map(|w| format!("WAIT: {w}\n")).unwrap_or_default();
+            format!("{w}```sh\n{}\n```", c.str("command"))
+        }
+        "wait" => format!("WAIT: {}", c.num("seconds").unwrap_or(30.0)),
+        "send_input" if !c.str("key").is_empty() => format!("KEY: {}", c.str("key")),
+        "send_input" => format!("SEND: {}", c.str("text")),
+        "ask_user" => format!("QUESTION: {}", c.str("question")),
+        "read_file" => format!("READ: {}", c.str("path")),
+        // Only made with tool calling; written out so the history still makes sense.
+        "edit_file" | "write_file" => format!("({} {})", c.name, c.str("path")),
+        "ask_secret" => format!("(ask_secret: {})", c.str("label")),
+        "request_credentials" => format!("(request_credentials: {})", c.str("label")),
+        "send_secret" => "(send_secret)".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Services (base URL + model) that refused tool calling during this run of the app.
+static NO_TOOLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub struct Reply {
+    pub ticket: u64,
+    pub result: Result<Answer, String>,
+}
+
+pub fn api_key() -> Option<String> {
+    crate::vault::secret_get(OPENAI_KEY)
+        .ok()
+        .flatten()
+        .filter(|k| !k.is_empty())
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|k| !k.is_empty()))
+}
+
+fn is_local_url(url: &str) -> bool {
+    url.contains("localhost") || url.contains("127.0.0.1") || url.contains("[::1]")
+}
+
+/// Sends the conversation in a background thread; the answer arrives on `out`.
+pub fn ask(
+    settings: AiSettings,
+    mode: Mode,
+    ctx: SessionContext,
+    history: Vec<Msg>,
+    ticket: u64,
+    out: std::sync::mpsc::Sender<Reply>,
+    egui_ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let result = call(&settings, mode, &ctx, &history);
+        let _ = out.send(Reply { ticket, result });
+        egui_ctx.request_repaint();
+    });
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into()
+}
+
+/// The extras a request may carry; each one is dropped again if the service refuses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Extra {
+    Effort,
+    Fast,
+    Tools,
+}
+
+impl Extra {
+    fn label(self) -> &'static str {
+        match self {
+            Extra::Effort => "effort level",
+            Extra::Fast => "fast mode",
+            Extra::Tools => "tool calling (the agent uses written actions instead)",
+        }
+    }
+    /// Words in an error message that point at this extra.
+    fn hints(self) -> &'static [&'static str] {
+        match self {
+            Extra::Effort => &["reasoning", "effort", "thinking", "temperature"],
+            Extra::Fast => &["service_tier", "speed", "fast", "priority", "tier"],
+            Extra::Tools => &["tool", "function"],
+        }
+    }
+}
+
+/// The reasoning_effort word for an effort level ("max" is sent as "xhigh").
+pub fn effort_for_openai(e: &str) -> Option<&'static str> {
+    match e {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// The JSON body for an OpenAI-compatible /chat/completions call.
+fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra]) -> Value {
+    let tools = extras.contains(&Extra::Tools);
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    for m in history {
+        if let Some(id) = &m.tool_id {
+            messages.push(if tools {
+                json!({"role": "tool", "tool_call_id": id, "content": m.text})
+            } else {
+                json!({"role": "user", "content": format!("Result:\n{}", m.text)})
+            });
+            continue;
+        }
+        if m.role == Role::Assistant && !m.calls.is_empty() {
+            if tools {
+                let calls: Vec<Value> = m
+                    .calls
+                    .iter()
+                    .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args.to_string()}}))
+                    .collect();
+                messages.push(json!({"role": "assistant", "content": m.text, "tool_calls": calls}));
+            } else {
+                let acts: Vec<String> = m.calls.iter().map(call_as_text).collect();
+                let text = format!("{}\n{}", m.text, acts.join("\n")).trim().to_string();
+                messages.push(json!({"role": "assistant", "content": text}));
+            }
+            continue;
+        }
+        messages.push(json!({"role": if m.role == Role::User {"user"} else {"assistant"}, "content": m.text}));
+    }
+    let mut body = json!({"model": s.openai_model, "messages": messages});
+    if tools {
+        body["tools"] = agent_tools();
+        body["parallel_tool_calls"] = json!(false);
+    }
+    let effort = if extras.contains(&Extra::Effort) { effort_for_openai(&s.effort) } else { None };
+    match effort {
+        // Reasoning models refuse a custom temperature.
+        Some(e) => body["reasoning_effort"] = json!(e),
+        None => body["temperature"] = json!(0.2),
+    }
+    if extras.contains(&Extra::Fast) && s.fast_mode {
+        body["service_tier"] = json!("priority");
+    }
+    body
+}
+
+fn usage_of(v: &Value) -> Option<Usage> {
+    let u = &v["usage"];
+    if u.is_null() {
+        return None;
+    }
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    Some(Usage {
+        input: n(&u["prompt_tokens"]),
+        output: n(&u["completion_tokens"]),
+        reasoning: n(&u["completion_tokens_details"]["reasoning_tokens"]),
+    })
+}
+
+/// Reads an OpenAI-compatible answer (reasoning may come as reasoning_content or reasoning).
+fn read_openai(v: &Value) -> Result<Answer, String> {
+    let msg = &v["choices"][0]["message"];
+    let text = msg["content"].as_str().unwrap_or("").trim().to_string();
+    let thinking = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).unwrap_or("").trim().to_string();
+    let calls: Vec<ToolCall> = msg["tool_calls"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    let f = &c["function"];
+                    let name = f["name"].as_str()?.to_string();
+                    let args = match &f["arguments"] {
+                        Value::String(s) if s.trim().is_empty() => json!({}),
+                        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({"_raw": s})),
+                        other => other.clone(),
+                    };
+                    let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("call-{name}"));
+                    Some(ToolCall { id, name, args })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if text.is_empty() && calls.is_empty() {
+        return Err("The answer was empty.".into());
+    }
+    Ok(Answer { text, thinking, usage: usage_of(v), calls, ..Default::default() })
+}
+
+/// Sends one request; on a 400/422 that names an extra (or any 400 while extras are on),
+/// drops the extras the service refused and tries again, noting what was dropped.
+fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Result<Answer, String> {
+    let started = std::time::Instant::now();
+    let key = api_key();
+    let base = s.openai_base_url.trim_end_matches('/');
+    if key.is_none() && !is_local_url(base) {
+        return Err("Add your API key in Settings → AI (or set OPENAI_API_KEY).".into());
+    }
+    let service = format!("{base} {}", s.openai_model);
+    let mut extras: Vec<Extra> = vec![];
+    if s.effort != "auto" && !s.effort.is_empty() {
+        extras.push(Extra::Effort);
+    }
+    if s.fast_mode {
+        extras.push(Extra::Fast);
+    }
+    let no_tools = NO_TOOLS.lock().map(|l| l.contains(&service)).unwrap_or(false);
+    if mode == Mode::Agent && !no_tools {
+        extras.push(Extra::Tools);
+    }
+    let mut notes = vec![];
+    loop {
+        let tools = extras.contains(&Extra::Tools);
+        let system = system_prompt(mode, ctx, tools);
+        let body = openai_body(s, &system, history, &extras);
+        let mut req = agent().post(format!("{base}/chat/completions")).header("Content-Type", "application/json");
+        if let Some(k) = &key {
+            req = req.header("Authorization", format!("Bearer {k}"));
+        }
+        let mut resp = req.send_json(&body).map_err(|e| format!("Could not reach {base}: {e}"))?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.body_mut().read_json().map_err(|e| format!("Unreadable answer: {e}"))?;
+        if (200..300).contains(&status) {
+            let mut a = read_openai(&v)?;
+            if mode == Mode::Agent && !tools {
+                a.calls = text_actions(&a.text);
+            }
+            a.notes = notes;
+            a.secs = started.elapsed().as_secs_f32();
+            return Ok(a);
+        }
+        let msg = error_text(status, &v);
+        if (status == 400 || status == 422) && !extras.is_empty() {
+            let lower = msg.to_lowercase();
+            let named: Vec<Extra> = extras.iter().copied().filter(|e| e.hints().iter().any(|h| lower.contains(h))).collect();
+            // An error that names nothing: drop the small extras first, tool calling last.
+            let others: Vec<Extra> = extras.iter().copied().filter(|e| *e != Extra::Tools).collect();
+            let drop = if !named.is_empty() {
+                named
+            } else if !others.is_empty() {
+                others
+            } else {
+                extras.clone()
+            };
+            for d in &drop {
+                notes.push(format!("This service doesn't accept {} for {}, so it answered without it.", d.label(), s.openai_model));
+                if *d == Extra::Tools {
+                    if let Ok(mut l) = NO_TOOLS.lock() {
+                        l.push(service.clone());
+                    }
+                }
+            }
+            extras.retain(|e| !drop.contains(e));
+            continue;
+        }
+        return Err(msg);
+    }
+}
+
+/// Asks the service which models it offers (GET {base}/models).
+pub fn list_models(s: &AiSettings) -> Result<Vec<String>, String> {
+    let base = s.base_url();
+    let mut req = agent().get(format!("{base}/models"));
+    if let Some(k) = api_key() {
+        req = req.header("Authorization", format!("Bearer {k}"));
+    }
+    let mut resp = req.call().map_err(|e| format!("Could not reach {base}: {e}"))?;
+    let status = resp.status().as_u16();
+    let v: Value = resp.body_mut().read_json().map_err(|e| format!("Unreadable model list: {e}"))?;
+    if !(200..300).contains(&status) {
+        return Err(error_text(status, &v));
+    }
+    let mut ids: Vec<String> = v["data"]
+        .as_array()
+        .or_else(|| v["models"].as_array())
+        .map(|a| a.iter().filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        Err("The service didn't list any models.".into())
+    } else {
+        Ok(ids)
+    }
+}
+
+/// Fetches the model list in the background; it arrives as a Reply whose text is one id per line.
+pub fn fetch_models(settings: AiSettings, ticket: u64, out: std::sync::mpsc::Sender<Reply>, egui_ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let result = list_models(&settings).map(|ids| Answer { text: ids.join("\n"), ..Default::default() });
+        let _ = out.send(Reply { ticket, result });
+        egui_ctx.request_repaint();
+    });
+}
+
+fn error_text(code: u16, v: &Value) -> String {
+    let msg = v["error"]["message"].as_str().or_else(|| v["message"].as_str()).unwrap_or("");
+    format!("The AI service answered {code}: {msg}")
+}
+
+/// A piece of an AI answer: plain text, or a code block (with its index among
+/// the runnable shell commands when it is one).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Segment {
+    Text(String),
+    Code { code: String, command: Option<usize> },
+}
+
+const SHELL_LANGS: &[&str] = &["", "sh", "bash", "shell", "zsh", "console", "powershell", "ps1", "pwsh", "cmd", "fish"];
+
+pub fn segments(text: &str) -> Vec<Segment> {
+    let mut out = vec![];
+    let mut buf = String::new();
+    let mut fence: Option<bool> = None; // Some(is_shell) while inside a block
+    let mut n = 0;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            match fence {
+                None => {
+                    if !buf.trim().is_empty() {
+                        out.push(Segment::Text(buf.trim().to_string()));
+                    }
+                    buf.clear();
+                    let lang = t.trim_start_matches('`').trim().to_lowercase();
+                    fence = Some(SHELL_LANGS.contains(&lang.as_str()));
+                }
+                Some(is_shell) => {
+                    let code = buf.trim_end().to_string();
+                    buf.clear();
+                    fence = None;
+                    if code.trim().is_empty() {
+                        continue;
+                    }
+                    let command = if is_shell {
+                        n += 1;
+                        Some(n - 1)
+                    } else {
+                        None
+                    };
+                    out.push(Segment::Code { code, command });
+                }
+            }
+            continue;
+        }
+        if fence == Some(true) {
+            buf.push_str(line.trim_start_matches("$ "));
+        } else {
+            buf.push_str(line);
+        }
+        buf.push('\n');
+    }
+    if !buf.trim().is_empty() {
+        out.push(match fence {
+            Some(_) => Segment::Code { code: buf.trim_end().to_string(), command: None },
+            None => Segment::Text(buf.trim().to_string()),
+        });
+    }
+    out
+}
+
+/// The runnable commands in ```sh / ```bash code blocks, in order.
+pub fn extract_commands(text: &str) -> Vec<String> {
+    segments(text)
+        .into_iter()
+        .filter_map(|s| match s {
+            Segment::Code { code, command: Some(_) } => Some(code.trim().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cleans a one-line command answer (drops fences, a leading $ and blank lines).
+pub fn clean_command(text: &str) -> String {
+    let cmds = extract_commands(text);
+    let raw = cmds.first().cloned().unwrap_or_else(|| text.to_string());
+    raw.lines()
+        .map(|l| l.trim().trim_start_matches("$ ").to_string())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+const READ_ONLY: &[&str] = &[
+    "ls", "pwd", "whoami", "id", "hostname", "uname", "uptime", "df", "du", "free", "ps", "cat", "head", "tail", "grep",
+    "find", "which", "whereis", "stat", "file", "wc", "date", "env", "printenv", "lsb_release", "ip", "ss", "netstat",
+    "lsblk", "lscpu", "nproc", "echo", "w", "who", "last", "dmesg", "journalctl", "systemctl", "docker", "git",
+    "kubectl", "Get-ChildItem", "Get-Process", "Get-Content", "dir", "type",
+];
+
+/// True when a command only reads: its program is on the read-only list, and it
+/// has no redirection, sudo, follow mode or state-changing sub-command.
+pub fn is_read_only(cmd: &str) -> bool {
+    let c = cmd.trim();
+    if c.contains('>') || c.contains("sudo ") || c.contains(" -f") || c.contains("--follow") || c.contains('`') || c.contains("$(") {
+        return false;
+    }
+    c.split(['|', ';', '&']).map(str::trim).filter(|p| !p.is_empty()).all(|part| {
+        let mut words = part.split_whitespace();
+        let prog = words.next().unwrap_or("");
+        let sub = words.next().unwrap_or("");
+        if !READ_ONLY.contains(&prog) {
+            return false;
+        }
+        match prog {
+            "systemctl" => ["status", "list-units", "is-active", "is-enabled"].contains(&sub),
+            "docker" => ["ps", "images", "logs", "inspect", "stats"].contains(&sub) && !part.contains("logs -f"),
+            "git" => ["status", "log", "diff", "branch", "show", "remote"].contains(&sub),
+            "kubectl" => ["get", "describe", "logs", "top"].contains(&sub),
+            "ip" => !part.contains(" add") && !part.contains(" del") && !part.contains(" set"),
+            _ => true,
+        }
+    })
+}
+
+/// True for commands that can destroy data or the system (High/Critical in
+/// `danger::assess`). Privileged writes are only a caution and don't count.
+pub fn is_dangerous(cmd: &str) -> bool {
+    crate::danger::is_destructive(cmd)
+}
+
+/// Whether a file tool may run without the person pressing Run. read_file counts as
+/// a read-only command (so it still asks under "ask"); edit_file and write_file change
+/// things, so they wait for approval under everything but Full auto ("safe" too: the
+/// person should see the diff, and there is no "harmless edit" to tell apart).
+pub fn file_tool_may_auto_run(s: &AiSettings, tool: &str) -> bool {
+    let writes = crate::agent_files::changes_files(tool);
+    match s.autonomy.as_str() {
+        "full" => true,
+        "plan" | "ask" => false,
+        "read_only" | "safe" => !writes,
+        _ => !writes && s.auto_run_read_only,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A one-shot fake OpenAI-compatible server checks what we send and how we read the answer.
+    #[test]
+    fn openai_compatible_round_trip() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            s.set_read_timeout(Some(std::time::Duration::from_millis(400))).unwrap();
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 { break; }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"```sh\ndf -h\n```"}}]}"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            String::from_utf8_lossy(&req).to_string()
+        });
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        s.openai_model = "test-model".into();
+        let ctx = SessionContext { host: "web-01".into(), os_hint: "ubuntu".into(), shell: "SSH".into(), screen: "$ ls".into(), autonomy: "ask".into() };
+        let r = call(&s, Mode::Command, &ctx, &[Msg::user("disk space")]).unwrap();
+        assert_eq!(clean_command(&r.text), "df -h");
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /v1/chat/completions"));
+        assert!(req.contains("\"test-model\""), "{req}");
+        assert!(req.contains("web-01") && req.contains("disk space"));
+    }
+
+    /// A fake server that refuses the first request because of reasoning_effort, then answers.
+    #[test]
+    fn drops_refused_extras_and_retries() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for round in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                // Read the headers, then exactly Content-Length bytes of body.
+                loop {
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                // Keep only the body, without whitespace (and without headers, which carry the key).
+                let text = String::from_utf8_lossy(&req).to_string();
+                let body = text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+                seen.push(body.chars().filter(|c| !c.is_whitespace()).collect::<String>());
+                let (code, body) = if round == 0 {
+                    ("400 Bad Request", r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#)
+                } else {
+                    ("200 OK", r#"{"choices":[{"message":{"content":"ok","reasoning_content":"thought about it"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#)
+                };
+                write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+            seen
+        });
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        s.effort = "high".into();
+        s.fast_mode = true;
+        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into() };
+        let a = call(&s, Mode::Chat, &ctx, &[Msg::user("hi")]).unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[0].contains("\"reasoning_effort\":\"high\"") && seen[0].contains("\"service_tier\":\"priority\""), "{}", seen[0]);
+        assert!(!seen[1].contains("reasoning_effort") && seen[1].contains("service_tier"), "{}", seen[1]);
+        assert_eq!(a.text, "ok");
+        assert_eq!(a.thinking, "thought about it");
+        assert_eq!(a.usage.map(|u| (u.input, u.output)), Some((12, 3)));
+        assert_eq!(a.notes.len(), 1);
+    }
+
+    /// Manual probe against the person's own configured service: `cargo test probe_live -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_live() {
+        let mut s = crate::vault::Vault::load().settings.ai;
+        match list_models(&s) {
+            Ok(m) => println!("models ({}): {}", m.len(), m.iter().take(40).cloned().collect::<Vec<_>>().join(", ")),
+            Err(e) => println!("models: {e}"),
+        }
+        let ctx = SessionContext { host: "probe".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into() };
+        for (effort, fast) in [("auto", false), ("high", false), ("max", false), ("auto", true)] {
+            s.effort = effort.into();
+            s.fast_mode = fast;
+            match call(&s, Mode::Command, &ctx, &[Msg::user("print the current date")]) {
+                Ok(a) => println!("effort={effort} fast={fast}: ok in {:.1}s, notes={:?}, thinking={} chars, usage={:?}, answer={}", a.secs, a.notes, a.thinking.len(), a.usage, a.text.chars().take(60).collect::<String>()),
+                Err(e) => println!("effort={effort} fast={fast}: ERROR {e}"),
+            }
+        }
+    }
+
+    /// Manual probe: does the configured service do OpenAI tool calling (two rounds)?
+    /// Prints only the shape of the answers, never headers or the key.
+    #[test]
+    #[ignore]
+    fn probe_tools() {
+        let s = crate::vault::Vault::load().settings.ai;
+        let base = s.openai_base_url.trim_end_matches('/').to_string();
+        let key = api_key().unwrap_or_default();
+        let tools = json!([{"type":"function","function":{"name":"run","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]);
+        let mut messages = vec![
+            json!({"role":"system","content":"You operate a Linux shell through the run tool. Use tools; do not ask questions."}),
+            json!({"role":"user","content":"How much free disk space is there? Use the tool."}),
+        ];
+        for round in 0..2 {
+            let body = json!({"model": s.openai_model, "messages": messages, "tools": tools, "parallel_tool_calls": false});
+            let mut resp = agent().post(format!("{base}/chat/completions")).header("Authorization", format!("Bearer {key}")).send_json(&body).unwrap();
+            let status = resp.status().as_u16();
+            let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+            let m = &v["choices"][0]["message"];
+            println!("round {round}: status={status} finish={} content={:?} tool_calls={}", v["choices"][0]["finish_reason"], m["content"].as_str().map(|c| c.chars().take(120).collect::<String>()), m["tool_calls"]);
+            if status >= 300 {
+                println!("error: {}", error_text(status, &v));
+                return;
+            }
+            let Some(call) = m["tool_calls"].get(0).cloned() else { return };
+            messages.push(json!({"role":"assistant","content": m["content"].clone(),"tool_calls":[call.clone()]}));
+            messages.push(json!({"role":"tool","tool_call_id": call["id"],"content":"Filesystem Size Used Avail Use% Mounted on\n/dev/sda1 50G 20G 30G 40% /\nexit code 0"}));
+        }
+    }
+
+    #[test]
+    fn full_auto_tells_the_ai_not_to_ask() {
+        let mut ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into() };
+        let p = system_prompt(Mode::Agent, &ctx, true);
+        assert!(p.contains("FULL AUTO") && !p.contains("Avoid destructive"), "{p}");
+        ctx.autonomy = "ask".into();
+        let p = system_prompt(Mode::Agent, &ctx, true);
+        assert!(!p.contains("FULL AUTO") && p.contains("Avoid destructive"));
+        let mut s = AiSettings::default();
+        s.autonomy = "full".into();
+        assert!(s.may_auto_run("rm -rf /tmp/build && sudo reboot"));
+    }
+
+    /// A fake service that answers with a tool call: we send the tools and the
+    /// earlier call + its result in OpenAI form, and read the new call back.
+    #[test]
+    fn agent_tool_round_trip() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            loop {
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            let body = r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"","tool_calls":[{"id":"call_2","type":"function","function":{"name":"wait","arguments":"{\"seconds\": 120}"}}]}}]}"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            let text = String::from_utf8_lossy(&req).to_string();
+            text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default()
+        });
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into() };
+        let first = ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "apt-get upgrade -y", "wait_seconds": 60}) };
+        let hist = vec![
+            Msg::user("upgrade the server"),
+            Msg { role: Role::Assistant, text: String::new(), calls: vec![first], tool_id: None },
+            Msg { role: Role::User, text: "Still running after 60 s".into(), calls: vec![], tool_id: Some("call_1".into()) },
+        ];
+        let a = call(&s, Mode::Agent, &ctx, &hist).unwrap();
+        assert_eq!(a.calls.len(), 1);
+        assert_eq!(a.calls[0].name, "wait");
+        assert_eq!(a.calls[0].num("seconds"), Some(120.0));
+        let body: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(body["tools"].as_array().map(|t| t.len()), Some(10));
+        let m = body["messages"].as_array().unwrap();
+        assert_eq!(m[2]["tool_calls"][0]["function"]["name"], "run_command");
+        assert_eq!(m[3]["role"], "tool");
+        assert_eq!(m[3]["tool_call_id"], "call_1");
+        assert!(m[0]["content"].as_str().unwrap().contains("call wait to keep watching"));
+    }
+
+    #[test]
+    fn text_actions_for_services_without_tools() {
+        assert_eq!(text_actions("WAIT: 90\n```sh\napt-get upgrade -y\n```")[0].num("wait_seconds"), Some(90.0));
+        assert_eq!(text_actions("WAIT: 45")[0].name, "wait");
+        assert_eq!(text_actions("KEY: ctrl_c")[0].str("key"), "ctrl_c");
+        assert_eq!(text_actions("SEND: y")[0].str("text"), "y");
+        assert!(text_actions("DONE: all good, nginx is back up").is_empty());
+        let r = text_actions("READ: /etc/nginx/nginx.conf");
+        assert_eq!((r[0].name.as_str(), r[0].str("path").as_str()), ("read_file", "/etc/nginx/nginx.conf"));
+        assert_eq!(call_as_text(&r[0]), "READ: /etc/nginx/nginx.conf");
+        assert!(looks_unfinished("Let me check the logs next:"));
+        assert!(!looks_unfinished("nginx was failing because port 80 was taken by apache. I stopped apache and nginx is running."));
+    }
+
+    /// A goal, then `n` steps of run_command each with `lines` lines of output.
+    fn long_run(n: usize, lines: usize) -> Vec<Msg> {
+        let mut h = vec![Msg::user("upgrade every container and check them")];
+        for i in 0..n {
+            let id = format!("c{i}");
+            let call = ToolCall { id: id.clone(), name: "run_command".into(), args: json!({"command": format!("docker logs app{i}")}) };
+            h.push(Msg { role: Role::Assistant, text: String::new(), calls: vec![call], tool_id: None });
+            let out: String = (0..lines).map(|l| format!("app{i} log line {l} with some text in it\n")).collect();
+            h.push(Msg { role: Role::User, text: format!("Finished, exit code {}, after 1.0 s.\nOutput:\n{out}", i % 2), calls: vec![], tool_id: Some(id) });
+        }
+        h
+    }
+
+    #[test]
+    fn compaction_leaves_small_histories_alone() {
+        let mut h = long_run(3, 5);
+        let copy = h.clone();
+        let c = compact_history(&mut h, 100_000);
+        assert!(!c.happened());
+        assert_eq!(h.len(), copy.len());
+        assert_eq!(h[2].text, copy[2].text);
+    }
+
+    #[test]
+    fn compaction_trims_old_outputs_first() {
+        let mut h = long_run(10, 200);
+        let before = estimate_tokens(&h);
+        let budget = before / 2;
+        let c = compact_history(&mut h, budget);
+        assert_eq!(c.trimmed, 10 - COMPACT_KEEP_RECENT);
+        assert_eq!((c.folded, c.dropped), (0, 0));
+        assert!(c.after <= budget, "{c:?}");
+        // The goal and the newest results are whole; old ones keep their start and end.
+        assert_eq!(h[0].text, "upgrade every container and check them");
+        assert!(h[2].text.starts_with("Finished, exit code 0") && h[2].text.contains("lines trimmed") && h[2].text.contains("log line 199"));
+        assert!(!h.last().unwrap().text.contains("trimmed"));
+        // Same input, same output (so the service can keep caching it).
+        let mut again = long_run(10, 200);
+        compact_history(&mut again, budget);
+        assert_eq!(again.iter().map(|m| m.text.clone()).collect::<Vec<_>>(), h.iter().map(|m| m.text.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn compaction_folds_then_summarises_old_steps() {
+        let mut h = long_run(60, 40);
+        let c = compact_history(&mut h, 8_000);
+        assert!(c.folded > 0, "{c:?}");
+        assert!(c.after <= 8_000, "{c:?}");
+        assert!(h[2].text.contains("[output removed to save space]") && h[2].text.starts_with("Finished, exit code 0"));
+        // Every call still has its result right after it.
+        for (i, m) in h.iter().enumerate() {
+            if let Some(call) = m.calls.first() {
+                assert_eq!(h[i + 1].tool_id.as_deref(), Some(call.id.as_str()));
+            }
+        }
+        // A tiny budget: folded steps become one summary; the goal and newest steps stay.
+        let mut h = long_run(200, 40);
+        let c = compact_history(&mut h, 3_000);
+        assert!(c.dropped > 0, "{c:?}");
+        assert_eq!(h[0].text, "upgrade every container and check them");
+        assert!(h[1].text.starts_with("[Earlier steps were removed") && h[1].text.contains("ran `docker logs app195` → Finished, exit code 1"), "{}", &h[1].text[..200]);
+        assert!(h[1].text.contains("136 earlier ones not listed"));
+        assert_eq!(h.iter().filter(|m| m.tool_id.is_some()).count(), 200 - c.dropped);
+        assert!(h.last().unwrap().text.contains("log line 39"));
+        for (i, m) in h.iter().enumerate() {
+            if let Some(call) = m.calls.first() {
+                assert_eq!(h[i + 1].tool_id.as_deref(), Some(call.id.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_shrinks_old_file_contents_and_notes_news_once() {
+        let mut h = vec![Msg::user("write the config")];
+        let content: String = (0..3000).map(|i| format!("key{i} = value\n")).collect();
+        let call = ToolCall { id: "w".into(), name: "write_file".into(), args: json!({"path": "/etc/app.conf", "content": content}) };
+        h.push(Msg { role: Role::Assistant, text: String::new(), calls: vec![call], tool_id: None });
+        h.push(Msg { role: Role::User, text: "Created /etc/app.conf (3000 lines).".into(), calls: vec![], tool_id: Some("w".into()) });
+        h.extend(long_run(5, 1).into_iter().skip(1));
+        let c = compact_history(&mut h, 2_000);
+        assert!(c.happened());
+        let kept = h[1].calls[0].str("content");
+        assert!(kept.len() < 4000 && kept.contains("trimmed"), "{}", kept.len());
+        assert_eq!(h[1].calls[0].str("path"), "/etc/app.conf");
+        assert!(compaction_news(9_999, c));
+        assert!(!compaction_news(9_999, c));
+    }
+
+    #[test]
+    fn file_tool_permissions() {
+        let mut s = AiSettings::default();
+        let rule = |s: &AiSettings| (file_tool_may_auto_run(s, "read_file"), file_tool_may_auto_run(s, "edit_file"), file_tool_may_auto_run(s, "write_file"));
+        for (mode, want) in [("ask", (false, false, false)), ("read_only", (true, false, false)), ("safe", (true, false, false)), ("full", (true, true, true)), ("plan", (false, false, false))] {
+            s.autonomy = mode.into();
+            assert_eq!(rule(&s), want, "{mode}");
+        }
+    }
+
+    #[test]
+    fn read_only_rules() {
+        assert!(is_read_only("df -h"));
+        assert!(is_read_only("ps aux | grep nginx"));
+        assert!(!is_read_only("rm -rf /tmp/x"));
+        assert!(!is_read_only("tail -f /var/log/syslog"));
+        assert!(!is_read_only("echo hi > file"));
+        assert!(!is_read_only("systemctl restart nginx"));
+    }
+    #[test]
+    fn commands_from_blocks() {
+        let t = "Try this:\n```sh\nsudo systemctl restart nginx\n```\nthen\n```bash\n$ df -h\n```";
+        assert_eq!(extract_commands(t), vec!["sudo systemctl restart nginx", "df -h"]);
+        assert_eq!(clean_command("```\nls -la\n```"), "ls -la");
+    }
+}

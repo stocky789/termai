@@ -1,0 +1,3628 @@
+//! The terminal view: an xterm-compatible screen (vt100 parser), drawn cell by
+//! cell with egui, keyboard and paste input, mouse selection and scrollback.
+
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Vec2};
+
+use crate::style::Icon;
+
+#[derive(Clone)]
+pub struct Theme {
+    pub name: &'static str,
+    pub bg: Color32,
+    pub fg: Color32,
+    pub cursor: Color32,
+    pub selection: Color32,
+    pub ansi: [Color32; 16],
+    /// A glass theme: the tint over the window's blurred backdrop.
+    pub glass: Option<Color32>,
+}
+
+impl Theme {
+    /// Drawn as glass now: a glass theme, in a window that is glass.
+    pub fn glass_on(&self) -> bool {
+        self.glass.is_some() && crate::style::glass()
+    }
+    /// What fills the terminal: nothing on glass (the window's tint shows through).
+    pub fn fill(&self) -> Color32 {
+        if self.glass_on() {
+            Color32::TRANSPARENT
+        } else {
+            self.bg
+        }
+    }
+    /// One surface with the chrome: drawn with the design tokens, not tints of its own colours.
+    pub fn tokens(&self) -> bool {
+        self.glass_on() || self.bg == crate::style::BG_BASE_SOLID
+    }
+}
+
+const fn c(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+/// Text TermAI adds after commands the AI runs so it can tell when they finish
+/// (the shell prints ESC ] 7717 ; exit-code BEL). The echo is hidden on screen.
+pub const MARK_SH: &str = "; printf '\\033]7717;%s\\007' $?";
+pub const MARK_PS: &str = "; Write-Host -NoNewline \"$([char]27)]7717;$(if ($?) {0} else {1})$([char]7)\"";
+/// fish and csh/tcsh keep the exit code in $status, not $?.
+pub const MARK_STATUS: &str = "; printf '\\033]7717;%s\\007' $status";
+const HIDDEN: &[&str] = &[MARK_SH, MARK_PS, MARK_STATUS];
+
+/// Removes TermAI's marker text from copied or AI-bound text.
+pub fn without_markers(s: &str) -> String {
+    let mut out = s.to_string();
+    for h in HIDDEN {
+        out = out.replace(h, "");
+    }
+    out
+}
+
+pub const DEFAULT_THEME: &str = "TermAI Dark";
+
+pub fn themes() -> Vec<Theme> {
+    // Glass themes: `glass` is the window's tint (its alpha = how much of the blurred
+    // desktop it hides) and `bg` the same colour, opaque, for where glass is off.
+    let glass = |r: u8, g: u8, b: u8, a: u8| Some(Color32::from_rgba_unmultiplied(r, g, b, a));
+    vec![
+        // Glacial blue-black glass with the GitHub Dark palette.
+        Theme {
+            name: "Black Ice",
+            bg: c(0x0a0d13),
+            fg: c(0xe6edf3),
+            cursor: c(0x58a6ff),
+            selection: Color32::from_rgba_unmultiplied(0x58, 0xa6, 0xff, 0x47),
+            ansi: [
+                c(0x484f58), c(0xff7b72), c(0x3fb950), c(0xd29922), c(0x58a6ff), c(0xbc8cff), c(0x39c5cf), c(0xb1bac4),
+                c(0x6e7681), c(0xffa198), c(0x56d364), c(0xe3b341), c(0x79c0ff), c(0xd2a8ff), c(0x56d4dd), c(0xffffff),
+            ],
+            glass: glass(0x0a, 0x0d, 0x13, 0xc8),
+        },
+        // Neutral graphite glass.
+        Theme {
+            name: "Smoked Glass",
+            bg: c(0x121315),
+            fg: c(0xdcdfe5),
+            cursor: c(0xe6e8ee),
+            selection: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x30),
+            ansi: [
+                c(0x3a3d44), c(0xf7768e), c(0x9ece6a), c(0xe0af68), c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff), c(0xc0c4cf),
+                c(0x6b707c), c(0xff8fa3), c(0xb5e48c), c(0xffc777), c(0x8fb3ff), c(0xcba6f7), c(0xa4e4ff), c(0xffffff),
+            ],
+            glass: glass(0x12, 0x13, 0x15, 0xc4),
+        },
+        // Teal-black glass.
+        Theme {
+            name: "Deep Sea",
+            bg: c(0x041218),
+            fg: c(0xd3e7ea),
+            cursor: c(0x5eead4),
+            selection: Color32::from_rgba_unmultiplied(0x2d, 0xd4, 0xbf, 0x40),
+            ansi: [
+                c(0x2a4650), c(0xff7a85), c(0x5ee6a8), c(0xf0c674), c(0x5cb8ff), c(0xc4a1ff), c(0x4fd8e0), c(0xb8ccd1),
+                c(0x56727c), c(0xff9aa2), c(0x86f0c0), c(0xffd98a), c(0x8accff), c(0xd8bdff), c(0x86e8ee), c(0xf2fbfc),
+            ],
+            glass: glass(0x04, 0x12, 0x18, 0xc8),
+        },
+        // Violet-black glass.
+        Theme {
+            name: "Nebula",
+            bg: c(0x100a1c),
+            fg: c(0xe6e0f7),
+            cursor: c(0xb794ff),
+            selection: Color32::from_rgba_unmultiplied(0x9f, 0x7a, 0xea, 0x48),
+            ansi: [
+                c(0x3a3054), c(0xff7eb6), c(0x8de0a6), c(0xf2cc8f), c(0x82aaff), c(0xc59cff), c(0x7ad7f0), c(0xc9c2de),
+                c(0x655b88), c(0xff9dc8), c(0xa8ecbc), c(0xffdca8), c(0xa3c1ff), c(0xd9bcff), c(0xa2e6f7), c(0xffffff),
+            ],
+            glass: glass(0x10, 0x0a, 0x1c, 0xc8),
+        },
+        // Warm amber-black glass.
+        Theme {
+            name: "Ember",
+            bg: c(0x160c09),
+            fg: c(0xf2e6da),
+            cursor: c(0xff9e64),
+            selection: Color32::from_rgba_unmultiplied(0xff, 0x9e, 0x64, 0x40),
+            ansi: [
+                c(0x45322b), c(0xff6b6b), c(0xa3d17a), c(0xf2b866), c(0x7fb4e6), c(0xe39ad3), c(0x79cfc0), c(0xd9c8ba),
+                c(0x75594e), c(0xff8f8a), c(0xbfe39a), c(0xffd08a), c(0xa3ccf2), c(0xf0b8e2), c(0xa0e2d5), c(0xfff7ef),
+            ],
+            glass: glass(0x16, 0x0c, 0x09, 0xc8),
+        },
+        // The default: neutral near-black like Warp, bg = the app's solid base so the terminal and
+        // the chrome are one surface (CO-2).
+        Theme {
+            name: "TermAI Dark",
+            bg: c(0x0f1013),
+            fg: c(0xd4d7de),
+            cursor: c(0x4c8dff),
+            selection: Color32::from_rgba_unmultiplied(0x4c, 0x8d, 0xff, 0x4d),
+            ansi: [
+                c(0x2b2f38), c(0xf7768e), c(0x9ece6a), c(0xe0af68), c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff), c(0xc0c4cf),
+                c(0x5c6370), c(0xff8fa3), c(0xb5e48c), c(0xffc777), c(0x8fb3ff), c(0xcba6f7), c(0xa4e4ff), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Tokyo Night",
+            bg: c(0x1a1b26),
+            fg: c(0xc0caf5),
+            cursor: c(0xc0caf5),
+            selection: Color32::from_rgba_unmultiplied(0x33, 0x46, 0x7c, 0xb0),
+            ansi: [
+                c(0x15161e), c(0xf7768e), c(0x9ece6a), c(0xe0af68), c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff), c(0xa9b1d6),
+                c(0x414868), c(0xf7768e), c(0x9ece6a), c(0xe0af68), c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff), c(0xc0caf5),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Catppuccin Mocha",
+            bg: c(0x1e1e2e),
+            fg: c(0xcdd6f4),
+            cursor: c(0xf5e0dc),
+            selection: Color32::from_rgba_unmultiplied(0x58, 0x5b, 0x70, 0xb0),
+            ansi: [
+                c(0x45475a), c(0xf38ba8), c(0xa6e3a1), c(0xf9e2af), c(0x89b4fa), c(0xf5c2e7), c(0x94e2d5), c(0xbac2de),
+                c(0x585b70), c(0xf38ba8), c(0xa6e3a1), c(0xf9e2af), c(0x89b4fa), c(0xf5c2e7), c(0x94e2d5), c(0xa6adc8),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "One Dark",
+            bg: c(0x21252b),
+            fg: c(0xabb2bf),
+            cursor: c(0x528bff),
+            selection: Color32::from_rgba_unmultiplied(0x3e, 0x44, 0x51, 0xd0),
+            ansi: [
+                c(0x282c34), c(0xe06c75), c(0x98c379), c(0xe5c07b), c(0x61afef), c(0xc678dd), c(0x56b6c2), c(0xabb2bf),
+                c(0x5c6370), c(0xe06c75), c(0x98c379), c(0xe5c07b), c(0x61afef), c(0xc678dd), c(0x56b6c2), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "GitHub Dark",
+            bg: c(0x0d1117),
+            fg: c(0xe6edf3),
+            cursor: c(0x2f81f7),
+            selection: Color32::from_rgba_unmultiplied(0x26, 0x4f, 0x78, 0xc0),
+            ansi: [
+                c(0x484f58), c(0xff7b72), c(0x3fb950), c(0xd29922), c(0x58a6ff), c(0xbc8cff), c(0x39c5cf), c(0xb1bac4),
+                c(0x6e7681), c(0xffa198), c(0x56d364), c(0xe3b341), c(0x79c0ff), c(0xd2a8ff), c(0x56d4dd), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Midnight Green",
+            bg: c(0x0d1211),
+            fg: c(0x3ccf8e),
+            cursor: c(0x3ccf8e),
+            selection: Color32::from_rgba_unmultiplied(0x3c, 0xcf, 0x8e, 0x50),
+            ansi: [
+                c(0x26302d), c(0xf25e61), c(0x2fa36b), c(0xe0af68), c(0x4c8dff), c(0xc678dd), c(0x45c8dc), c(0xd4d7de),
+                c(0x5c6b66), c(0xff7b7e), c(0x62e0a6), c(0xffc777), c(0x8fb3ff), c(0xd6a8ff), c(0x7ddfec), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Night Owl",
+            bg: c(0x011627),
+            fg: c(0xd6deeb),
+            cursor: c(0x80a4c2),
+            selection: Color32::from_rgba_unmultiplied(90, 120, 200, 90),
+            ansi: [
+                c(0x011627), c(0xef5350), c(0x22da6e), c(0xaddb67), c(0x82aaff), c(0xc792ea), c(0x21c7a8), c(0xd6deeb),
+                c(0x575656), c(0xef5350), c(0x22da6e), c(0xffeb95), c(0x82aaff), c(0xc792ea), c(0x7fdbca), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Dracula",
+            bg: c(0x282a36),
+            fg: c(0xf8f8f2),
+            cursor: c(0xf8f8f2),
+            selection: Color32::from_rgba_unmultiplied(68, 71, 90, 160),
+            ansi: [
+                c(0x21222c), c(0xff5555), c(0x50fa7b), c(0xf1fa8c), c(0xbd93f9), c(0xff79c6), c(0x8be9fd), c(0xf8f8f2),
+                c(0x6272a4), c(0xff6e6e), c(0x69ff94), c(0xffffa5), c(0xd6acff), c(0xff92df), c(0xa4ffff), c(0xffffff),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Solarized Dark",
+            bg: c(0x002b36),
+            fg: c(0x839496),
+            cursor: c(0x93a1a1),
+            selection: Color32::from_rgba_unmultiplied(7, 54, 66, 200),
+            ansi: [
+                c(0x073642), c(0xdc322f), c(0x859900), c(0xb58900), c(0x268bd2), c(0xd33682), c(0x2aa198), c(0xeee8d5),
+                c(0x002b36), c(0xcb4b16), c(0x586e75), c(0x657b83), c(0x839496), c(0x6c71c4), c(0x93a1a1), c(0xfdf6e3),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Nord",
+            bg: c(0x2e3440),
+            fg: c(0xd8dee9),
+            cursor: c(0xd8dee9),
+            selection: Color32::from_rgba_unmultiplied(67, 76, 94, 180),
+            ansi: [
+                c(0x3b4252), c(0xbf616a), c(0xa3be8c), c(0xebcb8b), c(0x81a1c1), c(0xb48ead), c(0x88c0d0), c(0xe5e9f0),
+                c(0x4c566a), c(0xbf616a), c(0xa3be8c), c(0xebcb8b), c(0x81a1c1), c(0xb48ead), c(0x8fbcbb), c(0xeceff4),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Gruvbox Dark",
+            bg: c(0x282828),
+            fg: c(0xebdbb2),
+            cursor: c(0xebdbb2),
+            selection: Color32::from_rgba_unmultiplied(80, 73, 69, 180),
+            ansi: [
+                c(0x282828), c(0xcc241d), c(0x98971a), c(0xd79921), c(0x458588), c(0xb16286), c(0x689d6a), c(0xa89984),
+                c(0x928374), c(0xfb4934), c(0xb8bb26), c(0xfabd2f), c(0x83a598), c(0xd3869b), c(0x8ec07c), c(0xebdbb2),
+            ],
+            glass: None,
+        },
+        Theme {
+            name: "Paper Light",
+            bg: c(0xfafafa),
+            fg: c(0x383a42),
+            cursor: c(0x526fff),
+            selection: Color32::from_rgba_unmultiplied(82, 111, 255, 60),
+            ansi: [
+                c(0x383a42), c(0xe45649), c(0x50a14f), c(0xc18401), c(0x0184bc), c(0xa626a4), c(0x0997b3), c(0xfafafa),
+                c(0x4f525e), c(0xe06c75), c(0x98c379), c(0xe5c07b), c(0x61afef), c(0xc678dd), c(0x56b6c2), c(0xffffff),
+            ],
+            glass: None,
+        },
+    ]
+}
+
+pub fn theme_by_name(name: &str) -> Theme {
+    let all = themes();
+    all.iter().find(|t| t.name == name).or_else(|| all.iter().find(|t| t.name == DEFAULT_THEME)).cloned().unwrap_or_else(|| all[0].clone())
+}
+
+fn xterm_256(i: u8, t: &Theme) -> Color32 {
+    match i {
+        0..=15 => t.ansi[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            let lvl = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color32::from_rgb(lvl(i / 36), lvl((i / 6) % 6), lvl(i % 6))
+        }
+        _ => {
+            let g = 8 + (i - 232) * 10;
+            Color32::from_rgb(g, g, g)
+        }
+    }
+}
+
+fn resolve(col: vt100::Color, default: Color32, t: &Theme, bold: bool) -> Color32 {
+    match col {
+        vt100::Color::Default => default,
+        vt100::Color::Idx(i) => xterm_256(if bold && i < 8 { i + 8 } else { i }, t),
+        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+/// Removes escape sequences so the AI and the agent can read plain output.
+pub fn strip_ansi(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(ch) = it.next() {
+        match ch {
+            '\x1b' => match it.next() {
+                Some('[') => {
+                    for n in it.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(n) = it.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(') | Some(')') => {
+                    it.next();
+                }
+                _ => {}
+            },
+            '\r' => {}
+            '\x07' | '\x08' | '\x00' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+// =====================================================================
+// Shell integration markers (OSC 133 / OSC 7 / TermAI's 7717 and 7719)
+// =====================================================================
+
+/// What a shell-integration escape sequence says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkKind {
+    /// OSC 133;A — the prompt starts.
+    PromptStart,
+    /// OSC 133;B — the prompt ends, the command line starts.
+    InputStart,
+    /// OSC 133;C — the command was entered, its output starts.
+    OutputStart,
+    /// OSC 133;D[;exit] — the command finished.
+    Finished(Option<i32>),
+    /// OSC 7;file://host/path — the shell's current folder.
+    Cwd(String),
+    /// ESC ] 7717 ; exit BEL — TermAI's per-command marker (agent commands).
+    AgentExit(Option<i32>),
+    /// ESC ] 7719 ; name BEL — which shell TermAI's hooks run in.
+    Shell(String),
+}
+
+/// A marker together with where the cursor was when it arrived.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub kind: MarkKind,
+    /// Absolute row: rows ever scrolled off + scrollback length + cursor row.
+    pub abs: i64,
+    pub col: u16,
+    pub alt: bool,
+}
+
+/// Parses the parameters of an OSC sequence (split on ';', as vt100 hands them over).
+pub fn parse_osc(params: &[&[u8]]) -> Option<MarkKind> {
+    let head = *params.first()?;
+    let arg = |i: usize| params.get(i).map(|p| String::from_utf8_lossy(p).trim().to_string());
+    match head {
+        b"133" => {
+            let sub = arg(1)?;
+            match sub.chars().next()? {
+                'A' => Some(MarkKind::PromptStart),
+                'B' => Some(MarkKind::InputStart),
+                'C' => Some(MarkKind::OutputStart),
+                'D' => Some(MarkKind::Finished(arg(2).and_then(|c| c.parse().ok()))),
+                _ => None,
+            }
+        }
+        b"7" => {
+            let url = params[1..].iter().map(|p| String::from_utf8_lossy(p).to_string()).collect::<Vec<_>>().join(";");
+            cwd_from_url(&url).map(MarkKind::Cwd)
+        }
+        b"7717" => Some(MarkKind::AgentExit(arg(1).and_then(|c| c.parse().ok()))),
+        b"7719" => arg(1).filter(|s| !s.is_empty()).map(MarkKind::Shell),
+        _ => None,
+    }
+}
+
+/// "file://host/home/me/x%20y" → "/home/me/x y"; "file://PC/C:/Users/me" → "C:/Users/me".
+pub fn cwd_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let mut out = Vec::with_capacity(path.len());
+    let b = path.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    let mut p = String::from_utf8_lossy(&out).to_string();
+    // Windows drive paths come as /C:/...
+    if p.len() >= 3 && p.as_bytes()[0] == b'/' && p.as_bytes()[2] == b':' {
+        p.remove(0);
+    }
+    (!p.is_empty()).then_some(p)
+}
+
+/// vt100 callbacks: records shell-integration markers at the exact cursor position
+/// they arrived at, and counts rows dropped off the top of the scrollback so rows
+/// can be numbered absolutely.
+#[derive(Default)]
+pub struct Hooks {
+    /// Rows that left the scrollback for good (capacity reached or erased with CSI 3 J).
+    pub evicted: i64,
+    pub marks: Vec<Mark>,
+}
+
+impl vt100::Callbacks for Hooks {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        if let Some(kind) = parse_osc(params) {
+            let (r, c) = screen.cursor_position();
+            let abs = self.evicted + screen.scrollback_len() as i64 + r as i64;
+            self.marks.push(Mark { kind, abs, col: c, alt: screen.alternate_screen() });
+        }
+    }
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.evicted += 1;
+        }
+    }
+}
+
+/// One command and its output (a Warp-style block).
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub id: u64,
+    pub prompt_abs: i64,
+    /// Where the command line starts (133;B).
+    pub input: Option<(i64, u16)>,
+    /// Where the output starts (133;C).
+    pub output: Option<(i64, u16)>,
+    /// Where the command finished (133;D).
+    pub end: Option<(i64, u16)>,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub exit: Option<i32>,
+    pub finished: bool,
+    pub started_at: Option<f64>,
+    pub finished_at: Option<f64>,
+    pub wall_start: Option<std::time::SystemTime>,
+    /// Run by TermAI's AI (suggestion, chat or agent).
+    pub ai: bool,
+    /// Plain output, saved when the command finished.
+    pub output_text: Option<String>,
+    /// The person closed the failure footer.
+    pub dismissed: bool,
+    /// Folded to one header row. None follows the default (AI blocks fold, the
+    /// person's own commands don't); Some is what the person (or the AI panel) chose.
+    pub collapsed: Option<bool>,
+}
+
+impl Block {
+    fn new(id: u64, prompt_abs: i64, cwd: Option<String>) -> Self {
+        Block {
+            id,
+            prompt_abs,
+            input: None,
+            output: None,
+            end: None,
+            command: String::new(),
+            cwd,
+            exit: None,
+            finished: false,
+            started_at: None,
+            finished_at: None,
+            wall_start: None,
+            ai: false,
+            output_text: None,
+            dismissed: false,
+            collapsed: None,
+        }
+    }
+    /// Whether the block is drawn folded: one header row instead of its prompt,
+    /// command and output (a running block keeps a short live tail under the
+    /// header). Commands the AI ran fold by default.
+    pub fn is_collapsed(&self) -> bool {
+        self.output.is_some() && self.collapsed.unwrap_or(self.ai)
+    }
+    pub fn running(&self) -> bool {
+        self.output.is_some() && !self.finished
+    }
+    pub fn failed(&self) -> bool {
+        self.finished && self.exit.map(|c| c != 0).unwrap_or(false)
+    }
+    /// Seconds the command took (or has been running).
+    pub fn duration(&self, now: f64) -> Option<f64> {
+        let s = self.started_at?;
+        Some(self.finished_at.unwrap_or(now) - s)
+    }
+    /// The last row of the block given the cursor row (for running/prompt blocks).
+    fn own_last(&self, cursor_abs: i64) -> i64 {
+        match self.end {
+            Some((r, c)) if self.finished => (if c == 0 { r - 1 } else { r }).max(self.prompt_abs),
+            _ => cursor_abs.max(self.prompt_abs),
+        }
+    }
+}
+
+/// Where an AI card sits in the terminal's timeline: after a block (after its last
+/// row, whatever that becomes while it runs), or after an absolute row when the shell
+/// has no blocks. Taken once, when the card first shows (`Terminal::anchor_now`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Anchor {
+    Block(u64),
+    /// The row, and how many times the screen had been cleared then (a later
+    /// clear wipes the rows it was on).
+    Row(i64, u32),
+}
+
+/// An AI card the caller draws into the timeline (ai_timeline.rs): `rows` view lines
+/// tall, so scrolling stays in whole lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub key: u64,
+    pub anchor: Anchor,
+    pub rows: u16,
+}
+
+/// A card placed this frame: after absolute row `after` (a folded block's last row
+/// for cards that follow it). `card` indexes `Terminal::cards`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Placed {
+    card: usize,
+    after: i64,
+    rows: u16,
+}
+
+/// A position in the timeline: an absolute row and how many of the card lines after
+/// it are included (None: all of them).
+type Pos = (i64, Option<u32>);
+
+pub struct Terminal {
+    pub parser: vt100::Parser<Hooks>,
+    pub cols: u16,
+    pub rows: u16,
+    /// Where the view ends when scrolled back (None: the live end, following new
+    /// output). An absolute timeline position, independent of the parser's own
+    /// scrollback window: AI cards add lines the parser knows nothing about, so a
+    /// view inside the first screenful of rows (a long prompt card in a new session)
+    /// could not be expressed as a scrollback offset.
+    at: Option<Pos>,
+    /// Wheel movement not yet a whole line (points).
+    wheel: f32,
+    /// The AI cards of the timeline, set by the caller before `show`.
+    pub cards: Vec<Card>,
+    /// Finished blocks an AI card draws itself (set by the caller before `show`): they
+    /// take no lines of the view.
+    pub owned: Vec<u64>,
+    /// Screen clears (CSI 2 J) seen so far (see `Anchor::Row`).
+    clears: u32,
+    /// Plain-text copy of everything the session printed (capped), for the AI.
+    pub transcript: String,
+    /// Selection ends as (absolute row, column); a folded block's header row counts as its prompt row.
+    sel_start: Option<(i64, u16)>,
+    sel_end: Option<(i64, u16)>,
+    /// The selected text, worked out whenever the selection changes.
+    sel_text: Option<String>,
+    /// First and last row key of the lines drawn last frame (for select all).
+    view_span: Option<(i64, i64)>,
+    /// Rows above this were on screen when it was last cleared (CSI 2 J): at the
+    /// bottom of the history they are not pulled back in to fill space left by folded blocks.
+    clear_floor: i64,
+    pub has_focus: bool,
+    pub last_output: f64,
+    /// Last key press or paste (the cursor stops blinking after 10 s idle).
+    pub last_input: f64,
+    /// Characters dropped from the front of `transcript` so far (keeps offsets stable).
+    pub drained: usize,
+    /// How many command-finished markers arrived (7717 or OSC 133;D), and the last exit code.
+    pub exits: u64,
+    pub last_exit: Option<i32>,
+    text_carry: Vec<u8>,
+    query_carry: Vec<u8>,
+    /// Answers to send back to the program (see answer_queries).
+    pub replies: Vec<u8>,
+    /// Shell integration: OSC 133 markers have been seen in this session.
+    pub integration: bool,
+    /// When the last OSC 133 marker arrived (to notice nested shells without hooks).
+    pub last_mark_at: f64,
+    /// The shell's current folder (OSC 7).
+    pub cwd: Option<String>,
+    /// Which shell TermAI's hooks run in ("bash", "zsh", "fish", "pwsh").
+    pub shell: Option<String>,
+    pub blocks: Vec<Block>,
+    next_block: u64,
+    pub selected_block: Option<u64>,
+    /// The pinned editor sent a command; it is hidden until the shell starts it.
+    pub submitted: Option<f64>,
+    /// The next command that starts was run by the AI.
+    pub next_is_ai: bool,
+    /// Rows from here on are hidden while TermAI's hooks are typed in (cleared at the next prompt).
+    pub hide_from: Option<(i64, f64)>,
+    /// Pinned input editor and other per-session view state (see termview.rs).
+    pub view: crate::termview::ViewState,
+}
+
+const TRANSCRIPT_CAP: usize = 400_000;
+/// Blocks kept per session.
+const BLOCKS_CAP: usize = 500;
+/// Output rows saved per finished block (the newest are kept).
+const BLOCK_TEXT_ROWS: i64 = 2000;
+
+// Terminal padding and block geometry (px).
+const PAD_L: f32 = 22.0;
+const PAD_R: f32 = 18.0;
+const PAD_T: f32 = 10.0;
+const PAD_B: f32 = 8.0;
+/// Blocks are full-width sections that share one hairline, so no gap between them.
+const BLOCK_GAP: f32 = 0.0;
+const BLOCK_PAD_T: f32 = 12.0;
+const BLOCK_PAD_B: f32 = 12.0;
+const FOOTER_H: f32 = 30.0;
+/// Padding above and below a folded block's header row (a compact one-line card).
+const FOLD_PAD: f32 = 7.0;
+/// Output rows a running folded block keeps under its header (its live tail).
+const TAIL_ROWS: i64 = 4;
+/// The smallest grid a rect resizes the terminal to (smaller rects keep the last size).
+const MIN_COLS: u16 = 20;
+const MIN_ROWS: u16 = 3;
+
+impl Terminal {
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
+        let nz = |v: u16| std::num::NonZeroU16::new(v.max(2)).unwrap();
+        Self {
+            parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, Hooks::default()),
+            cols,
+            rows,
+            at: None,
+            wheel: 0.0,
+            cards: Vec::new(),
+            owned: Vec::new(),
+            clears: 0,
+            transcript: String::new(),
+            sel_start: None,
+            sel_end: None,
+            sel_text: None,
+            view_span: None,
+            clear_floor: 0,
+            has_focus: false,
+            last_output: 0.0,
+            last_input: 0.0,
+            drained: 0,
+            exits: 0,
+            last_exit: None,
+            text_carry: Vec::new(),
+            query_carry: Vec::new(),
+            replies: Vec::new(),
+            integration: false,
+            last_mark_at: 0.0,
+            cwd: None,
+            shell: None,
+            blocks: Vec::new(),
+            next_block: 1,
+            selected_block: None,
+            submitted: None,
+            next_is_ai: false,
+            hide_from: None,
+            view: Default::default(),
+        }
+    }
+
+    /// Answers the terminal queries programs send (cursor position, device
+    /// attributes). Windows' pseudo-terminal waits for the cursor answer at start.
+    fn answer_queries(&mut self, bytes: &[u8]) {
+        let mut q = std::mem::take(&mut self.query_carry);
+        q.extend_from_slice(bytes);
+        let mut i = 0;
+        let mut consumed = 0;
+        while i < q.len() {
+            if q[i] == 0x1b && q.get(i + 1) == Some(&b'[') {
+                let rest = &q[i + 2..];
+                if rest.starts_with(b"6n") {
+                    let (r, c) = self.parser.screen().cursor_position();
+                    self.replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+                    i += 4;
+                    consumed = i;
+                    continue;
+                }
+                if rest.starts_with(b"5n") {
+                    self.replies.extend_from_slice(b"\x1b[0n");
+                    i += 4;
+                    consumed = i;
+                    continue;
+                }
+                if rest.starts_with(b"c") || rest.starts_with(b"0c") {
+                    self.replies.extend_from_slice(b"\x1b[?62;22c");
+                    i += if rest.starts_with(b"c") { 3 } else { 4 };
+                    consumed = i;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        // Keep the last few bytes in case a query is split across reads.
+        let from = q.len().saturating_sub(3).max(consumed).min(q.len());
+        self.query_carry = q[from..].to_vec();
+        if self.query_carry.contains(&0x1b) {
+            let p = self.query_carry.iter().position(|&b| b == 0x1b).unwrap();
+            self.query_carry.drain(..p);
+        } else {
+            self.query_carry.clear();
+        }
+    }
+
+    /// Rows ever dropped + rows in the scrollback (the absolute number of screen row 0).
+    fn base_abs(&self) -> i64 {
+        self.parser.callbacks().evicted + self.parser.screen().scrollback_len() as i64
+    }
+
+    /// Absolute row of the cursor.
+    pub fn cursor_abs(&self) -> i64 {
+        self.base_abs() + self.parser.screen().cursor_position().0 as i64
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], now: f64) {
+        // Clearing the scrollback (CSI 3 J) drops rows without the scroll callback, and
+        // clearing the screen (CSI 2 J) blanks the blocks on it: handle both exactly
+        // where they happen.
+        let mut rest = bytes;
+        while let Some(p) = find_clear(rest) {
+            let (head, tail) = rest.split_at(p);
+            self.parser.process(head);
+            let seq = &tail[..4];
+            let len0 = self.parser.screen().scrollback_len() as i64;
+            self.parser.process(seq);
+            if !self.parser.screen().alternate_screen() {
+                if seq == b"\x1b[3J" {
+                    let len1 = self.parser.screen().scrollback_len() as i64;
+                    self.parser.callbacks_mut().evicted += len0 - len1;
+                } else {
+                    let top = self.base_abs();
+                    self.blocks.retain(|b| b.prompt_abs < top);
+                    self.clear_floor = top;
+                    self.clears += 1;
+                }
+            }
+            rest = &tail[4..];
+        }
+        self.parser.process(rest);
+        self.apply_marks(now);
+        self.answer_queries(bytes);
+        let mut data = std::mem::take(&mut self.text_carry);
+        data.extend_from_slice(bytes);
+        let keep = incomplete_tail(&data);
+        self.text_carry = data.split_off(data.len() - keep);
+        self.transcript.push_str(&strip_ansi(&data));
+        if self.transcript.len() > TRANSCRIPT_CAP {
+            let mut cut = self.transcript.len() - TRANSCRIPT_CAP / 2;
+            while !self.transcript.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.transcript.drain(..cut);
+            self.drained += cut;
+        }
+        // Reading back in the history, the view stays on the same (absolute) lines
+        // while output arrives; full-screen programs have no history to read.
+        if self.parser.screen().alternate_screen() {
+            self.to_live();
+        }
+        // Forget blocks whose rows are gone.
+        let first = self.parser.callbacks().evicted;
+        let cursor = self.cursor_abs();
+        self.blocks.retain(|b| b.own_last(cursor) >= first);
+        if self.blocks.len() > BLOCKS_CAP {
+            let n = self.blocks.len() - BLOCKS_CAP;
+            self.blocks.drain(..n);
+        }
+        self.last_output = now;
+    }
+
+    /// Turns the markers the parser saw into blocks.
+    fn apply_marks(&mut self, now: f64) {
+        let marks = std::mem::take(&mut self.parser.callbacks_mut().marks);
+        for m in marks {
+            if m.alt && !matches!(m.kind, MarkKind::AgentExit(_)) {
+                continue;
+            }
+            match m.kind {
+                MarkKind::PromptStart => {
+                    self.integration = true;
+                    self.hide_from = None;
+                    self.last_mark_at = now;
+                    self.submitted = None;
+                    if let Some(b) = self.blocks.last_mut() {
+                        if b.running() {
+                            // No 133;D (a nested shell or a shell without the D hook).
+                            b.finished = true;
+                            b.end = Some((m.abs, m.col));
+                            b.finished_at = Some(now);
+                            let id = b.id;
+                            self.save_output(id);
+                        }
+                    }
+                    if self.blocks.last().map(|b| b.output.is_none()).unwrap_or(false) {
+                        self.blocks.pop();
+                    }
+                    let id = self.next_block;
+                    self.next_block += 1;
+                    self.blocks.push(Block::new(id, m.abs, self.cwd.clone()));
+                }
+                MarkKind::InputStart => {
+                    self.integration = true;
+                    self.last_mark_at = now;
+                    if let Some(b) = self.blocks.last_mut().filter(|b| b.output.is_none()) {
+                        b.input = Some((m.abs, m.col));
+                    }
+                }
+                MarkKind::OutputStart => {
+                    self.last_mark_at = now;
+                    self.submitted = None;
+                    let Some(input) = self.blocks.last().filter(|b| b.output.is_none()).and_then(|b| b.input) else { continue };
+                    let command = self.text_between(input, (m.abs, m.col));
+                    let ai = std::mem::take(&mut self.next_is_ai) || HIDDEN.iter().any(|h| command.contains(h.trim_start_matches("; ")));
+                    let b = self.blocks.last_mut().unwrap();
+                    b.command = without_markers(&command).trim().to_string();
+                    b.output = Some((m.abs, m.col));
+                    b.started_at = Some(now);
+                    b.wall_start = Some(std::time::SystemTime::now());
+                    b.ai = ai;
+                }
+                MarkKind::Finished(code) => {
+                    self.last_mark_at = now;
+                    self.exits += 1;
+                    self.last_exit = code;
+                    let Some(b) = self.blocks.last() else { continue };
+                    if b.finished {
+                        continue;
+                    }
+                    if b.output.is_none() {
+                        // D without C (e.g. PowerShell without PSReadLine): the command is the input row.
+                        let Some(input) = b.input else { continue };
+                        let cmd = self.text_between(input, (input.0 + 1, 0));
+                        let ai = std::mem::take(&mut self.next_is_ai) || HIDDEN.iter().any(|h| cmd.contains(h.trim_start_matches("; ")));
+                        let b = self.blocks.last_mut().unwrap();
+                        b.command = without_markers(&cmd).trim().to_string();
+                        b.output = Some((input.0 + 1, 0));
+                        // Still the AI's when it came without a C (older hooks, other shells).
+                        b.ai = ai;
+                    }
+                    let b = self.blocks.last_mut().unwrap();
+                    if b.command.is_empty() {
+                        // Empty Enter / Ctrl+C at the prompt: not a block.
+                        self.blocks.pop();
+                        continue;
+                    }
+                    b.finished = true;
+                    b.exit = code;
+                    b.end = Some((m.abs, m.col));
+                    b.finished_at = Some(now);
+                    let id = b.id;
+                    self.save_output(id);
+                }
+                MarkKind::Cwd(p) => {
+                    if let Some(b) = self.blocks.last_mut().filter(|b| b.output.is_none()) {
+                        b.cwd = Some(p.clone());
+                    }
+                    self.cwd = Some(p);
+                }
+                MarkKind::AgentExit(code) => {
+                    self.exits += 1;
+                    self.last_exit = code;
+                }
+                MarkKind::Shell(name) => self.shell = Some(name),
+            }
+        }
+    }
+
+    /// Keeps a finished block's output as plain text (rows can scroll away later).
+    fn save_output(&mut self, id: u64) {
+        let Some(b) = self.blocks.iter().find(|b| b.id == id) else { return };
+        let (Some((from, _)), Some((er, ec))) = (b.output, b.end) else { return };
+        let to = if ec == 0 { er - 1 } else { er };
+        let from = from.max(to - BLOCK_TEXT_ROWS);
+        let text = if to >= from { self.abs_text(from, to) } else { String::new() };
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
+            b.output_text = Some(without_markers(text.trim_end()));
+        }
+    }
+
+    /// Plain text of absolute rows `from..=to` (wrapped rows joined).
+    pub fn abs_text(&mut self, from: i64, to: i64) -> String {
+        let rows = self.abs_rows(from, to);
+        let mut out = String::new();
+        for (line, wrapped) in rows {
+            out.push_str(line.trim_end_matches(|c| c == ' ' && !wrapped));
+            if !wrapped {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// (text, wrapped) for absolute rows `from..=to`.
+    fn abs_rows(&mut self, from: i64, to: i64) -> Vec<(String, bool)> {
+        if self.parser.screen().alternate_screen() {
+            return vec![];
+        }
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        let rows = self.rows as i64;
+        let cols = self.cols;
+        let first = from.max(ev);
+        let last = to.min(ev + len + rows - 1);
+        let keep = self.parser.screen().scrollback();
+        let mut out = vec![];
+        let mut a = first;
+        while a <= last {
+            let idx = a - ev;
+            let offset = if idx < len { (len - idx) as usize } else { 0 };
+            self.parser.screen_mut().set_scrollback(offset);
+            let top_idx = len - self.parser.screen().scrollback() as i64;
+            let screen = self.parser.screen();
+            let mut progressed = false;
+            for (r, line) in screen.rows(0, cols).enumerate() {
+                let ai = ev + top_idx + r as i64;
+                if ai < a {
+                    continue;
+                }
+                if ai > last {
+                    break;
+                }
+                out.push((line, screen.row_wrapped(r as u16)));
+                a = ai + 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(keep);
+        out
+    }
+
+    /// Text from (row, col) up to (row, col), both absolute.
+    fn text_between(&mut self, a: (i64, u16), b: (i64, u16)) -> String {
+        let last = if b.1 == 0 { b.0 - 1 } else { b.0 };
+        if last < a.0 {
+            return String::new();
+        }
+        let rows = self.abs_rows(a.0, last);
+        let mut out = String::new();
+        let n = rows.len();
+        for (i, (line, wrapped)) in rows.into_iter().enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            let start = if i == 0 { (a.1 as usize).min(chars.len()) } else { 0 };
+            let end = if i + 1 == n && b.0 == a.0 + i as i64 && b.1 > 0 { (b.1 as usize).min(chars.len()) } else { chars.len() };
+            let piece: String = chars[start..end.max(start)].iter().collect();
+            out.push_str(&piece);
+            if !wrapped && i + 1 < n {
+                out.push('\n');
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// The block's output (saved text when finished, read from the screen while running).
+    pub fn block_output(&mut self, id: u64) -> String {
+        let Some(b) = self.blocks.iter().find(|b| b.id == id).cloned() else { return String::new() };
+        if let Some(t) = b.output_text {
+            return t;
+        }
+        let Some((from, _)) = b.output else { return String::new() };
+        let to = b.own_last(self.cursor_abs());
+        without_markers(self.abs_text(from.max(to - BLOCK_TEXT_ROWS), to).trim_end())
+    }
+
+    /// A block as the AI should see it: command, exit code, folder and (trimmed) output.
+    pub fn block_context(&mut self, id: u64, max_chars: usize) -> String {
+        let Some(b) = self.blocks.iter().find(|b| b.id == id).cloned() else { return String::new() };
+        let out = self.block_output(id);
+        let status = match (b.finished, b.exit) {
+            (false, _) => "still running".to_string(),
+            (true, Some(c)) => format!("exit code {c}"),
+            (true, None) => "finished".to_string(),
+        };
+        let cwd = b.cwd.as_deref().map(|c| format!(", in {c}")).unwrap_or_default();
+        let body = tail_chars(&out, max_chars.saturating_sub(b.command.len() + 60));
+        format!("$ {}\n({status}{cwd})\n{body}", b.command)
+    }
+
+    /// Whether the shell is at its prompt waiting for a command (needs shell integration).
+    pub fn at_prompt(&self) -> bool {
+        if !self.integration || self.parser.screen().alternate_screen() {
+            return false;
+        }
+        if self.submitted.is_some() {
+            return false;
+        }
+        match self.blocks.last() {
+            Some(b) => b.output.is_none() && b.input.map(|(r, _)| self.cursor_abs() >= r).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// The block that is currently running, if any.
+    pub fn running_block(&self) -> Option<&Block> {
+        self.blocks.last().filter(|b| b.running())
+    }
+
+    /// Position in the whole transcript (survives trimming).
+    pub fn mark(&self) -> usize {
+        self.drained + self.transcript.len()
+    }
+
+    /// Everything printed since `mark`.
+    pub fn since(&self, mark: usize) -> &str {
+        let mut i = mark.saturating_sub(self.drained).min(self.transcript.len());
+        while !self.transcript.is_char_boundary(i) {
+            i += 1;
+        }
+        &self.transcript[i..]
+    }
+
+    /// The last `n` lines the person can see (or saw), as plain text.
+    pub fn recent_text(&self, n: usize) -> String {
+        let lines: Vec<&str> = self.transcript.lines().collect();
+        let start = lines.len().saturating_sub(n);
+        without_markers(&lines[start..].join("\n"))
+    }
+
+    /// What the AI gets of the session. With shell integration it is the last
+    /// commands as blocks (command, exit code, folder, trimmed output) plus the
+    /// bottom of the screen; otherwise the last `lines` lines of output. The newest
+    /// `max_chars` characters are kept.
+    pub fn context_text(&self, lines: usize, max_chars: usize) -> String {
+        if lines == 0 {
+            return String::new();
+        }
+        let done: Vec<&Block> = self.blocks.iter().filter(|b| b.finished && b.output_text.is_some()).collect();
+        if self.integration && !self.parser.screen().alternate_screen() && !done.is_empty() {
+            let mut parts = vec![];
+            let per = (max_chars / 6).max(600);
+            for b in done.iter().rev().take(8).rev() {
+                let status = b.exit.map(|c| format!("exit code {c}")).unwrap_or_else(|| "finished".into());
+                let cwd = b.cwd.as_deref().map(|c| format!(", in {c}")).unwrap_or_default();
+                parts.push(format!("$ {}\n({status}{cwd})\n{}", b.command, tail_chars(b.output_text.as_deref().unwrap_or(""), per)));
+            }
+            let screen = self.recent_text(lines.min(15));
+            let text = format!("Recent commands (oldest first):\n\n{}\n\nThe terminal now shows:\n{}", parts.join("\n\n"), screen);
+            return tail_chars(&text, max_chars);
+        }
+        let text = self.recent_text(lines);
+        tail_chars(&text, max_chars)
+    }
+
+    /// Everything printed since `mark`, without TermAI's markers, newest `max_chars` kept.
+    pub fn context_since(&self, mark: usize, max_chars: usize) -> String {
+        tail_chars(&without_markers(self.since(mark)), max_chars)
+    }
+
+    /// The selected text (TermAI's markers removed); None when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.sel_text.clone()
+    }
+
+    /// Selects everything drawn last frame.
+    pub fn select_all(&mut self) {
+        let (a, b) = self.view_span.unwrap_or_else(|| {
+            let top = self.base_abs() - self.parser.screen().scrollback() as i64;
+            (top, top + self.rows as i64 - 1)
+        });
+        self.sel_start = Some((a, 0));
+        self.sel_end = Some((b, self.cols.saturating_sub(1)));
+        self.update_selection_text();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.sel_start = None;
+        self.sel_end = None;
+        self.sel_text = None;
+    }
+
+    /// Works out the selected text: rows as the shell printed them, a folded
+    /// block as its command line (its hidden output is left out).
+    fn update_selection_text(&mut self) {
+        self.sel_text = self.read_selection().filter(|t| !t.trim().is_empty());
+    }
+
+    fn read_selection(&mut self) -> Option<String> {
+        let ((sa, sc), (ea, ec)) = self.selection_range()?;
+        if self.parser.screen().alternate_screen() {
+            // Full-screen programs: no history, the rows are the screen's.
+            let top = self.base_abs() - self.parser.screen().scrollback() as i64;
+            let max = self.rows as i64 - 1;
+            let r0 = (sa - top).clamp(0, max) as u16;
+            let r1 = (ea - top).clamp(0, max) as u16;
+            return Some(without_markers(&self.parser.screen().contents_between(r0, sc, r1, ec + 1)));
+        }
+        let folds = self.folds(self.cursor_abs());
+        let mut parts: Vec<String> = vec![];
+        let mut a = sa;
+        while a <= ea {
+            if let Some(f) = fold_at(&folds, a) {
+                parts.push(self.blocks[folds[f].block].command.clone());
+                a = folds[f].to + 1;
+                continue;
+            }
+            // A run of plain rows up to the next folded block or the end.
+            let mut z = a;
+            while z < ea && fold_at(&folds, z + 1).is_none() {
+                z += 1;
+            }
+            let from = (a, if a == sa { sc } else { 0 });
+            let to = if z == ea { (ea, ec.saturating_add(1)) } else { (z + 1, 0) };
+            parts.push(self.text_between(from, to));
+            a = z + 1;
+        }
+        Some(without_markers(&parts.join("\n")))
+    }
+
+    /// Selection as (start, end) ordered, in (absolute row, column).
+    fn selection_range(&self) -> Option<((i64, u16), (i64, u16))> {
+        let (a, b) = (self.sel_start?, self.sel_end?);
+        if a == b {
+            return None;
+        }
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    // ---- Folded (collapsed) blocks.
+
+    /// Folds or unfolds a block (it stays as the person left it).
+    pub fn set_block_collapsed(&mut self, id: u64, collapsed: bool) {
+        if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
+            b.collapsed = Some(collapsed);
+        }
+    }
+
+    /// Unfolds a block, selects it and scrolls it into view (the AI panel's
+    /// steps jump to the block their command ran in).
+    pub fn reveal_block(&mut self, id: u64) {
+        let Some(i) = self.blocks.iter().position(|b| b.id == id) else { return };
+        self.blocks[i].collapsed = Some(false);
+        self.selected_block = Some(id);
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let ev = self.parser.callbacks().evicted;
+        let rows = self.rows as i64;
+        let cursor = self.cursor_abs();
+        let folds = self.folds(cursor);
+        let placed = self.placed(&folds, cursor);
+        // The block's first row (and the one above it) a third of the way down the view.
+        let start = (self.blocks[i].prompt_abs - 1).max(ev);
+        let bottom = step_pos(&folds, &placed, (start, Some(0)), -((rows * 2 / 3).max(1) as i32));
+        self.set_pos(bottom, &folds, &placed);
+    }
+
+    /// Scrolls the timeline by `n` lines (towards older ones when positive).
+    pub fn scroll_lines(&mut self, n: i32) {
+        if self.parser.screen().alternate_screen() || n == 0 {
+            return;
+        }
+        let cursor = self.cursor_abs();
+        let folds = self.folds(cursor);
+        let placed = self.placed(&folds, cursor);
+        let from = self.bottom_pos(&placed, cursor);
+        self.set_pos(step_pos(&folds, &placed, from, n), &folds, &placed);
+    }
+
+    /// Back to the live end of the timeline.
+    fn to_live(&mut self) {
+        self.at = None;
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    /// Whether the view is scrolled back from the live end.
+    pub fn scrolled(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// The row the live view ends on: the cursor's, or the last row a card follows
+    /// (the screen's last row when there are no cards, as before cards existed).
+    fn live_row(&self, placed: &[Placed], cursor_abs: i64) -> i64 {
+        let ceil = self.base_abs() + self.rows as i64 - 1;
+        match placed.last() {
+            None => ceil,
+            Some(p) => cursor_abs.max(p.after).min(ceil),
+        }
+    }
+
+    /// The timeline position of the view's bottom line.
+    fn bottom_pos(&self, placed: &[Placed], cursor_abs: i64) -> Pos {
+        self.at.unwrap_or_else(|| (self.live_row(placed, cursor_abs), None))
+    }
+
+    /// Scrolls so the view ends at `pos` (clamped to the history; at its very top
+    /// the view shows the first lines).
+    fn set_pos(&mut self, pos: Pos, folds: &[Fold], placed: &[Placed]) {
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        let rows = self.rows as i64;
+        let ceil = ev + len + rows - 1;
+        let cursor = self.cursor_abs();
+        let live = (self.live_row(placed, cursor), None);
+        // The view at the very top ends with the last of the first `rows` lines.
+        let top_last = lines_down(folds, placed, ev, ceil, rows as usize).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
+        let pos = if pos_key(placed, pos) <= pos_key(placed, top_last) { top_last } else { pos };
+        if pos_key(placed, live) <= pos_key(placed, pos) {
+            // At (or past) the live end, or the whole timeline fits in the view.
+            self.to_live();
+            return;
+        }
+        let sub = pos.1.filter(|k| *k < card_lines_after(placed, pos.0));
+        self.at = Some((pos.0, sub));
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    /// How many lines of the timeline (rows, folded headers, card rows) are below the
+    /// view, up to the live end.
+    fn lines_below(&self, folds: &[Fold], placed: &[Placed], cursor_abs: i64) -> usize {
+        let Some((a, sub)) = self.at else { return 0 };
+        let live = self.live_row(placed, cursor_abs);
+        let a = fold_at(folds, a).map(|f| folds[f].to).unwrap_or(a);
+        let after = card_lines_after(placed, a);
+        (after - sub.map(|k| k.min(after)).unwrap_or(after)) as usize + lines_down(folds, placed, a + 1, live, usize::MAX).len()
+    }
+
+    /// Where an AI card that appears now belongs: after the newest block that has
+    /// started (so after a running block's current end), else above the prompt line.
+    pub fn anchor_now(&self) -> Anchor {
+        if self.integration {
+            if let Some(b) = self.blocks.iter().rev().find(|b| b.output.is_some()) {
+                return Anchor::Block(b.id);
+            }
+        }
+        let row = match self.blocks.last().filter(|b| b.output.is_none()) {
+            Some(b) => b.prompt_abs - 1,
+            None => self.cursor_abs() - 1,
+        };
+        Anchor::Row(row, self.clears)
+    }
+
+    /// Where a card about the running program's prompt belongs: right after the cursor's
+    /// row (after the running block, which ends at the cursor, or after the cursor row
+    /// itself without shell integration).
+    pub fn anchor_at_cursor(&self) -> Anchor {
+        if self.integration {
+            if let Some(b) = self.running_block() {
+                return Anchor::Block(b.id);
+            }
+        }
+        Anchor::Row(self.cursor_abs(), self.clears)
+    }
+
+    /// Back to the live end of the timeline (the credential card's "Password needed").
+    pub fn jump_to_live(&mut self) {
+        if !self.parser.screen().alternate_screen() {
+            self.to_live();
+        }
+    }
+
+    /// The row the cursor is on (as printed, trailing blanks dropped), up to `above`
+    /// rows before it (oldest first), and the cursor's column. None on the alternate screen.
+    pub fn cursor_lines(&mut self, above: usize) -> Option<(String, Vec<String>, u16)> {
+        if self.parser.screen().alternate_screen() {
+            return None;
+        }
+        let cur = self.cursor_abs();
+        let col = self.parser.screen().cursor_position().1;
+        let mut rows = self.abs_rows(cur - above as i64, cur);
+        let line = rows.pop()?.0.trim_end().to_string();
+        Some((without_markers(&line), rows.into_iter().map(|(t, _)| t.trim_end().to_string()).collect(), col))
+    }
+
+    /// Whether an anchor still points at something in the history (its block or row
+    /// was not cleared or dropped off the top).
+    pub fn anchor_alive(&self, a: Anchor) -> bool {
+        self.anchor_row(a, self.cursor_abs()).is_some()
+    }
+
+    fn anchor_row(&self, a: Anchor, cursor_abs: i64) -> Option<i64> {
+        let ev = self.parser.callbacks().evicted;
+        match a {
+            Anchor::Block(id) => {
+                let bi = self.blocks.iter().position(|b| b.id == id)?;
+                let b = &self.blocks[bi];
+                let mut last = b.own_last(cursor_abs);
+                if let Some(n) = self.blocks.get(bi + 1) {
+                    last = last.min(n.prompt_abs - 1);
+                }
+                Some(last.max(b.prompt_abs).max(ev))
+            }
+            Anchor::Row(r, k) => {
+                if (k != self.clears && r >= self.clear_floor) || r < ev - 1 {
+                    return None;
+                }
+                Some(r.max(ev))
+            }
+        }
+    }
+
+    /// The cards that show this frame, in timeline order (none on the alternate screen).
+    fn placed(&self, folds: &[Fold], cursor_abs: i64) -> Vec<Placed> {
+        if self.cards.is_empty() || self.parser.screen().alternate_screen() {
+            return vec![];
+        }
+        let mut out: Vec<Placed> = self
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rows > 0)
+            .filter_map(|(i, c)| {
+                let after = self.anchor_row(c.anchor, cursor_abs)?;
+                let after = fold_at(folds, after).map(|f| folds[f].to).unwrap_or(after);
+                Some(Placed { card: i, after, rows: c.rows })
+            })
+            .collect();
+        out.sort_by_key(|p| p.after);
+        out
+    }
+
+    /// Folds or unfolds block `bi` from a click, keeping its first line where it
+    /// was on screen (`below` lines of the view were under it) and scrolling the
+    /// rest of it into view as far as that allows.
+    fn toggle_fold(&mut self, bi: usize, below: i32, cursor_abs: i64) {
+        let fold = !self.blocks[bi].is_collapsed();
+        self.blocks[bi].collapsed = Some(fold);
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let folds = self.folds(cursor_abs);
+        let placed = self.placed(&folds, cursor_abs);
+        let start = self.blocks[bi].prompt_abs;
+        let keep = step_pos(&folds, &placed, (start, Some(0)), -below);
+        let mut end = self.blocks[bi].own_last(cursor_abs);
+        if let Some(n) = self.blocks.get(bi + 1) {
+            end = end.min(n.prompt_abs - 1);
+        }
+        // The block's end and the next prompt row (the latest block: down to the cursor).
+        let end: Pos = if end + 2 >= cursor_abs { (i64::MAX, None) } else { (end + 1, Some(0)) };
+        let most = step_pos(&folds, &placed, (start, Some(0)), -(self.rows as i32 - 3).max(1));
+        let lo = if pos_key(&placed, end) <= pos_key(&placed, most) { end } else { most };
+        let target = if pos_key(&placed, keep) >= pos_key(&placed, lo) { keep } else { lo };
+        if target.0 == i64::MAX {
+            self.to_live();
+        } else {
+            self.set_pos(target, &folds, &placed);
+        }
+    }
+
+    /// Row ranges drawn as one header row, oldest first. Only blocks with output
+    /// fold, never on the alternate screen, and a running block keeps its live
+    /// tail (the cursor row and the rows just above it) in view.
+    fn folds(&self, cursor_abs: i64) -> Vec<Fold> {
+        if !self.integration || self.parser.screen().alternate_screen() {
+            return vec![];
+        }
+        let cur_c = self.parser.screen().cursor_position().1;
+        let mut out = vec![];
+        for (i, b) in self.blocks.iter().enumerate() {
+            if b.finished && b.output.is_some() && self.owned.contains(&b.id) {
+                // Drawn inside an AI card: no lines of its own.
+                let mut last = b.own_last(cursor_abs);
+                if let Some(n) = self.blocks.get(i + 1) {
+                    last = last.min(n.prompt_abs - 1);
+                }
+                out.push(Fold { block: i, from: b.prompt_abs, to: last.max(b.prompt_abs), hidden: true });
+                continue;
+            }
+            if !b.is_collapsed() {
+                continue;
+            }
+            let Some((or_, oc)) = b.output else { continue };
+            let mut last = b.own_last(cursor_abs);
+            if let Some(n) = self.blocks.get(i + 1) {
+                last = last.min(n.prompt_abs - 1);
+            }
+            let to = if b.finished {
+                last
+            } else {
+                let cmd_last = if oc == 0 { or_ - 1 } else { or_ };
+                let live_last = if cur_c == 0 { cursor_abs - 1 } else { cursor_abs };
+                cmd_last.max(live_last - TAIL_ROWS).min(last)
+            };
+            if to < b.prompt_abs {
+                continue;
+            }
+            out.push(Fold { block: i, from: b.prompt_abs, to, hidden: false });
+        }
+        out
+    }
+
+    /// How many output lines a block has (for its folded header).
+    fn output_lines(&self, b: &Block, cursor_abs: i64) -> usize {
+        if let Some(t) = &b.output_text {
+            return if t.trim().is_empty() { 0 } else { t.lines().count() };
+        }
+        let Some((or_, oc)) = b.output else { return 0 };
+        let first = if oc == 0 { or_ } else { or_ + 1 };
+        let cur_c = self.parser.screen().cursor_position().1;
+        let last = if cur_c == 0 { cursor_abs - 1 } else { cursor_abs };
+        (last - first + 1).max(0) as usize
+    }
+
+    /// Cells and the wrapped flag of absolute rows `from..=to` (rows that are gone are left out).
+    fn abs_cells(&mut self, from: i64, to: i64) -> Vec<(i64, Vec<vt100::Cell>, bool)> {
+        if self.parser.screen().alternate_screen() {
+            return vec![];
+        }
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        let rows = self.rows as i64;
+        let cols = self.cols;
+        let first = from.max(ev);
+        let last = to.min(ev + len + rows - 1);
+        let keep = self.parser.screen().scrollback();
+        let mut out = vec![];
+        let mut a = first;
+        while a <= last {
+            let idx = a - ev;
+            let offset = if idx < len { (len - idx) as usize } else { 0 };
+            self.parser.screen_mut().set_scrollback(offset);
+            let top_idx = len - self.parser.screen().scrollback() as i64;
+            let screen = self.parser.screen();
+            let mut progressed = false;
+            for r in 0..rows {
+                let ai = ev + top_idx + r;
+                if ai < a {
+                    continue;
+                }
+                if ai > last {
+                    break;
+                }
+                out.push((ai, row_cells(screen, r as u16, cols), screen.row_wrapped(r as u16)));
+                a = ai + 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(keep);
+        out
+    }
+
+    /// The cells of each line of the view (None for folded-block headers). Rows on
+    /// the screen window come straight from it, the others from the history.
+    fn line_cells(&mut self, lines: &[Line], top_abs: i64) -> Vec<Option<(Vec<vt100::Cell>, bool)>> {
+        let rows = self.rows as i64;
+        let cols = self.cols;
+        let mut out: Vec<Option<(Vec<vt100::Cell>, bool)>> = vec![None; lines.len()];
+        let outside: Vec<(usize, i64)> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(d, l)| match l {
+                Line::Row(a) if *a < top_abs || *a >= top_abs + rows => Some((d, *a)),
+                _ => None,
+            })
+            .collect();
+        let mut k = 0;
+        while k < outside.len() {
+            let mut j = k;
+            while j + 1 < outside.len() && outside[j + 1].1 == outside[j].1 + 1 && outside[j + 1].0 == outside[j].0 + 1 {
+                j += 1;
+            }
+            let (d0, a0) = outside[k];
+            for (a, cells, wrapped) in self.abs_cells(a0, outside[j].1) {
+                out[d0 + (a - a0) as usize] = Some((cells, wrapped));
+            }
+            k = j + 1;
+        }
+        let screen = self.parser.screen();
+        for (d, l) in lines.iter().enumerate() {
+            if let Line::Row(a) = l {
+                if *a >= top_abs && *a < top_abs + rows {
+                    let r = (*a - top_abs) as u16;
+                    out[d] = Some((row_cells(screen, r, cols), screen.row_wrapped(r)));
+                }
+            }
+        }
+        // Rows that could not be read draw blank.
+        for (d, l) in lines.iter().enumerate() {
+            if matches!(l, Line::Row(_)) && out[d].is_none() {
+                out[d] = Some((vec![], false));
+            }
+        }
+        out
+    }
+
+    /// Clears the screen and the scrollback on our side (and forgets the blocks).
+    pub fn clear_view(&mut self) {
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        self.parser.screen_mut().clear_scrollback();
+        self.parser.callbacks_mut().evicted = ev + len;
+        let cursor = self.cursor_abs();
+        let keep_live = self.blocks.last().filter(|b| !b.finished).cloned();
+        self.blocks.clear();
+        if let Some(mut b) = keep_live {
+            b.prompt_abs = b.prompt_abs.max(cursor);
+            self.blocks.push(b);
+        }
+        self.to_live();
+        self.clears += 1;
+        self.selected_block = None;
+        self.clear_selection();
+    }
+
+    /// Draws the terminal into `rect`; returns bytes to send, actions and whether the size changed.
+    pub fn show(&mut self, ui: &mut egui::Ui, id: egui::Id, rect: Rect, o: &ViewOpts) -> TermOutput {
+        use crate::style as st;
+        let mut out = TermOutput::default();
+        let theme = o.theme;
+        let font = st::term_font(o.font_size, false, false);
+        let (cw, glyph_h) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        // Extra space between lines, with the text centred in each row.
+        let rh = (glyph_h * o.line_height.clamp(1.0, 2.0)).round();
+        let text_dy = ((rh - glyph_h) / 2.0).round();
+        let inner = Rect::from_min_max(rect.min + Vec2::new(PAD_L, PAD_T), rect.max - Vec2::new(PAD_R, PAD_B));
+        // The grid follows the rect, except a rect that can't be meant (a minimised
+        // window on Windows reports a tiny one; a pane squeezed to nothing): the shell
+        // then keeps its last good size instead of reflowing its output to a sliver.
+        let fit = ((inner.width() / cw).floor(), (inner.height() / rh).floor());
+        let minimized = ui.ctx().input(|i| i.viewport().minimized).unwrap_or(false);
+        let usable = !minimized && fit.0 >= MIN_COLS as f32 && fit.1 >= MIN_ROWS as f32;
+        let (cols, rows) = if usable { (fit.0.min(u16::MAX as f32) as u16, fit.1.min(u16::MAX as f32) as u16) } else { (self.cols, self.rows) };
+        if cols != self.cols || rows != self.rows {
+            self.cols = cols;
+            self.rows = rows;
+            let nz = |v: u16| std::num::NonZeroU16::new(v).unwrap();
+            self.parser.set_size(nz(rows), nz(cols));
+            out.resized = Some((cols, rows));
+        }
+        let alt = self.parser.screen().alternate_screen();
+        // Default theme uses the design tokens; other themes get tints of their own colours.
+        let default_theme = theme.tokens();
+        let base_fill = theme.fill();
+        // Block background: the terminal's own, a faint red for failures, a small lift on hover.
+        let block_bg = |failed: bool, hov: bool| {
+            let mut c = base_fill;
+            if failed {
+                c = st::mix(c, st::DANGER_FG, st::DANGER_TINT);
+            }
+            if hov {
+                c = st::mix(c, if default_theme { st::TEXT_PRIMARY } else { theme.fg }, st::BLOCK_HOVER_LIFT);
+            }
+            c
+        };
+        let card_stroke = if default_theme { st::stroke_subtle() } else { egui::Stroke::new(1.0, st::mix(theme.bg, theme.fg, 0.10)) };
+        let sel_fill = if default_theme { st::SELECTION } else { theme.selection };
+
+        // ---- Layout: which row goes where (blocks add padding around each command).
+        let view_bottom = if o.reserve_bottom > 0.0 { rect.bottom() - o.reserve_bottom - 4.0 } else { inner.bottom() };
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        // The view's position is `self.at`; the parser's own window stays at the live screen.
+        if self.parser.screen().scrollback() != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+        let top_abs = ev + len;
+        let scrolled = self.at.is_some() && !alt;
+        if alt {
+            self.at = None;
+        }
+        let (cur_r, cur_c) = self.parser.screen().cursor_position();
+        let cursor_abs = ev + len + cur_r as i64;
+        let blocks_on = self.integration && !alt && !self.blocks.is_empty() && !self.view.classic;
+        let live_prompt = if o.hide_live_prompt && !alt { self.blocks.last().filter(|b| b.output.is_none()).map(|b| b.prompt_abs) } else { None };
+        // The lines of the view. Without folded blocks they are the screen's rows; a
+        // folded block draws as one header row, and rows from the history above (or
+        // below, at the very top) fill the room it leaves.
+        let folds = if blocks_on { self.folds(cursor_abs) } else { vec![] };
+        // AI cards between the rows (never on the alternate screen).
+        let placed = if alt { vec![] } else { self.placed(&folds, cursor_abs) };
+        let ceil = ev + len + rows as i64 - 1;
+        let mut lines: Vec<Line> = vec![];
+        let mut top_mode = false;
+        if scrolled || !folds.is_empty() || !placed.is_empty() {
+            let floor = if scrolled { ev } else { ev.max(self.clear_floor) };
+            lines = lines_up(&folds, &placed, self.bottom_pos(&placed, cursor_abs), floor, rows as usize);
+            // At the very top, lines_up runs out of history before the view is full (or
+            // the rows it stood on dropped off the history): show the first lines. (Not
+            // "the first line is at the top row": a card after that row can be taller
+            // than the view, and its rows must stay reachable one by one.)
+            if scrolled && lines.len() < rows as usize {
+                lines = lines_down(&folds, &placed, ev, ceil, rows as usize);
+                top_mode = true;
+                // The view now ends on its last line (the rows it stood on may be gone).
+                if let Some(l) = lines.last() {
+                    let end = line_pos(&folds, &placed, l);
+                    let live = (self.live_row(&placed, cursor_abs), None);
+                    self.at = (pos_key(&placed, end) < pos_key(&placed, live)).then_some(end);
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines = (0..rows as i64).map(|r| Line::Row(top_abs + r)).collect();
+        }
+        let nl = lines.len();
+        let lf = |d: usize| line_first(&folds, &placed, &lines[d]);
+        let ll = |d: usize| line_last(&folds, &placed, &lines[d]);
+        let is_card = |d: usize| matches!(lines[d], Line::Card { .. });
+        let span = (lf(0), ll(nl - 1));
+        self.view_span = Some(span);
+        let cells = self.line_cells(&lines, top_abs);
+        // Visible blocks: (index, first row, last row).
+        let mut vis: Vec<(usize, i64, i64)> = vec![];
+        if blocks_on {
+            for (i, b) in self.blocks.iter().enumerate() {
+                if Some(b.prompt_abs) == live_prompt || b.output.is_none() {
+                    continue;
+                }
+                let mut last = b.own_last(cursor_abs);
+                if let Some(n) = self.blocks.get(i + 1) {
+                    last = last.min(n.prompt_abs - 1);
+                }
+                if last < span.0 || b.prompt_abs > span.1 {
+                    continue;
+                }
+                vis.push((i, b.prompt_abs, last.max(b.prompt_abs)));
+            }
+        }
+        // Blocks that are nothing but their header row are compact cards.
+        let whole: Vec<usize> = folds.iter().filter(|f| self.blocks[f.block].finished).map(|f| f.block).collect();
+        let pads = |bi: usize| if whole.contains(&bi) { (FOLD_PAD, FOLD_PAD) } else { (BLOCK_PAD_T, BLOCK_PAD_B) };
+        // The newest failed block gets a footer with Explain / Fix it (EW-1).
+        let footer_block = if blocks_on && o.ai {
+            self.blocks
+                .iter()
+                .rev()
+                .find(|b| b.finished)
+                .filter(|b| !b.dismissed && (b.failed() || o.error_hint.is_some()))
+                .map(|b| b.id)
+        } else {
+            None
+        };
+        let mut ys: Vec<Option<f32>> = vec![None; nl];
+        let mut y_after: Vec<f32> = vec![0.0; nl];
+        let mut y = 0.0f32;
+        for d in 0..nl {
+            let (a, a1) = (lf(d), ll(d));
+            if live_prompt.map(|p| a >= p).unwrap_or(false) || self.hide_from.map(|h| a >= h.0).unwrap_or(false) {
+                y_after[d] = y;
+                continue;
+            }
+            let blk = if is_card(d) { None } else { vis.iter().find(|v| a >= v.1 && a <= v.2) };
+            if let Some(v) = blk {
+                if a == v.1 {
+                    y += BLOCK_GAP / 2.0 + pads(v.0).0;
+                }
+            }
+            ys[d] = Some(y);
+            y += rh;
+            if let Some(v) = blk {
+                if a1 >= v.2 {
+                    y += pads(v.0).1 + BLOCK_GAP / 2.0;
+                    if Some(self.blocks[v.0].id) == footer_block {
+                        y += FOOTER_H;
+                    }
+                }
+            }
+            y_after[d] = y;
+        }
+        let cursor_d = lines.iter().position(|l| *l == Line::Row(cursor_abs));
+        // The last line that must be visible: the cursor and the cards after it (or the
+        // line before the hidden prompt).
+        let last_d = if self.scrolled() {
+            nl - 1
+        } else {
+            let mut lr = if placed.is_empty() { cursor_d.unwrap_or(nl - 1) } else { nl - 1 };
+            while lr > 0 && ys[lr].is_none() {
+                lr -= 1;
+            }
+            lr
+        };
+        let content_h = y_after[last_d];
+        let avail = view_bottom - inner.top();
+        let at_top = top_mode;
+        let shift = if content_h > avail && !at_top { avail - content_h } else { 0.0 };
+        let row_y = |d: usize| -> Option<f32> { ys.get(d).copied().flatten().map(|y| inner.top() + y + shift) };
+        let clip = Rect::from_min_max(rect.min, egui::pos2(rect.right(), (view_bottom + 4.0).min(rect.bottom())));
+        // The AI cards in view: full-width rects (a card cut by the view's edge keeps its
+        // whole rect; the caller clips to `out.clip`).
+        for (c, p) in placed.iter().enumerate() {
+            let Some(d) = (0..nl).find(|d| matches!(lines[*d], Line::Card { card, .. } if card == c) && ys[*d].is_some()) else { continue };
+            let Line::Card { row, .. } = lines[d] else { continue };
+            let top = row_y(d).unwrap() - row as f32 * rh;
+            let r = Rect::from_min_max(egui::pos2(rect.left(), top), egui::pos2(rect.right(), top + p.rows as f32 * rh));
+            if r.intersects(clip) {
+                out.cards.push((self.cards[p.card].key, r));
+            }
+        }
+        out.clip = Some(clip);
+        out.row_h = rh;
+
+        // ---- Interaction.
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        if o.active && (resp.clicked() || resp.drag_started()) {
+            resp.request_focus();
+        }
+        // Keys only when this is the active pane (focus.rs) and egui focus is here.
+        self.has_focus = o.active && resp.has_focus();
+        if self.has_focus {
+            // Keep Tab, arrows and Escape for the shell instead of egui's focus moves.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+        }
+        // Pointer → (line of the view, column).
+        let to_cell = |p: Pos2| -> (usize, u16) {
+            let col = ((p.x - inner.left()) / cw).floor().clamp(0.0, (cols - 1) as f32) as u16;
+            let mut line = 0usize;
+            for d in 0..nl {
+                if let Some(y) = row_y(d) {
+                    line = d;
+                    if p.y < y + rh {
+                        break;
+                    }
+                }
+            }
+            (line, col)
+        };
+        // Card rectangles of the visible blocks.
+        let mut cards: Vec<(usize, Rect, bool, bool)> = vec![]; // (block index, rect, top visible, bottom visible)
+        for v in &vis {
+            let ds: Vec<usize> = (0..nl).filter(|d| {
+                let a = lf(*d);
+                a >= v.1 && a <= v.2 && ys[*d].is_some() && !is_card(*d)
+            }).collect();
+            let (Some(&d0), Some(&d1)) = (ds.first(), ds.last()) else { continue };
+            let top_vis = lf(d0) == v.1;
+            let bot_vis = ll(d1) >= v.2;
+            let (pad_t, pad_b) = pads(v.0);
+            let y0 = row_y(d0).unwrap() - if top_vis { pad_t } else { pad_t + 40.0 };
+            let mut y1 = row_y(d1).unwrap() + rh + if bot_vis { pad_b } else { pad_b + 40.0 };
+            if bot_vis && Some(self.blocks[v.0].id) == footer_block {
+                y1 += FOOTER_H;
+            }
+            let card = Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y1));
+            cards.push((v.0, card, top_vis, bot_vis));
+        }
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let forced = o.force_hover.and_then(|h| cards.iter().find(|c| self.blocks[c.0].id == h).map(|c| c.0));
+        let hovered = if forced.is_some() {
+            forced
+        } else if resp.hovered() || cards.iter().any(|c| pointer.map(|p| c.1.contains(p)).unwrap_or(false)) {
+            pointer.and_then(|p| cards.iter().find(|c| c.1.contains(p) && clip.contains(p)).map(|c| c.0))
+        } else {
+            None
+        };
+        // A block's header line (its folded header, or else its command row) and whether
+        // it is drawn as a sticky bar at the top because that line scrolled out of view (§4.6).
+        let inputs: Vec<Option<i64>> = self.blocks.iter().map(|b| b.input.map(|x| x.0)).collect();
+        let head_of = |bi: usize| {
+            lines.iter().position(|l| match *l {
+                Line::Fold(f) => folds[f].block == bi,
+                Line::Row(a) => Some(a) == inputs[bi],
+                Line::Card { .. } => false,
+            })
+        };
+        let sticky = |head: Option<usize>, card: &Rect| {
+            head.and_then(row_y).map(|y| y < clip.top()).unwrap_or(true) && card.top() < clip.top() && card.bottom() > clip.top() + rh * 2.0
+        };
+        // Fold / unfold targets: (rect, block index, line, chevron centre y). A folded
+        // block's header (the whole card when the header is all of it), and the chevron
+        // left of an unfolded AI block's command line (of any block on hover).
+        let mut toggles: Vec<(Rect, usize, usize, f32)> = vec![];
+        for (bi, card, _, _) in &cards {
+            let b = &self.blocks[*bi];
+            let head = head_of(*bi);
+            let gutter = |y0: f32, y1: f32| Rect::from_min_max(egui::pos2(rect.left() + 2.0, y0), egui::pos2(inner.left() - 2.0, y1));
+            if sticky(head, card) {
+                if b.ai || b.is_collapsed() || hovered == Some(*bi) {
+                    let first = (0..nl).find(|d| ys[*d].is_some() && !is_card(*d) && lf(*d) >= b.prompt_abs).unwrap_or(0);
+                    toggles.push((gutter(clip.top(), clip.top() + rh + 8.0), *bi, first, clip.top() + 4.0 + rh / 2.0));
+                }
+                continue;
+            }
+            let Some(d) = head else { continue };
+            let Some(y) = row_y(d) else { continue };
+            if matches!(lines[d], Line::Fold(_)) {
+                let r = if whole.contains(bi) { *card } else { Rect::from_min_max(egui::pos2(card.left(), y - 4.0), egui::pos2(card.right(), y + rh + 4.0)) };
+                toggles.push((r, *bi, d, y + rh / 2.0));
+            } else if b.ai || hovered == Some(*bi) {
+                toggles.push((gutter(y - 2.0, y + rh + 2.0), *bi, d, y + rh / 2.0));
+            }
+        }
+        let toggle_hov = pointer.filter(|p| clip.contains(*p)).and_then(|p| toggles.iter().position(|t| t.0.contains(p)));
+        if toggle_hov.is_some() && (resp.hovered() || hovered.is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if resp.drag_started() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (d, c) = to_cell(p);
+                self.sel_start = Some((lf(d), c));
+                self.sel_end = self.sel_start;
+                self.sel_text = None;
+            }
+        } else if resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (d, c) = to_cell(p);
+                let end = Some((lf(d), c));
+                if end != self.sel_end {
+                    self.sel_end = end;
+                    self.update_selection_text();
+                }
+            }
+        } else if resp.double_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let (d, c) = to_cell(p);
+                if let (Line::Row(a), Some((row, _))) = (lines[d], &cells[d]) {
+                    let is_word = |col: u16| row.get(col as usize).map(|x| { let t = x.contents(); !t.is_empty() && !t.chars().all(char::is_whitespace) }).unwrap_or(false);
+                    if is_word(c) {
+                        let mut s = c;
+                        while s > 0 && is_word(s - 1) {
+                            s -= 1;
+                        }
+                        let mut e = c;
+                        while e + 1 < cols && is_word(e + 1) {
+                            e += 1;
+                        }
+                        self.sel_start = Some((a, s));
+                        self.sel_end = Some((a, e));
+                        self.update_selection_text();
+                        if let Some(t) = self.selection_text() {
+                            out.selection_finished = Some(t);
+                        }
+                    }
+                }
+            }
+        } else if resp.clicked() {
+            self.clear_selection();
+            let hit = resp.interact_pointer_pos().and_then(|p| toggles.iter().find(|t| t.0.contains(p)).copied());
+            if let Some((_, bi, d, _)) = hit {
+                // A folded block's header or the chevron: fold / unfold it.
+                self.toggle_fold(bi, last_d.saturating_sub(d) as i32, cursor_abs);
+                ui.ctx().request_repaint();
+            } else {
+                // Clicking a block selects it (Warp-style); clicking elsewhere clears it.
+                let clicked = hovered.map(|i| self.blocks[i].id);
+                self.selected_block = if clicked.is_some() && clicked == self.selected_block { None } else { clicked };
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(t) = self.selection_text() {
+                out.selection_finished = Some(t);
+            }
+        }
+        // Middle click over the terminal pastes the PRIMARY selection (X11 / Wayland; the
+        // event never arrives elsewhere), whether or not the terminal has the keyboard.
+        let middle: Vec<String> = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MiddleClickPaste { pos, text } if clip.contains(*pos) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for text in middle {
+            if o.keys_to_editor {
+                out.typed.push_str(&text);
+                out.focus_editor = true;
+            } else {
+                paste_bytes(&mut out.send, &text, self.parser.screen().bracketed_paste());
+            }
+        }
+
+        // Mouse wheel: scrollback (a folded block is one line, a card its rows), or arrow
+        // keys inside full-screen programs. Also over the AI cards drawn on top (their
+        // widgets cover the terminal's response, not its layer). Smooth scrolling hands
+        // out fractions of a line per frame: they add up to whole lines.
+        if ui.rect_contains_pointer(clip) || hovered.is_some() {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            if dy.abs() > 0.01 {
+                if self.wheel.signum() != dy.signum() {
+                    self.wheel = 0.0;
+                }
+                self.wheel += dy;
+                let n = (self.wheel / rh).trunc() as i32;
+                self.wheel -= n as f32 * rh;
+                if alt {
+                    let key: &[u8] = if n > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                    for _ in 0..n.unsigned_abs().min(5) {
+                        out.send.extend_from_slice(key);
+                    }
+                } else if n != 0 {
+                    // At the very top the view shows more than the screen's rows: scroll down from its last line.
+                    let from = if top_mode && n < 0 { line_pos(&folds, &placed, &lines[nl - 1]) } else { self.bottom_pos(&placed, cursor_abs) };
+                    self.set_pos(step_pos(&folds, &placed, from, n), &folds, &placed);
+                }
+            }
+        }
+
+        if self.has_focus {
+            if o.keys_to_editor {
+                // The pinned editor takes the keyboard; hand over what was typed this frame.
+                out.focus_editor = true;
+                ui.input(|i| {
+                    for ev in &i.events {
+                        if let egui::Event::Text(t) = ev {
+                            out.typed.push_str(t);
+                        }
+                    }
+                });
+            } else {
+                self.handle_input(ui, &mut out);
+            }
+        }
+
+        // ---- Paint.
+        let painter = ui.painter_at(clip);
+        painter.rect_filled(rect, 0.0, base_fill);
+        let selected = self.selected_block;
+        for (bi, card, _, _) in &cards {
+            let b = &self.blocks[*bi];
+            let fill = block_bg(b.failed(), hovered == Some(*bi));
+            if fill != base_fill {
+                painter.rect_filled(*card, 0.0, fill);
+            }
+            if b.running() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(if b.is_collapsed() { 50 } else { 250 }));
+            }
+        }
+        // One hairline between sections (neighbours share theirs), over all fills.
+        for (_, card, _, _) in &cards {
+            painter.hline(card.x_range(), card.top(), card_stroke);
+            painter.hline(card.x_range(), card.bottom(), card_stroke);
+        }
+        // The selected block: a 1 px accent outline (drawn after the hairlines).
+        if let Some(card) = cards.iter().find(|c| selected == Some(self.blocks[c.0].id)).map(|c| c.1) {
+            painter.rect_stroke(card, 0.0, egui::Stroke::new(1.0, st::ACCENT_FG), egui::StrokeKind::Inside);
+        }
+
+        let screen = self.parser.screen();
+        let hidden = hidden_cells(&cells);
+        let sel_range = self.selection_range();
+        // Which cells of a row are prompt (dimmed) or command (bold).
+        let row_style = |a: i64| -> (u16, u16, u16) {
+            // (dim cols < x, bold from, bold to)
+            if !blocks_on {
+                return (0, 0, 0);
+            }
+            for b in self.blocks.iter().rev() {
+                if b.prompt_abs > a || b.output.is_none() {
+                    continue;
+                }
+                let Some((ir, ic)) = b.input else { return (0, 0, 0) };
+                let (or_, oc) = b.output.unwrap_or((ir + 1, 0));
+                if a < ir {
+                    return (cols, 0, 0);
+                }
+                if a > or_ || (a == or_ && oc == 0) {
+                    return (0, 0, 0);
+                }
+                let from = if a == ir { ic } else { 0 };
+                let to = if a == or_ { oc } else { cols };
+                return (if a == ir { ic } else { 0 }, from, to);
+            }
+            (0, 0, 0)
+        };
+        for d in 0..nl {
+            let Some(y) = row_y(d) else { continue };
+            if y > clip.bottom() || y + rh < clip.top() {
+                continue;
+            }
+            let a = lf(d);
+            // Selection: one rounded span per row (TE-5); a folded block's header is one row.
+            let sel_span = sel_range.filter(|(s, e)| a >= s.0 && a <= e.0).and_then(|(s, e)| {
+                let c0 = if a == s.0 { s.1 } else { 0 };
+                let c1 = if a == e.0 { e.1 } else { cols - 1 };
+                (c1 >= c0).then(|| Rect::from_min_max(egui::pos2(inner.left() + c0 as f32 * cw - 1.0, y), egui::pos2(inner.left() + (c1 + 1) as f32 * cw + 1.0, y + rh)))
+            });
+            if let (Line::Fold(_), Some(span)) = (lines[d], sel_span) {
+                painter.rect_filled(span, 3.0, sel_fill);
+            }
+            // Folded blocks' headers are drawn with the block chrome below.
+            let (Line::Row(_), Some((row, _))) = (lines[d], &cells[d]) else { continue };
+            let cell = |col: u16| row.get(col as usize);
+            let (dim_to, bold_from, bold_to) = row_style(a);
+            let ty = y + text_dy;
+            // Pass 1: cell backgrounds, snapped to whole pixels so neighbours don't show seams (TE-10).
+            let ppp = ui.pixels_per_point();
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            for col in 0..cols {
+                let Some(cell) = cell(col) else { continue };
+                if cell.is_wide_continuation() || hidden.contains(&(d, col)) {
+                    continue;
+                }
+                let mut bg = resolve(cell.bgcolor(), theme.bg, theme, false);
+                if cell.inverse() {
+                    bg = resolve(cell.fgcolor(), theme.fg, theme, cell.bold());
+                }
+                if bg != theme.bg {
+                    let x = inner.left() + col as f32 * cw;
+                    let w = if cell.is_wide() { cw * 2.0 } else { cw };
+                    painter.rect_filled(Rect::from_min_max(egui::pos2(snap(x), snap(y)), egui::pos2(snap(x + w), snap(y + rh))), 0.0, bg);
+                }
+            }
+            if let Some(span) = sel_span {
+                painter.rect_filled(span, 3.0, sel_fill);
+            }
+            // Pass 2: text runs in the real bold / italic face of the mono font.
+            let mut run = String::new();
+            let mut run_col = 0u16;
+            let mut run_color = theme.fg;
+            let mut run_face = (false, false);
+            let flush = |run: &mut String, col: u16, color: Color32, face: (bool, bool)| {
+                if !run.trim().is_empty() {
+                    let pos = Pos2::new(inner.left() + col as f32 * cw, ty);
+                    painter.text(pos, egui::Align2::LEFT_TOP, run.as_str(), st::term_font(o.font_size, face.0, face.1), color);
+                }
+                run.clear();
+            };
+            for col in 0..cols {
+                let Some(cell) = cell(col) else { continue };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let mut fg = resolve(cell.fgcolor(), theme.fg, theme, cell.bold());
+                if cell.inverse() {
+                    fg = resolve(cell.bgcolor(), theme.bg, theme, false);
+                }
+                if cell.dim() {
+                    fg = fg.gamma_multiply(0.6);
+                }
+                let mut face = (cell.bold(), cell.italic());
+                if col < dim_to {
+                    fg = fg.gamma_multiply(0.55);
+                } else if col >= bold_from && col < bold_to {
+                    face.0 = true;
+                }
+                let x = inner.left() + col as f32 * cw;
+                let w = if cell.is_wide() { cw * 2.0 } else { cw };
+                let is_hidden = hidden.contains(&(d, col));
+                if cell.underline() && !is_hidden {
+                    painter.hline(x..=x + w, ty + glyph_h - 1.0, egui::Stroke::new(1.0, fg));
+                }
+                let text = if is_hidden { " " } else { cell.contents() };
+                let text = if text.is_empty() { " " } else { text };
+                // Non-ASCII glyphs may come from a fallback font with another width,
+                // so each one is placed on its own cell.
+                let lone = cell.is_wide() || !text.is_ascii() || text.chars().count() != 1;
+                if fg != run_color || face != run_face || lone {
+                    flush(&mut run, run_col, run_color, run_face);
+                    run_col = col;
+                    run_color = fg;
+                    run_face = face;
+                }
+                if run.is_empty() {
+                    run_col = col;
+                }
+                run.push_str(text);
+                if lone {
+                    flush(&mut run, run_col, run_color, run_face);
+                    run_col = col + if cell.is_wide() { 2 } else { 1 };
+                }
+            }
+            flush(&mut run, run_col, run_color, run_face);
+        }
+
+        // ---- Cursor: glyph-height block (or the bar/underline the program asks for),
+        // fading in and out; it stops blinking after 10 s without typing (TE-3, TE-4).
+        let cursor_y = cursor_d.and_then(row_y);
+        let cursor_row_shown = cursor_y.is_some() && live_prompt.map(|p| cursor_abs < p).unwrap_or(true);
+        if !screen.hide_cursor() && cursor_row_shown {
+            let y = cursor_y.unwrap();
+            let x = inner.left() + cur_c as f32 * cw;
+            let idle = o.now - self.last_input.max(self.last_output);
+            let blinking = o.blink && self.has_focus && idle < 10.0;
+            let alpha = if blinking {
+                let phase = (idle * std::f64::consts::TAU / 1.1).cos() as f32;
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+                0.3 + 0.7 * (0.5 + 0.5 * phase)
+            } else {
+                1.0
+            };
+            let col = theme.cursor;
+            let gy = y + text_dy;
+            use vt100::CursorStyle as Cs;
+            let shape = screen.cursor_style();
+            if !self.has_focus {
+                let r = Rect::from_min_size(Pos2::new(x, gy), Vec2::new(cw, glyph_h));
+                painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, col.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+            } else if matches!(shape, Cs::BlinkVerticalBar | Cs::SteadyVerticalBar) {
+                painter.rect_filled(Rect::from_min_size(Pos2::new(x, gy), Vec2::new(2.0, glyph_h)), 1.0, col.gamma_multiply(alpha));
+            } else if matches!(shape, Cs::BlinkUnderline | Cs::SteadyUnderline) {
+                painter.rect_filled(Rect::from_min_size(Pos2::new(x, gy + glyph_h - 2.0), Vec2::new(cw, 2.0)), 1.0, col.gamma_multiply(alpha));
+            } else {
+                let r = Rect::from_min_size(Pos2::new(x, gy), Vec2::new(cw, glyph_h));
+                painter.rect_filled(r, 2.0, col.gamma_multiply(alpha));
+                if alpha > 0.6 {
+                    if let Some(cell) = screen.cell(cur_r, cur_c) {
+                        let t = cell.contents();
+                        if !t.is_empty() {
+                            painter.text(Pos2::new(x, gy), egui::Align2::LEFT_TOP, t, font.clone(), theme.bg);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Block chrome: metadata, sticky header, hover toolbar, failure footer.
+        for (bi, card, _, bot_vis) in cards.clone() {
+            let b = self.blocks[bi].clone();
+            let is_hov = hovered == Some(bi);
+            let fill = block_bg(b.failed(), is_hov);
+            let head_d = head_of(bi);
+            let folded = head_d.map(|d| matches!(lines[d], Line::Fold(_))).unwrap_or(false);
+            // Sticky header when the command row scrolled out of view (§4.6).
+            let cmd_row_y = head_d.and_then(row_y);
+            let header_y = match cmd_row_y {
+                Some(y) if y >= clip.top() => y,
+                _ if sticky(head_d, &card) => {
+                    let bar = Rect::from_min_max(egui::pos2(card.left(), clip.top()), egui::pos2(card.right(), clip.top() + rh + 8.0));
+                    // On glass the block's fill is see-through: cover the rows under the bar first.
+                    if theme.glass_on() {
+                        painter.rect_filled(bar, 0.0, st::bg_cover());
+                    }
+                    painter.rect_filled(bar, 0.0, fill);
+                    painter.hline(bar.x_range(), bar.bottom(), card_stroke);
+                    let g = painter.layout_no_wrap(b.command.clone(), st::term_font(o.font_size, true, false), theme.fg);
+                    painter.galley(egui::pos2(inner.left(), bar.top() + 4.0 + text_dy), g, theme.fg);
+                    bar.top() + 4.0
+                }
+                _ => card.top() + BLOCK_PAD_T,
+            };
+            // A folded header cut off at the top shows no status beside the missing text.
+            let cut = folded && cmd_row_y.is_some_and(|y| y < clip.top() - 0.5);
+            if !cut && (header_y >= clip.top() - 1.0 || is_hov) {
+                // Right of the command row: quiet status text, and the block's actions on hover.
+                let hy = header_y.max(clip.top() + 2.0);
+                let cy = hy + rh / 2.0;
+                let small = st::ui_font(st::TS_SMALL);
+                // Right to left: duration · exit code · output lines (folded) · risk · AI (unfolded;
+                // a folded header has its badge on the left).
+                let mut items: Vec<(String, Color32)> = vec![];
+                if let Some(d) = b.duration(o.now) {
+                    let label = if d < 1.0 { format!("{} ms", (d * 1000.0).round().max(1.0)) } else { crate::app::secs_label(d) };
+                    items.push((label, st::TEXT_TERTIARY));
+                }
+                if b.running() {
+                    items.push(("running".into(), st::TEXT_SECONDARY));
+                } else if b.failed() {
+                    items.push((format!("exit {}", b.exit.unwrap_or(1)), st::DANGER_FG));
+                }
+                if folded {
+                    let n = self.output_lines(&b, cursor_abs);
+                    let label = match n {
+                        0 => "no output".to_string(),
+                        1 => "1 line".to_string(),
+                        n => format!("{n} lines"),
+                    };
+                    items.push((label, st::TEXT_TERTIARY));
+                }
+                if let Some(d) = crate::danger::assess(&b.command) {
+                    items.push((d.severity.label().to_lowercase(), if d.severity.needs_confirm() { st::DANGER_FG } else { st::WARNING }));
+                }
+                if b.ai && !folded {
+                    items.push(("AI".into(), st::TEXT_TERTIARY));
+                }
+                let laid: Vec<_> = items.into_iter().map(|(t, c)| (painter.layout_no_wrap(t, small.clone(), c), c)).collect();
+                let gap = 12.0;
+                let meta_w: f32 = laid.iter().map(|(g, _)| g.size().x + gap).sum();
+                // Hover actions: icons, plus Explain / Fix on a failed block without its footer.
+                let failed_extra = o.ai && is_hov && b.failed() && footer_block != Some(b.id);
+                let mut icons: Vec<(Icon, &str, BlockAction)> = vec![
+                    (Icon::Copy, "Copy command", BlockAction::CopyCommand),
+                    (Icon::File, "Copy output", BlockAction::CopyOutput),
+                    (Icon::Chat, "Ask AI about this block", BlockAction::AskAi),
+                    (Icon::Refresh, "Run again", BlockAction::Rerun),
+                ];
+                if !o.ai {
+                    icons.retain(|i| i.2 != BlockAction::AskAi);
+                }
+                let texts: Vec<(&str, &str, BlockAction)> = if failed_extra { vec![("Explain", "Explain this error with AI", BlockAction::Explain), ("Fix", "Ask the AI for a command that fixes this", BlockAction::Fix)] } else { vec![] };
+                let text_gs: Vec<_> = texts.iter().map(|t| painter.layout_no_wrap(t.0.to_string(), st::sb(st::TS_SMALL), st::TEXT_SECONDARY)).collect();
+                let bw = 24.0;
+                let act_w = if is_hov { bw * icons.len() as f32 + text_gs.iter().map(|g| g.size().x + 16.0).sum::<f32>() + 8.0 } else { 0.0 };
+                let right = card.right() - 16.0;
+                let total = meta_w + act_w;
+                if total > 0.0 {
+                    // Backdrop so long commands don't run under the status and actions.
+                    let back = Rect::from_min_max(egui::pos2(right - total - 8.0, hy - 2.0), egui::pos2(right + 4.0, hy + rh + 2.0));
+                    painter.rect_filled(back, 0.0, fill);
+                }
+                if folded && cmd_row_y.is_some_and(|y| y >= clip.top()) {
+                    // Folded header: status · AI badge · first command (+N more).
+                    let gc = egui::pos2(inner.left() + 6.0, cy);
+                    if b.running() {
+                        crate::chrome::spinner(&painter, gc, 5.0, st::AI_FG, o.now);
+                    } else if b.failed() {
+                        st::paint_icon(&painter, Rect::from_center_size(gc, Vec2::splat(13.0)), Icon::Close, st::DANGER_FG);
+                    } else {
+                        st::paint_icon(&painter, Rect::from_center_size(gc, Vec2::splat(14.0)), Icon::Check, st::SUCCESS);
+                    }
+                    let mut x = inner.left() + 20.0;
+                    if b.ai {
+                        let g = painter.layout_no_wrap("AI".into(), st::sb(st::TS_MICRO), st::AI_FG);
+                        let badge = Rect::from_min_size(egui::pos2(x, cy - 8.0), Vec2::new(g.size().x + 10.0, 16.0));
+                        painter.rect_filled(badge, st::R_XS, st::ai_soft_bg());
+                        painter.galley(egui::pos2(badge.left() + 5.0, cy - g.size().y / 2.0), g, st::AI_FG);
+                        x = badge.right() + 8.0;
+                    }
+                    let (first, n_more) = chain_head(&b.command);
+                    let more = (n_more > 0).then(|| painter.layout_no_wrap(format!("+{n_more} more"), small.clone(), st::TEXT_TERTIARY));
+                    let limit = right - total - 12.0 - more.as_ref().map(|g| g.size().x + 10.0).unwrap_or(0.0);
+                    let max_chars = ((limit - x) / cw).floor().max(1.0) as usize;
+                    let text = if first.chars().count() > max_chars { first.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…" } else { first };
+                    let g = painter.layout_no_wrap(text, st::term_font(o.font_size, true, false), theme.fg);
+                    let w = g.size().x;
+                    painter.galley(egui::pos2(x, hy + text_dy), g, theme.fg);
+                    if let Some(mg) = more {
+                        painter.galley(egui::pos2(x + w + 10.0, cy - mg.size().y / 2.0), mg, st::TEXT_TERTIARY);
+                    }
+                }
+                let mut x = right;
+                for (g, c) in laid {
+                    let w = g.size().x;
+                    painter.galley(egui::pos2(x - w, cy - g.size().y / 2.0), g, c);
+                    x -= w + gap;
+                }
+                if is_hov {
+                    x -= 4.0;
+                    let mut k = 0;
+                    for (icon, tip, act) in icons.into_iter().rev() {
+                        let r = Rect::from_min_size(egui::pos2(x - bw, cy - bw / 2.0), Vec2::splat(bw));
+                        let br = ui.interact(r, id.with(("blk", b.id, k)), Sense::click());
+                        let h = br.hovered();
+                        if h {
+                            painter.rect_filled(r, st::R_SM, st::BG_HOVER);
+                        }
+                        st::paint_icon(&painter, Rect::from_center_size(r.center(), Vec2::splat(14.0)), icon, if h { st::TEXT_PRIMARY } else { st::TEXT_TERTIARY });
+                        if br.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            out.block_action = Some((b.id, act));
+                        }
+                        x -= bw;
+                        k += 1;
+                    }
+                    for ((_, tip, act), g) in texts.into_iter().zip(text_gs).rev() {
+                        let w = g.size().x + 16.0;
+                        let r = Rect::from_min_size(egui::pos2(x - w, cy - bw / 2.0), Vec2::new(w, bw));
+                        let br = ui.interact(r, id.with(("blk", b.id, k)), Sense::click());
+                        let h = br.hovered();
+                        if h {
+                            painter.rect_filled(r, st::R_SM, st::BG_HOVER);
+                        }
+                        painter.galley_with_override_text_color(egui::pos2(r.left() + 8.0, cy - g.size().y / 2.0), g, if h { st::TEXT_PRIMARY } else { st::TEXT_SECONDARY });
+                        if br.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            out.block_action = Some((b.id, act));
+                        }
+                        x -= w;
+                        k += 1;
+                    }
+                }
+            }
+            // Failure footer of the newest failed block: Explain · Fix · ×, as plain text
+            // buttons under the output (the exit code is already in the header).
+            if bot_vis && Some(b.id) == footer_block {
+                let fy = card.bottom() - BLOCK_PAD_B - FOOTER_H + 2.0;
+                let fr = Rect::from_min_max(egui::pos2(inner.left() - 8.0, fy), egui::pos2(card.right() - 16.0, fy + FOOTER_H - 4.0));
+                if fr.bottom() <= clip.bottom() + 1.0 {
+                    let mut acts = None;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(fr).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if st::btn(st::Kind::Ghost, "Explain").small().tip("Explain this error with AI").ui(ui).clicked() {
+                            acts = Some(BlockAction::Explain);
+                        }
+                        if st::btn(st::Kind::Ghost, "Fix").small().tip("Ask the AI for a command that fixes this").ui(ui).clicked() {
+                            acts = Some(BlockAction::Fix);
+                        }
+                        if st::btn(st::Kind::Ghost, "").icon(Icon::Close).small().tip("Dismiss").ui(ui).clicked() {
+                            acts = Some(BlockAction::Dismiss);
+                        }
+                    });
+                    if let Some(a) = acts {
+                        out.block_action = Some((b.id, a));
+                    }
+                }
+            }
+        }
+
+        // Fold chevrons in the left gutter: ▸ on a folded header, ▾ on an unfolded block's command line.
+        for (k, (_, bi, _, cy)) in toggles.iter().enumerate() {
+            // Only for a whole row: one cut off at the top has no text beside it.
+            if *cy - rh / 2.0 < clip.top() - 0.5 || *cy > clip.bottom() {
+                continue;
+            }
+            let is_fold = self.blocks[*bi].is_collapsed();
+            let hot = toggle_hov == Some(k);
+            let col = if hot { st::TEXT_PRIMARY } else if is_fold || hovered == Some(*bi) { st::TEXT_TERTIARY } else { st::TEXT_DISABLED };
+            let c = egui::pos2(inner.left() - 11.0, *cy);
+            st::paint_icon(&painter, Rect::from_center_size(c, Vec2::splat(12.0)), if is_fold { Icon::ChevronRight } else { Icon::ChevronDown }, col);
+        }
+
+        // ---- Overlay scroll bar (TE-6) with red ticks for failed blocks.
+        // Its range is the whole timeline in lines: rows, folded headers and card rows.
+        let track = Rect::from_min_max(Pos2::new(rect.right() - 14.0, rect.top() + 6.0), Pos2::new(rect.right() - 4.0, view_bottom));
+        let bar_resp = ui.interact(track, id.with("sb"), Sense::click_and_drag());
+        let wide = bar_resp.hovered() || bar_resp.dragged();
+        if !alt && (scrolled || ui.rect_contains_pointer(clip) || wide) {
+            let all = lines_down(&folds, &placed, ev, self.live_row(&placed, cursor_abs), usize::MAX);
+            let (total, below) = (all.len(), self.lines_below(&folds, &placed, cursor_abs));
+            let range = total.saturating_sub(rows as usize);
+            if range > 0 {
+                let tw = if wide { 10.0 } else { 6.0 };
+                let tr = Rect::from_min_max(Pos2::new(track.right() - tw, track.top()), track.max);
+                let h = (tr.height() * rows as f32 / total as f32).max(28.0).min(tr.height());
+                let frac_from_bottom = (below.min(range)) as f32 / range as f32;
+                let bottom = tr.bottom() - (tr.height() - h) * frac_from_bottom;
+                let thumb = Rect::from_min_max(Pos2::new(tr.left(), bottom - h), Pos2::new(tr.right(), bottom));
+                if wide {
+                    painter.rect_filled(tr, tw / 2.0, Color32::from_white_alpha(10));
+                }
+                // Failed blocks as ticks (a block mini-map), at their line in the timeline.
+                for b in self.blocks.iter().filter(|b| b.failed() && b.prompt_abs >= ev) {
+                    let above = all.partition_point(|l| line_first(&folds, &placed, l) < b.prompt_abs);
+                    let f = (above as f32 / total as f32).clamp(0.0, 1.0);
+                    let yy = tr.top() + f * tr.height();
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(tr.left() - 1.0, yy - 1.0), Pos2::new(tr.right() + 1.0, yy + 1.0)), 1.0, st::DANGER_FG.gamma_multiply(0.8));
+                }
+                painter.rect_filled(thumb, tw / 2.0, Color32::from_white_alpha(if wide { 70 } else { 46 }));
+                if bar_resp.dragged() || bar_resp.clicked() {
+                    if let Some(p) = bar_resp.interact_pointer_pos() {
+                        let f = ((tr.bottom() - p.y - h / 2.0) / (tr.height() - h).max(1.0)).clamp(0.0, 1.0);
+                        let wanted = (f * range as f32).round() as i32;
+                        let live = (self.live_row(&placed, cursor_abs), None);
+                        self.set_pos(step_pos(&folds, &placed, live, wanted), &folds, &placed);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+        // "Jump to latest" floating pill above the editor (§4.6); "AI needs you" when an
+        // approval waits below the view.
+        if self.scrolled() && !alt {
+            // Lines below the view, a folded block counting as one, a card as its rows.
+            let below = self.lines_below(&folds, &placed, cursor_abs);
+            let (label, icon, tone) = match o.attention {
+                Some(t) => (t.to_string(), Icon::Shield, st::WARNING),
+                None => (format!("Jump to latest  ·  {below} lines"), Icon::Download, st::TEXT_SECONDARY),
+            };
+            let g = painter.layout_no_wrap(label, st::ui_font(st::TS_SMALL), st::TEXT_PRIMARY);
+            let w = g.size().x + 40.0;
+            let pill = Rect::from_min_size(Pos2::new(rect.center().x - w / 2.0, view_bottom - 38.0), Vec2::new(w, 28.0));
+            let jr = ui.interact(pill, id.with("jump"), Sense::click());
+            let fill = if jr.hovered() { st::mix(st::bg_popup(), Color32::WHITE, 0.04) } else { st::bg_popup() };
+            painter.add(st::SHADOW_POPUP.as_shape(pill, egui::CornerRadius::same(14)));
+            painter.rect_filled(pill, 14.0, fill);
+            let stroke = if o.attention.is_some() { egui::Stroke::new(1.0, st::WARNING.gamma_multiply(0.5)) } else { st::stroke_default() };
+            painter.rect_stroke(pill, 14.0, stroke, egui::StrokeKind::Inside);
+            st::paint_icon(&painter, Rect::from_min_size(Pos2::new(pill.left() + 12.0, pill.center().y - 7.0), Vec2::splat(14.0)), icon, tone);
+            painter.galley(Pos2::new(pill.left() + 30.0, pill.center().y - g.size().y / 2.0), g, st::TEXT_PRIMARY);
+            if jr.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.to_live();
+            }
+        }
+        out.hovered_block = hovered.map(|i| self.blocks[i].id);
+        out.response = Some(resp);
+        out
+    }
+
+    fn handle_input(&mut self, ui: &mut egui::Ui, out: &mut TermOutput) {
+        let app_cursor = self.parser.screen().application_cursor();
+        let bracketed = self.parser.screen().bracketed_paste();
+        let events = ui.input(|i| i.events.clone());
+        let now = ui.input(|i| i.time);
+        // Text selected in an AI card: Ctrl+C copies that (egui does), never ^C.
+        let card_text = label_selected(ui.ctx());
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) => out.send.extend_from_slice(t.as_bytes()),
+                egui::Event::Paste(t) => paste_bytes(&mut out.send, &t, bracketed),
+                egui::Event::Copy if card_text => {}
+                egui::Event::Copy => {
+                    if let Some(t) = self.selection_text() {
+                        ui.ctx().copy_text(t);
+                        self.clear_selection();
+                        out.copied = true;
+                    } else if let Some(b) = self.selected_block {
+                        // A selected block: Ctrl+C copies it (Warp-style).
+                        out.block_action = Some((b, BlockAction::CopyOutput));
+                    } else {
+                        out.send.push(0x03);
+                    }
+                }
+                egui::Event::Cut => out.send.push(0x18),
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if self.selected_block.is_some() => {
+                    self.selected_block = None;
+                }
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    if let Some(b) = key_bytes(key, modifiers, app_cursor) {
+                        out.send.extend_from_slice(&b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.send.is_empty() {
+            self.last_input = now;
+            self.selected_block = None;
+            self.to_live();
+        }
+    }
+}
+
+/// Text is selected in a label (an AI card's text): Ctrl+C belongs to it.
+pub fn label_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|p| p.lock().has_selection())
+}
+
+/// Height of one view line for these settings (as `Terminal::show` lays it out).
+pub fn row_height(ctx: &egui::Context, font_size: f32, line_height: f32) -> f32 {
+    let font = crate::style::term_font(font_size, false, false);
+    let glyph_h = ctx.fonts_mut(|f| f.row_height(&font));
+    (glyph_h * line_height.clamp(1.0, 2.0)).round()
+}
+
+/// Left edge of the terminal's text inside its rect (AI cards line up with it).
+pub const TEXT_LEFT: f32 = PAD_L;
+
+/// Where the next CSI 2 J or CSI 3 J starts in `b`.
+fn find_clear(b: &[u8]) -> Option<usize> {
+    b.windows(4).position(|w| w == b"\x1b[3J" || w == b"\x1b[2J")
+}
+
+/// How the terminal should be drawn this frame.
+pub struct ViewOpts<'a> {
+    pub theme: &'a Theme,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub blink: bool,
+    pub now: f64,
+    /// Height at the bottom covered by the pinned editor (the grid scrolls above it).
+    pub reserve_bottom: f32,
+    /// Don't draw the live prompt rows (the pinned editor stands in for them).
+    pub hide_live_prompt: bool,
+    /// Keys go to the pinned editor instead of the shell.
+    pub keys_to_editor: bool,
+    /// The error line the error watch found (shown in the failed block).
+    pub error_hint: Option<&'a str>,
+    /// Draw this block as hovered (screenshots can't move the pointer).
+    pub force_hover: Option<u64>,
+    /// The terminal is the active pane (it may take focus and read keys).
+    pub active: bool,
+    /// Something below the view waits for the person (the "Jump to latest" pill says this instead).
+    pub attention: Option<&'a str>,
+    /// AI mode: blocks offer Explain / Fix / Ask AI. Off in Shell mode (no AI there).
+    pub ai: bool,
+}
+
+/// What a block's buttons asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockAction {
+    CopyCommand,
+    CopyOutput,
+    AskAi,
+    Rerun,
+    Explain,
+    Fix,
+    Dismiss,
+}
+
+/// The last `max` characters of `text`, starting at a line break when it was cut.
+fn tail_chars(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = text.len() - max;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let rest = &text[cut..];
+    let rest = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
+    format!("…(earlier output left out)\n{rest}")
+}
+
+/// Cells of the view's lines showing TermAI's marker text (also across wrapped
+/// rows), as (line, column), so they can be left blank.
+fn hidden_cells(lines: &[Option<(Vec<vt100::Cell>, bool)>]) -> std::collections::HashSet<(usize, u16)> {
+    let mut hidden = std::collections::HashSet::new();
+    let mut d = 0usize;
+    while d < lines.len() {
+        let mut text = String::new();
+        let mut map: Vec<(usize, u16)> = vec![];
+        loop {
+            let Some((cells, wrapped)) = &lines[d] else {
+                // A folded block's header ends any wrapped run.
+                d += 1;
+                break;
+            };
+            for (col, cell) in cells.iter().enumerate() {
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let t = cell.contents();
+                if t.is_empty() {
+                    text.push(' ');
+                    map.push((d, col as u16));
+                } else {
+                    for ch in t.chars() {
+                        text.push(ch);
+                        map.push((d, col as u16));
+                    }
+                }
+            }
+            d += 1;
+            if !*wrapped || d >= lines.len() {
+                break;
+            }
+        }
+        if !text.contains("7717") {
+            continue;
+        }
+        for pat in HIDDEN {
+            let mut from = 0;
+            while let Some(p) = text[from..].find(pat) {
+                let start = text[..from + p].chars().count();
+                let len = pat.chars().count();
+                hidden.extend(map.iter().skip(start).take(len).copied());
+                from += p + pat.len();
+            }
+        }
+    }
+    hidden
+}
+
+/// The cells of screen row `r`.
+fn row_cells(screen: &vt100::Screen, r: u16, cols: u16) -> Vec<vt100::Cell> {
+    (0..cols).map_while(|c| screen.cell(r, c).cloned()).collect()
+}
+
+/// Rows `from..=to` of block `block` (an index into `Terminal::blocks`), drawn as one
+/// header row, or as no line at all when `hidden` (an AI card draws the block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fold {
+    block: usize,
+    from: i64,
+    to: i64,
+    hidden: bool,
+}
+
+/// Whether row `a` is inside a block that takes no lines.
+fn hidden_at(folds: &[Fold], a: i64) -> bool {
+    fold_at(folds, a).is_some_and(|f| folds[f].hidden)
+}
+
+/// One line of the view: a terminal row (absolute), the header of a folded block
+/// (index into the folds), or one row of an AI card (index into the placed cards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Line {
+    Row(i64),
+    Fold(usize),
+    Card { card: usize, row: u16 },
+}
+
+/// The fold covering absolute row `a` (folds are sorted and don't overlap).
+fn fold_at(folds: &[Fold], a: i64) -> Option<usize> {
+    let i = folds.partition_point(|f| f.from <= a);
+    (i > 0 && folds[i - 1].to >= a).then(|| i - 1)
+}
+
+/// The placed cards that follow row `a`, in order (they are sorted by row).
+fn cards_after(placed: &[Placed], a: i64) -> std::ops::Range<usize> {
+    placed.partition_point(|p| p.after < a)..placed.partition_point(|p| p.after <= a)
+}
+
+/// How many card lines follow row `a`.
+fn card_lines_after(placed: &[Placed], a: i64) -> u32 {
+    placed[cards_after(placed, a)].iter().map(|p| p.rows as u32).sum()
+}
+
+/// The `k`-th card line after row `a` (0-based).
+fn card_line(placed: &[Placed], a: i64, mut k: u32) -> Line {
+    for c in cards_after(placed, a) {
+        let n = placed[c].rows as u32;
+        if k < n {
+            return Line::Card { card: c, row: k as u16 };
+        }
+        k -= n;
+    }
+    // Past the end: the last card line (callers stay in range).
+    let c = cards_after(placed, a).end.saturating_sub(1);
+    Line::Card { card: c, row: placed.get(c).map(|p| p.rows.saturating_sub(1)).unwrap_or(0) }
+}
+
+/// First and last absolute row a line stands for (a card line: the row it follows).
+fn line_first(folds: &[Fold], placed: &[Placed], l: &Line) -> i64 {
+    match *l {
+        Line::Row(a) => a,
+        Line::Fold(f) => folds[f].from,
+        Line::Card { card, .. } => placed[card].after,
+    }
+}
+
+fn line_last(folds: &[Fold], placed: &[Placed], l: &Line) -> i64 {
+    match *l {
+        Line::Row(a) => a,
+        Line::Fold(f) => folds[f].to,
+        Line::Card { card, .. } => placed[card].after,
+    }
+}
+
+/// The timeline position that ends with line `l`.
+fn line_pos(folds: &[Fold], placed: &[Placed], l: &Line) -> Pos {
+    match *l {
+        Line::Row(a) => (a, Some(0)),
+        Line::Fold(f) => (folds[f].to, Some(0)),
+        Line::Card { card, row } => {
+            let a = placed[card].after;
+            let before: u32 = placed[cards_after(placed, a).start..card].iter().map(|p| p.rows as u32).sum();
+            (a, Some(before + row as u32 + 1))
+        }
+    }
+}
+
+/// A position as a sortable key (None: all the card lines after the row).
+fn pos_key(placed: &[Placed], p: Pos) -> (i64, u32) {
+    (p.0, p.1.unwrap_or_else(|| card_lines_after(placed, p.0)))
+}
+
+/// Up to `n` lines ending at position `bottom`, oldest first, none starting above `floor`
+/// (a fold that reaches below `floor` still shows its header). Cards follow their row.
+fn lines_up(folds: &[Fold], placed: &[Placed], bottom: Pos, floor: i64, n: usize) -> Vec<Line> {
+    let mut out = vec![];
+    let mut a = bottom.0;
+    if let Some(f) = fold_at(folds, a) {
+        a = folds[f].to;
+    }
+    let total = card_lines_after(placed, a);
+    let mut k = bottom.1.map(|s| s.min(total)).unwrap_or(total);
+    if a < floor {
+        k = 0;
+    }
+    while out.len() < n {
+        if k > 0 {
+            k -= 1;
+            out.push(card_line(placed, a, k));
+            continue;
+        }
+        if a < floor {
+            break;
+        }
+        if let Some(f) = fold_at(folds, a) {
+            if !folds[f].hidden {
+                out.push(Line::Fold(f));
+            }
+            a = folds[f].from - 1;
+        } else {
+            out.push(Line::Row(a));
+            a -= 1;
+        }
+        if let Some(f) = fold_at(folds, a) {
+            a = folds[f].to;
+        }
+        k = if a >= floor { card_lines_after(placed, a) } else { 0 };
+    }
+    out.reverse();
+    out
+}
+
+/// Up to `n` lines starting with the one at row `top` (and the cards after it), not past row `ceil`.
+fn lines_down(folds: &[Fold], placed: &[Placed], top: i64, ceil: i64, n: usize) -> Vec<Line> {
+    let mut out = vec![];
+    let mut a = top;
+    while a <= ceil && out.len() < n {
+        let last = if let Some(f) = fold_at(folds, a) {
+            if !folds[f].hidden {
+                out.push(Line::Fold(f));
+            }
+            folds[f].to
+        } else {
+            out.push(Line::Row(a));
+            a
+        };
+        for k in 0..card_lines_after(placed, last) {
+            if out.len() >= n {
+                break;
+            }
+            out.push(card_line(placed, last, k));
+        }
+        a = last + 1;
+    }
+    out
+}
+
+/// Moves the view's bottom by `n` lines (towards older rows when positive); a folded
+/// block counts as one line and is stood on at its last row, a card as its rows.
+fn step_pos(folds: &[Fold], placed: &[Placed], pos: Pos, n: i32) -> Pos {
+    let to_end = |a: i64| fold_at(folds, a).map(|f| folds[f].to).unwrap_or(a);
+    let before = |a: i64| to_end(fold_at(folds, a).map(|f| folds[f].from).unwrap_or(a) - 1);
+    // A hidden block with none of its cards in view is no line: stand on the line before it.
+    let settle = |mut a: i64, mut sub: Option<u32>| {
+        while hidden_at(folds, a) && sub.map(|s| s.min(card_lines_after(placed, a))).unwrap_or_else(|| card_lines_after(placed, a)) == 0 {
+            a = before(a);
+            sub = None;
+        }
+        (a, sub)
+    };
+    let (mut a, mut sub) = settle(to_end(pos.0), pos.1);
+    for _ in 0..n.unsigned_abs() {
+        let total = card_lines_after(placed, a);
+        let k = sub.map(|s| s.min(total)).unwrap_or(total);
+        if n > 0 {
+            if k > 0 {
+                sub = Some(k - 1);
+            } else {
+                a = before(a);
+                sub = None;
+            }
+            (a, sub) = settle(a, sub);
+        } else if k < total {
+            sub = if k + 1 >= total { None } else { Some(k + 1) };
+        } else {
+            a = to_end(a + 1);
+            // Past hidden blocks to the next line: their first card line, or a row.
+            while hidden_at(folds, a) && card_lines_after(placed, a) == 0 {
+                a = to_end(a + 1);
+            }
+            let total = card_lines_after(placed, a);
+            sub = match (hidden_at(folds, a), total) {
+                (_, 0) => None,
+                (true, 1) => None,
+                (true, _) => Some(1),
+                (false, _) => Some(0),
+            };
+        }
+    }
+    if sub.is_some_and(|k| k >= card_lines_after(placed, a)) {
+        sub = None;
+    }
+    (a, sub)
+}
+
+/// `step_pos` without cards: the new bottom row.
+#[cfg(test)]
+fn step_bottom(folds: &[Fold], b: i64, n: i32) -> i64 {
+    step_pos(folds, &[], (b, None), n).0
+}
+
+/// A command line's first command and how many more it chains (`a; b && c` → a, 2).
+/// A loop or `if` counts as one command (`for …; do …; done; ip r` → for …, 1).
+pub fn chain_head(cmd: &str) -> (String, usize) {
+    let parts = split_chain(cmd);
+    let word = |p: &str| p.split_whitespace().next().unwrap_or("").to_string();
+    let (mut n, mut depth) = (0usize, 0i32);
+    for p in &parts {
+        let w = word(p);
+        if depth == 0 {
+            n += 1;
+        }
+        match w.as_str() {
+            "for" | "while" | "until" | "if" | "case" => depth += 1,
+            "done" | "fi" | "esac" => depth = (depth - 1).max(0),
+            _ => {}
+        }
+    }
+    let head = parts.into_iter().next().unwrap_or_else(|| cmd.trim().to_string());
+    // Headers are one row: a quoted argument spanning lines (`python3 -c '...'`)
+    // would otherwise lay out as several rows and spill over the output below.
+    let mut lines = head.lines().map(str::trim_end).filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or("").to_string();
+    let head = if lines.next().is_some() { format!("{first} …") } else { first };
+    (head, n.saturating_sub(1))
+}
+
+/// The commands of a command line split at top-level `;`, `&&`, `||` and line
+/// breaks (quotes respected; pipes stay together), for a folded block's header.
+fn split_chain(cmd: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut it = cmd.chars().peekable();
+    while let Some(ch) = it.next() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => {
+                quote = None;
+                cur.push(c);
+            }
+            (Some('"'), '\\') | (None, '\\') => {
+                cur.push(ch);
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            (None, ';' | '\n') => parts.push(std::mem::take(&mut cur)),
+            (None, '&' | '|') if it.peek() == Some(&ch) => {
+                it.next();
+                parts.push(std::mem::take(&mut cur));
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+}
+
+#[derive(Default)]
+pub struct TermOutput {
+    pub send: Vec<u8>,
+    pub resized: Option<(u16, u16)>,
+    pub selection_finished: Option<String>,
+    pub response: Option<egui::Response>,
+    /// The selection went to the clipboard (Ctrl+C with text selected).
+    pub copied: bool,
+    /// A block button was pressed.
+    pub block_action: Option<(u64, BlockAction)>,
+    pub hovered_block: Option<u64>,
+    /// Keys belong to the pinned editor: focus it and append `typed`.
+    pub focus_editor: bool,
+    pub typed: String,
+    /// The AI cards in view (key, full rect) for the caller to draw, clipped to `clip`.
+    pub cards: Vec<(u64, Rect)>,
+    pub clip: Option<Rect>,
+    /// Height of one view line (cards are whole lines).
+    pub row_h: f32,
+}
+
+/// Pasted text as the bytes the program gets: line ends become CR, wrapped in the
+/// bracketed-paste markers when the program asked for them.
+fn paste_bytes(send: &mut Vec<u8>, text: &str, bracketed: bool) {
+    let t = text.replace("\r\n", "\n").replace('\n', "\r");
+    if bracketed {
+        send.extend_from_slice(b"\x1b[200~");
+        send.extend_from_slice(t.as_bytes());
+        send.extend_from_slice(b"\x1b[201~");
+    } else {
+        send.extend_from_slice(t.as_bytes());
+    }
+}
+
+pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
+    use egui::Key::*;
+    // App shortcuts use Ctrl+Shift or Alt+letter; leave those alone.
+    if m.ctrl && m.shift {
+        return None;
+    }
+    let arrow = |c: u8| -> Vec<u8> {
+        if m.ctrl {
+            vec![0x1b, b'[', b'1', b';', b'5', c]
+        } else if m.alt {
+            vec![0x1b, b'[', b'1', b';', b'3', c]
+        } else if app_cursor {
+            vec![0x1b, b'O', c]
+        } else {
+            vec![0x1b, b'[', c]
+        }
+    };
+    let v: Vec<u8> = match key {
+        Enter => b"\r".to_vec(),
+        Backspace => if m.ctrl { vec![0x17] } else { vec![0x7f] },
+        Tab => if m.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() },
+        Escape => vec![0x1b],
+        ArrowUp => arrow(b'A'),
+        ArrowDown => arrow(b'B'),
+        ArrowRight => arrow(b'C'),
+        ArrowLeft => arrow(b'D'),
+        Home => if app_cursor { b"\x1bOH".to_vec() } else { b"\x1b[H".to_vec() },
+        End => if app_cursor { b"\x1bOF".to_vec() } else { b"\x1b[F".to_vec() },
+        PageUp => b"\x1b[5~".to_vec(),
+        PageDown => b"\x1b[6~".to_vec(),
+        Insert => b"\x1b[2~".to_vec(),
+        Delete => b"\x1b[3~".to_vec(),
+        F1 => b"\x1bOP".to_vec(),
+        F2 => b"\x1bOQ".to_vec(),
+        F3 => b"\x1bOR".to_vec(),
+        F4 => b"\x1bOS".to_vec(),
+        F5 => b"\x1b[15~".to_vec(),
+        F6 => b"\x1b[17~".to_vec(),
+        F7 => b"\x1b[18~".to_vec(),
+        F8 => b"\x1b[19~".to_vec(),
+        F9 => b"\x1b[20~".to_vec(),
+        F10 => b"\x1b[21~".to_vec(),
+        F11 => b"\x1b[23~".to_vec(),
+        F12 => b"\x1b[24~".to_vec(),
+        _ => {
+            if m.ctrl && !m.alt {
+                let name = key.name();
+                let ch = name.chars().next()?;
+                if name.len() == 1 && ch.is_ascii_alphabetic() {
+                    return Some(vec![(ch.to_ascii_lowercase() as u8) & 0x1f]);
+                }
+                return match key {
+                    OpenBracket => Some(vec![0x1b]),
+                    Backslash => Some(vec![0x1c]),
+                    CloseBracket => Some(vec![0x1d]),
+                    Space => Some(vec![0x00]),
+                    _ => None,
+                };
+            }
+            if m.alt && !m.ctrl {
+                let name = key.name();
+                if name.len() == 1 {
+                    let ch = name.chars().next()?.to_ascii_lowercase();
+                    return Some(vec![0x1b, ch as u8]);
+                }
+            }
+            return None;
+        }
+    };
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paste_bytes_plain_and_bracketed() {
+        let mut plain = vec![];
+        paste_bytes(&mut plain, "a\r\nb\nc", false);
+        assert_eq!(plain, b"a\rb\rc");
+        let mut br = b"x".to_vec();
+        paste_bytes(&mut br, "ls\n", true);
+        assert_eq!(br, b"x\x1b[200~ls\r\x1b[201~");
+    }
+
+    #[test]
+    fn finds_finished_marker_across_chunks() {
+        let mut t = Terminal::new(80, 24, 100);
+        t.feed(b"done\r\n\x1b]77", 0.0);
+        assert_eq!(t.exits, 0);
+        t.feed(b"17;2\x07$ ", 1.0);
+        assert_eq!(t.exits, 1);
+        assert_eq!(t.last_exit, Some(2));
+        assert_eq!(t.since(0), "done\n$ ");
+    }
+
+    #[test]
+    fn strips_colours() {
+        assert_eq!(strip_ansi(b"\x1b[1;32mok\x1b[0m\r\n"), "ok\n");
+        assert_eq!(strip_ansi(b"\x1b]0;title\x07hi"), "hi");
+    }
+
+    #[test]
+    fn parses_osc_133_and_7() {
+        let p = |s: &str| {
+            let parts: Vec<&[u8]> = s.split(';').map(|x| x.as_bytes()).collect();
+            parse_osc(&parts)
+        };
+        assert_eq!(p("133;A"), Some(MarkKind::PromptStart));
+        assert_eq!(p("133;A;cl=m"), Some(MarkKind::PromptStart));
+        assert_eq!(p("133;B"), Some(MarkKind::InputStart));
+        assert_eq!(p("133;C"), Some(MarkKind::OutputStart));
+        assert_eq!(p("133;D;127"), Some(MarkKind::Finished(Some(127))));
+        assert_eq!(p("133;D"), Some(MarkKind::Finished(None)));
+        assert_eq!(p("7;file://web-01/home/deploy/my%20app"), Some(MarkKind::Cwd("/home/deploy/my app".into())));
+        assert_eq!(p("7;file://PC/C:/Users/me"), Some(MarkKind::Cwd("C:/Users/me".into())));
+        assert_eq!(p("7717;1"), Some(MarkKind::AgentExit(Some(1))));
+        assert_eq!(p("7719;fish"), Some(MarkKind::Shell("fish".into())));
+        assert_eq!(p("0;title"), None);
+        assert_eq!(p("133;Z"), None);
+    }
+
+    fn prompt(cmd: &str) -> String {
+        format!("\x1b]133;A\x07\x1b[32mme@box\x1b[0m:~$ \x1b]133;B\x07{cmd}\r\n\x1b]133;C\x07")
+    }
+
+    #[test]
+    fn builds_blocks_from_markers() {
+        let mut t = Terminal::new(40, 6, 1000);
+        t.feed(b"\x1b]7;file://box/home/me\x07", 0.0);
+        t.feed(prompt("echo hi").as_bytes(), 1.0);
+        t.feed(b"hi\r\n\x1b]133;D;0\x07", 1.5);
+        t.feed(prompt("false").as_bytes(), 2.0);
+        t.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07", 2.2);
+        assert!(t.integration);
+        assert_eq!(t.blocks.len(), 3);
+        let b = &t.blocks[0];
+        assert_eq!(b.command, "echo hi");
+        assert_eq!(b.exit, Some(0));
+        assert_eq!(b.cwd.as_deref(), Some("/home/me"));
+        assert_eq!(b.output_text.as_deref(), Some("hi"));
+        assert!(t.blocks[1].failed());
+        assert_eq!(t.blocks[1].command, "false");
+        assert!(t.at_prompt());
+        // The prompt rows follow each other.
+        assert_eq!(t.blocks[0].prompt_abs, 0);
+        assert_eq!(t.blocks[1].prompt_abs, 2);
+        assert_eq!(t.blocks[2].prompt_abs, 3);
+        assert_eq!(t.exits, 2);
+    }
+
+    #[test]
+    fn rows_stay_absolute_when_scrollback_is_full() {
+        // 5 rows of screen, 3 of scrollback: most rows get evicted.
+        let mut t = Terminal::new(20, 5, 3);
+        t.feed(prompt("seq 30").as_bytes(), 0.0);
+        let mut out = String::new();
+        for i in 1..=30 {
+            out.push_str(&format!("{i}\r\n"));
+        }
+        t.feed(out.as_bytes(), 0.5);
+        t.feed(b"\x1b]133;D;0\x07", 1.0);
+        t.feed(prompt("pwd").as_bytes(), 1.5);
+        assert!(t.parser.callbacks().evicted > 0);
+        let b0 = t.blocks[0].clone();
+        let b1 = t.blocks[1].clone();
+        assert_eq!(b0.prompt_abs, 0);
+        // Prompt row + 30 output rows → the next prompt is row 31.
+        assert_eq!(b1.prompt_abs, 31);
+        assert_eq!(t.cursor_abs(), 32);
+        // Only the newest rows could be saved; the last one is "30".
+        assert!(b0.output_text.as_deref().unwrap().ends_with("30"));
+    }
+
+    #[test]
+    fn empty_enter_is_not_a_block() {
+        let mut t = Terminal::new(40, 6, 100);
+        t.feed(prompt("").as_bytes(), 0.0);
+        t.feed(b"\x1b]133;D;0\x07", 0.1);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.2);
+        assert_eq!(t.blocks.len(), 1);
+        assert!(t.blocks[0].output.is_none());
+    }
+
+    #[test]
+    fn block_context_for_ai() {
+        let mut t = Terminal::new(60, 8, 100);
+        t.feed(prompt("cat nope").as_bytes(), 0.0);
+        t.feed(b"cat: nope: No such file or directory\r\n\x1b]133;D;1\x07", 0.1);
+        let id = t.blocks[0].id;
+        let c = t.block_context(id, 2000);
+        assert!(c.starts_with("$ cat nope\n(exit code 1)"), "{c}");
+        assert!(c.contains("No such file"));
+        let ctx = t.context_text(50, 4000);
+        assert!(ctx.contains("$ cat nope"), "{ctx}");
+    }
+
+    /// A human block (`echo hi`), an AI block printing `n` numbered lines, and the prompt.
+    fn with_ai_block(n: usize) -> Terminal {
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(prompt("echo hi").as_bytes(), 0.0);
+        t.feed(b"hi\r\n\x1b]133;D;0\x07", 0.1);
+        t.next_is_ai = true;
+        t.feed(prompt("ip route; ufw status").as_bytes(), 1.0);
+        let out: String = (1..=n).map(|i| format!("line {i}\r\n")).collect();
+        t.feed(out.as_bytes(), 1.2);
+        t.feed(b"\x1b]133;D;0\x07", 1.5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 1.6);
+        t
+    }
+
+    /// What bash with TermAI's hooks prints around a prompt (OSC 7, A, prompt, B).
+    const BASH_PROMPT: &[u8] = b"\x1b]7;file://nexsite/home/matt\x07\x1b]133;A\x07\x1b[01;32mmatt@nexsite\x1b[00m:\x1b[01;34m~\x1b[00m$ \x1b]133;B\x07\x1b[K";
+
+    #[test]
+    fn the_agents_command_becomes_a_folded_ai_block() {
+        // The live path: the shell sits at its prompt, the agent marks the next block
+        // as its own, types the command (leading space), the shell echoes it, then
+        // C · output · D, and the next prompt.
+        let mut t = Terminal::new(120, 12, 1000);
+        t.feed(BASH_PROMPT, 0.0);
+        t.feed(b"ls\r\n\x1b]133;C\x07a  b\r\n\x1b]133;D;0\x07", 0.5);
+        t.feed(BASH_PROMPT, 0.6);
+        let live = t.blocks.last().filter(|b| b.output.is_none() && t.integration).map(|b| b.id);
+        assert!(live.is_some(), "the prompt is a block waiting for its command");
+        t.next_is_ai = true;
+        let cmd = " for u in https://ifconfig.me https://api.ipify.org; do echo \"$u: $(curl -4 -s -m 5 $u)\"; done; ip -4 route show default; ip -4 -br addr";
+        t.feed(format!("{cmd}\r\n").as_bytes(), 1.0);
+        t.feed(b"\x1b]133;C\x07", 1.0);
+        t.feed(b"https://ifconfig.me: 103.96.7.90\r\nhttps://api.ipify.org: 103.96.7.90\r\ndefault via 172.16.4.1 dev enX0 proto static\r\n", 2.0);
+        assert!(t.blocks.last().unwrap().ai, "marked as the AI's while it runs");
+        t.feed(b"\x1b]133;D;0\x07", 2.4);
+        t.feed(BASH_PROMPT, 2.5);
+        let b = t.blocks.iter().find(|b| Some(b.id) == live).expect("the step's block is the command's");
+        assert!(b.ai && b.is_collapsed(), "a folded AI block");
+        assert!(b.command.starts_with("for u in"), "{}", b.command);
+        assert_eq!(b.exit, Some(0));
+        assert!(b.duration(3.0).is_some());
+        assert!(!t.blocks[0].ai, "the person's own command stays theirs");
+        assert!(!t.next_is_ai, "the mark was used up");
+        // The next thing typed at the prompt is the person's again.
+        t.feed(b"pwd\r\n\x1b]133;C\x07/home/matt\r\n\x1b]133;D;0\x07", 3.0);
+        assert!(!t.blocks.iter().rev().find(|b| b.command == "pwd").unwrap().ai);
+    }
+
+    #[test]
+    fn an_ai_command_without_a_c_marker_is_still_the_ais() {
+        // Older bash hooks printed C from PROMPT_COMMAND (before A), never before the
+        // command: the block only learns its command at D.
+        let mut t = Terminal::new(80, 10, 1000);
+        t.feed(b"\x1b]133;C\x07", 0.0);
+        t.feed(BASH_PROMPT, 0.0);
+        t.next_is_ai = true;
+        t.feed(b" ip -4 -br addr\r\nlo  UNKNOWN  127.0.0.1/8\r\n\x1b]133;D;0\x07\x1b]133;C\x07", 1.0);
+        t.feed(BASH_PROMPT, 1.1);
+        let b = &t.blocks[0];
+        assert_eq!(b.command, "ip -4 -br addr");
+        assert!(b.ai && b.is_collapsed());
+        assert!(!t.next_is_ai);
+    }
+
+    #[test]
+    fn ai_blocks_fold_by_default() {
+        let mut t = with_ai_block(3);
+        assert!(!t.blocks[0].ai && !t.blocks[0].is_collapsed());
+        assert!(t.blocks[1].ai && t.blocks[1].is_collapsed());
+        // The live prompt (no output yet) never folds.
+        t.blocks[2].collapsed = Some(true);
+        assert!(!t.blocks[2].is_collapsed());
+        let (h, a) = (t.blocks[0].id, t.blocks[1].id);
+        t.set_block_collapsed(a, false);
+        t.set_block_collapsed(h, true);
+        assert!(!t.blocks[1].is_collapsed());
+        assert!(t.blocks[0].is_collapsed());
+    }
+
+    #[test]
+    fn folded_block_is_one_line() {
+        let t = with_ai_block(30);
+        let cursor = t.cursor_abs();
+        let folds = t.folds(cursor);
+        // Rows: 0-1 echo hi, 2 the AI prompt, 3-32 its output, 33 the next prompt.
+        assert_eq!(folds, vec![Fold { block: 1, from: 2, to: 32, hidden: false }]);
+        assert_eq!(cursor, 33);
+        let lines = lines_up(&folds, &[], (cursor, None), 0, 10);
+        assert_eq!(lines, vec![Line::Row(0), Line::Row(1), Line::Fold(0), Line::Row(33)]);
+        // At the very top the view goes down past the fold to stay full.
+        assert_eq!(lines_down(&folds, &[], 0, 40, 5), vec![Line::Row(0), Line::Row(1), Line::Fold(0), Line::Row(33), Line::Row(34)]);
+        assert_eq!(fold_at(&folds, 1), None);
+        assert_eq!(fold_at(&folds, 2), Some(0));
+        assert_eq!(fold_at(&folds, 32), Some(0));
+        assert_eq!(fold_at(&folds, 33), None);
+    }
+
+    #[test]
+    fn scrolling_steps_over_a_fold() {
+        let folds = vec![Fold { block: 0, from: 10, to: 50, hidden: false }];
+        // Up from the row below the fold: onto the header (stood on at its last row), then above it.
+        assert_eq!(step_bottom(&folds, 51, 1), 50);
+        assert_eq!(step_bottom(&folds, 51, 2), 9);
+        assert_eq!(step_bottom(&folds, 30, 1), 9);
+        // Down: onto the header, then past it.
+        assert_eq!(step_bottom(&folds, 9, -1), 50);
+        assert_eq!(step_bottom(&folds, 9, -2), 51);
+        assert_eq!(step_bottom(&folds, 60, 0), 60);
+    }
+
+    #[test]
+    fn running_ai_block_keeps_a_live_tail() {
+        let mut t = Terminal::new(40, 10, 1000);
+        t.next_is_ai = true;
+        t.feed(prompt("apt-get install nginx").as_bytes(), 0.0);
+        let out: String = (1..=20).map(|i| format!("Get:{i}\r\n")).collect();
+        t.feed(out.as_bytes(), 0.5);
+        assert!(t.blocks[0].running() && t.blocks[0].is_collapsed());
+        let cursor = t.cursor_abs();
+        // Rows: 0 prompt, 1-20 output, 21 the cursor; the last four output rows stay.
+        assert_eq!(cursor, 21);
+        assert_eq!(t.folds(cursor), vec![Fold { block: 0, from: 0, to: 16, hidden: false }]);
+        assert_eq!(t.output_lines(&t.blocks[0].clone(), cursor), 20);
+        // Little output so far: only the prompt and command fold.
+        let mut t = Terminal::new(40, 10, 1000);
+        t.next_is_ai = true;
+        t.feed(prompt("sleep 5").as_bytes(), 0.0);
+        let cursor = t.cursor_abs();
+        assert_eq!(t.folds(cursor), vec![Fold { block: 0, from: 0, to: 0, hidden: false }]);
+    }
+
+    #[test]
+    fn nothing_folds_on_the_alternate_screen() {
+        let mut t = with_ai_block(5);
+        t.feed(b"\x1b[?1049h", 2.0);
+        assert!(t.folds(t.cursor_abs()).is_empty());
+        t.feed(b"\x1b[?1049l", 2.5);
+        assert_eq!(t.folds(t.cursor_abs()).len(), 1);
+    }
+
+    #[test]
+    fn selection_copies_a_folded_block_as_its_command() {
+        let mut t = with_ai_block(30);
+        t.sel_start = Some((0, 0));
+        t.sel_end = Some((33, 39));
+        t.update_selection_text();
+        let text = t.selection_text().unwrap();
+        assert_eq!(text, "me@box:~$ echo hi\nhi\nip route; ufw status\n$");
+        // Unfolded, the output is copied too.
+        let id = t.blocks[1].id;
+        t.set_block_collapsed(id, false);
+        t.update_selection_text();
+        let text = t.selection_text().unwrap();
+        assert!(text.contains("line 1\n") && text.contains("line 30"), "{text}");
+        t.clear_selection();
+        assert_eq!(t.selection_text(), None);
+    }
+
+    #[test]
+    fn reveal_unfolds_and_scrolls_to_the_block() {
+        let bottom_of = |t: &Terminal| t.bottom_pos(&[], t.cursor_abs()).0;
+        // Near the top of the history the view stops at its first rows.
+        let mut t = with_ai_block(60);
+        let id = t.blocks[1].id;
+        t.reveal_block(id);
+        assert!(!t.blocks[1].is_collapsed());
+        assert_eq!(t.selected_block, Some(id));
+        assert_eq!(bottom_of(&t), t.rows as i64 - 1);
+        // Further down: the block's first row (and the one above) two thirds of a screen above the bottom.
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(prompt("seq 40").as_bytes(), 0.0);
+        let out: String = (1..=40).map(|i| format!("{i}\r\n")).collect();
+        t.feed(format!("{out}\x1b]133;D;0\x07").as_bytes(), 0.5);
+        t.next_is_ai = true;
+        t.feed(prompt("ip route").as_bytes(), 1.0);
+        let out: String = (1..=40).map(|i| format!("route {i}\r\n")).collect();
+        t.feed(format!("{out}\x1b]133;D;0\x07").as_bytes(), 1.5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 1.6);
+        let b = t.blocks[1].clone();
+        assert!(b.is_collapsed());
+        t.reveal_block(b.id);
+        assert!(t.scrolled());
+        assert_eq!(bottom_of(&t), b.prompt_abs - 1 + 6);
+    }
+
+    /// Cards of `rows` rows each, anchored where `anchor_now` says at the time.
+    fn card(t: &Terminal, key: u64, rows: u16) -> Card {
+        Card { key, anchor: t.anchor_now(), rows }
+    }
+
+    #[test]
+    fn cards_follow_the_newest_started_block() {
+        let mut t = with_ai_block(30);
+        // Rows: 0-1 echo hi, 2-32 the folded AI block, 33 the live prompt.
+        let ai = t.blocks[1].id;
+        assert_eq!(t.anchor_now(), Anchor::Block(ai));
+        t.cards = vec![card(&t, 1, 3), card(&t, 2, 2)];
+        let cursor = t.cursor_abs();
+        let folds = t.folds(cursor);
+        let placed = t.placed(&folds, cursor);
+        assert_eq!(placed, vec![Placed { card: 0, after: 32, rows: 3 }, Placed { card: 1, after: 32, rows: 2 }]);
+        // The fold's header, then the two cards row by row (chat order), then the prompt.
+        let lines = lines_up(&folds, &placed, (cursor, None), 0, 20);
+        let c = |card, row| Line::Card { card, row };
+        assert_eq!(lines, vec![Line::Row(0), Line::Row(1), Line::Fold(0), c(0, 0), c(0, 1), c(0, 2), c(1, 0), c(1, 1), Line::Row(33)]);
+        // Only the newest lines fit: the view starts inside the first card.
+        assert_eq!(lines_up(&folds, &placed, (cursor, None), 0, 4), vec![c(0, 2), c(1, 0), c(1, 1), Line::Row(33)]);
+        // A card line maps back to its row and place.
+        assert_eq!(line_pos(&folds, &placed, &c(1, 0)), (32, Some(4)));
+        assert_eq!(card_lines_after(&placed, 32), 5);
+    }
+
+    #[test]
+    fn a_chain_counts_loops_as_one_command() {
+        assert_eq!(chain_head("ls -la"), ("ls -la".to_string(), 0));
+        let (head, more) = chain_head("python3 -c '\nimport json\nprint(1)\n'");
+        assert!(!head.contains('\n'), "{head:?}");
+        assert_eq!((head.as_str(), more), ("python3 -c ' …", 0));
+        assert_eq!(chain_head("ip -br addr; ip route && ufw status").1, 2);
+        let (head, more) = chain_head("for u in a b; do echo \"$u\"; done; ip -4 route show default; ip -4 -br addr");
+        assert_eq!((head.as_str(), more), ("for u in a b", 2));
+    }
+
+    #[test]
+    fn a_block_drawn_by_its_card_takes_no_lines() {
+        let mut t = with_ai_block(30);
+        // Rows: 0-1 echo hi, 2-32 the AI block (owned by a card), 33 the live prompt.
+        let ai = t.blocks[1].id;
+        t.owned = vec![ai];
+        t.cards = vec![card(&t, 1, 3)];
+        let cursor = t.cursor_abs();
+        let folds = t.folds(cursor);
+        assert_eq!(folds, vec![Fold { block: 1, from: 2, to: 32, hidden: true }]);
+        let placed = t.placed(&folds, cursor);
+        let c = |row| Line::Card { card: 0, row };
+        let lines = lines_up(&folds, &placed, (cursor, None), 0, 20);
+        assert_eq!(lines, vec![Line::Row(0), Line::Row(1), c(0), c(1), c(2), Line::Row(33)]);
+        assert_eq!(lines_down(&folds, &placed, 0, 33, 20), lines);
+        // Scrolling steps from the card straight to the row above the block, and back.
+        let p = step_pos(&folds, &placed, (32, Some(1)), 1);
+        assert_eq!(p, (1, None));
+        assert_eq!(lines_up(&folds, &placed, p, 0, 2), vec![Line::Row(0), Line::Row(1)]);
+        let p = step_pos(&folds, &placed, (1, None), -1);
+        assert_eq!(p, (32, Some(1)));
+        assert_eq!(lines_up(&folds, &placed, p, 0, 1), vec![c(0)]);
+        // Standing "on" the hidden block itself is standing on the line before it.
+        assert_eq!(step_pos(&folds, &placed, (20, Some(0)), 0), (1, None));
+        // Without its card (AI hidden, or the card gone) the block folds as before.
+        t.owned.clear();
+        assert!(!t.folds(cursor)[0].hidden);
+        // A running block is never taken out of the grid.
+        let mut t = Terminal::new(40, 10, 1000);
+        t.next_is_ai = true;
+        t.feed(prompt("apt-get install -y nginx").as_bytes(), 0.0);
+        t.feed(b"Reading package lists...\r\n", 0.5);
+        t.owned = vec![t.blocks[0].id];
+        assert!(t.folds(t.cursor_abs()).iter().all(|f| !f.hidden));
+    }
+
+    #[test]
+    fn a_running_block_keeps_its_cards_under_its_live_end() {
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(prompt("tail -f log").as_bytes(), 0.0);
+        t.feed(b"one\r\ntwo\r\n", 0.5);
+        t.cards = vec![card(&t, 1, 2)];
+        // Rows: 0 prompt, 1-2 output, 3 the cursor.
+        assert_eq!(t.placed(&[], t.cursor_abs())[0].after, 3);
+        t.feed(b"three\r\n", 1.0);
+        assert_eq!(t.placed(&[], t.cursor_abs())[0].after, 4);
+        // Finished, with the next prompt on row 4: the card sits between them.
+        t.feed(b"\x1b]133;D;0\x07", 1.5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 1.6);
+        assert_eq!(t.placed(&[], t.cursor_abs())[0].after, 3);
+        assert_eq!(t.cursor_abs(), 4);
+    }
+
+    #[test]
+    fn without_blocks_cards_go_above_the_prompt_line() {
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(b"$ ls\r\na b\r\n$ ", 0.0);
+        assert_eq!(t.anchor_now(), Anchor::Row(1, 0));
+        t.cards = vec![card(&t, 1, 2)];
+        let placed = t.placed(&[], t.cursor_abs());
+        assert_eq!(lines_up(&[], &placed, (2, None), 0, 10), vec![Line::Row(0), Line::Row(1), Line::Card { card: 0, row: 0 }, Line::Card { card: 0, row: 1 }, Line::Row(2)]);
+    }
+
+    #[test]
+    fn scrolling_steps_through_card_rows() {
+        let folds = vec![Fold { block: 0, from: 10, to: 50, hidden: false }];
+        let placed = vec![Placed { card: 0, after: 50, rows: 3 }];
+        // From the row under the cards, up: the cards' rows one by one, then the fold, then above it.
+        assert_eq!(step_pos(&folds, &placed, (51, None), 1), (50, None));
+        assert_eq!(step_pos(&folds, &placed, (51, None), 2), (50, Some(2)));
+        assert_eq!(step_pos(&folds, &placed, (51, None), 4), (50, Some(0)));
+        assert_eq!(step_pos(&folds, &placed, (51, None), 5), (9, None));
+        // And back down.
+        assert_eq!(step_pos(&folds, &placed, (9, None), -1), (50, Some(0)));
+        assert_eq!(step_pos(&folds, &placed, (50, Some(0)), -3), (50, None));
+        assert_eq!(step_pos(&folds, &placed, (50, None), -1), (51, None));
+        // The view ending inside a card shows its first rows only.
+        assert_eq!(lines_up(&folds, &placed, (50, Some(1)), 0, 3), vec![Line::Row(9), Line::Fold(0), Line::Card { card: 0, row: 0 }]);
+        assert!(pos_key(&placed, (50, Some(1))) < pos_key(&placed, (50, None)));
+    }
+
+    #[test]
+    fn scrolled_back_the_view_stays_put_across_cards() {
+        let mut t = Terminal::new(40, 6, 1000);
+        t.feed(prompt("seq 30").as_bytes(), 0.0);
+        let out: String = (1..=30).map(|i| format!("{i}\r\n")).collect();
+        t.feed(format!("{out}\x1b]133;D;0\x07").as_bytes(), 0.5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.6);
+        t.cards = vec![card(&t, 1, 4)];
+        let cursor = t.cursor_abs();
+        let placed = t.placed(&[], cursor);
+        assert_eq!(placed[0].after, 30);
+        // Two lines up from the live end: inside the card.
+        let up2 = step_pos(&[], &placed, t.bottom_pos(&placed, cursor), 2);
+        assert_eq!(up2, (30, Some(3)));
+        t.set_pos(up2, &[], &placed);
+        assert!(t.scrolled());
+        assert_eq!(t.bottom_pos(&placed, cursor), (30, Some(3)));
+        // Back down past the end: live again.
+        let down = step_pos(&[], &placed, up2, -5);
+        t.set_pos(down, &[], &placed);
+        assert!(!t.scrolled());
+    }
+
+    #[test]
+    fn no_cards_on_the_alternate_screen() {
+        let mut t = with_ai_block(5);
+        t.cards = vec![card(&t, 1, 2)];
+        t.feed(b"\x1b[?1049h", 2.0);
+        assert!(t.placed(&[], t.cursor_abs()).is_empty());
+        t.feed(b"\x1b[?1049l", 2.5);
+        let cursor = t.cursor_abs();
+        assert_eq!(t.placed(&t.folds(cursor), cursor).len(), 1);
+    }
+
+    #[test]
+    fn cleared_anchors_drop_out() {
+        // `clear` (CSI 2 J): the blocks on screen and the rows there go.
+        let mut t = with_ai_block(3);
+        let on_block = card(&t, 1, 2);
+        t.integration = false;
+        let on_row = card(&t, 2, 2);
+        t.integration = true;
+        t.cards = vec![on_block, on_row];
+        assert!(t.anchor_alive(on_block.anchor) && t.anchor_alive(on_row.anchor));
+        t.feed(b"\x1b[H\x1b[2J", 3.0);
+        assert!(!t.anchor_alive(on_block.anchor));
+        assert!(!t.anchor_alive(on_row.anchor));
+        // Ctrl+L / Clear in TermAI: everything goes.
+        let mut t = with_ai_block(3);
+        let a = t.anchor_now();
+        t.clear_view();
+        assert!(!t.anchor_alive(a));
+        // Rows that scrolled out of the history take their cards with them.
+        let mut t = Terminal::new(20, 5, 3);
+        t.feed(b"$ ", 0.0);
+        let a = t.anchor_now();
+        let out: String = (1..=30).map(|i| format!("{i}\r\n")).collect();
+        t.feed(out.as_bytes(), 1.0);
+        assert!(!t.anchor_alive(a));
+    }
+
+    #[test]
+    fn splits_command_chains_for_the_header() {
+        assert_eq!(split_chain("ip -br addr; ip route; sudo ufw status verbose; sudo nft list ruleset").len(), 4);
+        assert_eq!(split_chain("a && b || c\nd"), vec!["a", "b", "c", "d"]);
+        assert_eq!(split_chain("ps aux | grep 'x; y' && echo \"a;b\""), vec!["ps aux | grep 'x; y'", "echo \"a;b\""]);
+        assert_eq!(split_chain("echo a\\;b"), vec!["echo a\\;b"]);
+        assert!(split_chain("  ").is_empty());
+    }
+
+    /// A new session: a few rows, no scrollback, then a prompt card far taller than
+    /// the view (a long paste) and the AI's reply card.
+    fn tall_card_session() -> Terminal {
+        let mut t = Terminal::new(80, 10, 1000);
+        t.feed(b"Welcome\r\n$ ", 0.0);
+        t.cards = vec![card(&t, 1, 40), card(&t, 2, 3)];
+        t
+    }
+
+    #[test]
+    fn a_tall_card_above_zero_scrollback_scrolls_to_its_first_row() {
+        let mut t = tall_card_session();
+        assert_eq!(t.parser.screen().scrollback_len(), 0);
+        let cursor = t.cursor_abs();
+        let placed = t.placed(&[], cursor);
+        let live = t.bottom_pos(&placed, cursor);
+        // Live: only the newest lines (the prompt card's top is cut off).
+        assert!(!lines_up(&[], &placed, live, 0, 10).contains(&Line::Card { card: 0, row: 0 }));
+        // One line up: the view really moves by one line.
+        t.scroll_lines(1);
+        assert!(t.scrolled());
+        assert_eq!(t.bottom_pos(&placed, cursor), step_pos(&[], &placed, live, 1));
+        // All the way up: the first rows, then the card from its first row.
+        t.scroll_lines(1000);
+        assert!(t.scrolled());
+        let top = lines_up(&[], &placed, t.bottom_pos(&placed, cursor), 0, 10);
+        assert_eq!(&top[..3], &[Line::Row(0), Line::Card { card: 0, row: 0 }, Line::Card { card: 0, row: 1 }]);
+        // Row by row back down through the card to the live end.
+        let mut seen = vec![];
+        for _ in 0..60 {
+            if !t.scrolled() {
+                break;
+            }
+            t.scroll_lines(-1);
+            seen.push(t.bottom_pos(&placed, cursor));
+        }
+        assert!(!t.scrolled(), "back at the live end");
+        assert!(seen.len() > 30, "stepped line by line: {}", seen.len());
+        assert!(seen.windows(2).all(|w| pos_key(&placed, w[0]) < pos_key(&placed, w[1])));
+    }
+
+    #[test]
+    fn a_card_taller_than_the_view_with_history_scrolls_through() {
+        // Some scrollback, the tall card inside the first screenful of rows.
+        let mut t = Terminal::new(80, 10, 1000);
+        t.feed(b"$ ", 0.0);
+        let anchor = t.anchor_now();
+        let out: String = (1..=14).map(|i| format!("{i}\r\n")).collect();
+        t.feed(out.as_bytes(), 1.0);
+        assert!(t.parser.screen().scrollback_len() > 0);
+        t.cards = vec![Card { key: 1, anchor, rows: 25 }];
+        let cursor = t.cursor_abs();
+        let placed = t.placed(&[], cursor);
+        let mut seen = std::collections::HashSet::new();
+        let mut last = t.bottom_pos(&placed, cursor);
+        for _ in 0..80 {
+            t.scroll_lines(1);
+            let p = t.bottom_pos(&placed, cursor);
+            assert!(pos_key(&placed, p) <= pos_key(&placed, last));
+            last = p;
+            seen.extend(lines_up(&[], &placed, p, 0, 10));
+        }
+        // Every card row was in view on the way up.
+        for row in 0..25u16 {
+            assert!(seen.contains(&Line::Card { card: 0, row }), "card row {row} never showed");
+        }
+        let top = lines_up(&[], &placed, t.bottom_pos(&placed, cursor), 0, 10);
+        assert_eq!(top.first(), Some(&Line::Row(0)));
+        assert!(top.contains(&Line::Card { card: 0, row: 0 }));
+    }
+
+    /// Draws the terminal headless for `frames` frames with `events` in the first,
+    /// the pointer at `at`, and a widget over the cards like ai_timeline.rs's.
+    fn show_frames(ctx: &egui::Context, t: &mut Terminal, at: egui::Pos2, events: Vec<egui::Event>, t0: f64, frames: usize) -> TermOutput {
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut last = TermOutput::default();
+        let mut events = Some(events);
+        for f in 0..frames {
+            let mut ev = events.take().unwrap_or_default();
+            ev.insert(0, egui::Event::PointerMoved(at));
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(900.0, 260.0))),
+                time: Some(t0 + f as f64 / 60.0),
+                events: ev,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true };
+                    last = t.show(ui, egui::Id::unique("t"), rect, &o);
+                    for (k, r) in &last.cards {
+                        ui.interact(r.intersect(last.clip.unwrap()), egui::Id::unique(("card", *k)), Sense::click_and_drag());
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        last
+    }
+
+    #[test]
+    fn a_degenerate_rect_never_shrinks_the_shell() {
+        // A minimised window (or a pane squeezed to nothing) reports a tiny rect: the
+        // terminal keeps its last good size instead of telling the shell it is a sliver.
+        let ctx = egui::Context::default();
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut t = Terminal::new(120, 30, 100);
+        let frame = |t: &mut Terminal, size: Vec2, time: f64| {
+            let mut res = None;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0))), time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true };
+                res = t.show(ui, egui::Id::unique("t"), Rect::from_min_size(egui::pos2(0.0, 0.0), size), &o).resized;
+            });
+            out.textures_delta.clear();
+            res
+        };
+        for (k, size) in [Vec2::ZERO, Vec2::new(40.0, 20.0), Vec2::new(-5.0, 300.0), Vec2::new(900.0, 2.0)].into_iter().enumerate() {
+            assert_eq!(frame(&mut t, size, k as f64), None, "{size:?}");
+            assert_eq!((t.cols, t.rows), (120, 30));
+        }
+        // A real rect still resizes it.
+        assert!(frame(&mut t, Vec2::new(700.0, 400.0), 9.0).is_some());
+        assert!(t.cols >= MIN_COLS && t.cols < 120);
+    }
+
+    #[test]
+    fn the_wheel_over_a_card_reaches_the_top_of_a_tall_prompt_card() {
+        let ctx = egui::Context::default();
+        let mut t = tall_card_session();
+        let out = show_frames(&ctx, &mut t, egui::pos2(300.0, 120.0), vec![], 0.0, 3);
+        let clip = out.clip.unwrap();
+        let first = |o: &TermOutput| o.cards.iter().find(|c| c.0 == 1).map(|c| c.1);
+        // Live: the tall card's top is above the view.
+        assert!(first(&out).is_none_or(|r| r.top() < clip.top()));
+        let wheel = |dy: f32| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+        // Notch by notch (the pointer over the card): the card moves down, line by line.
+        let mut tops = vec![];
+        let mut now = 1.0;
+        for _ in 0..40 {
+            let o = show_frames(&ctx, &mut t, egui::pos2(300.0, 120.0), vec![wheel(50.0)], now, 12);
+            now += 1.0;
+            tops.push(first(&o).map(|r| r.top()));
+        }
+        assert!(t.scrolled());
+        let o = show_frames(&ctx, &mut t, egui::pos2(300.0, 120.0), vec![], now, 2);
+        now += 1.0;
+        let r = first(&o).expect("the prompt card is in view");
+        assert!(r.top() >= o.clip.unwrap().top(), "the card's first row shows: {r:?} in {:?}", o.clip);
+        let known: Vec<f32> = tops.iter().flatten().copied().collect();
+        assert!(known.windows(2).all(|w| w[1] >= w[0]), "the card only moved down: {known:?}");
+        assert!(known.len() > 3);
+        // And back down to the live end ("Jump to latest" isn't needed).
+        for _ in 0..60 {
+            show_frames(&ctx, &mut t, egui::pos2(300.0, 120.0), vec![wheel(-50.0)], now, 12);
+            now += 1.0;
+        }
+        assert!(!t.scrolled(), "still at {:?} (rows {}, wheel {})", t.at, t.rows, t.wheel);
+    }
+}
+
+/// How many bytes at the end form an unfinished escape sequence or UTF-8
+/// character, to be completed by the next read.
+fn incomplete_tail(data: &[u8]) -> usize {
+    let n = data.len();
+    // Unfinished escape sequence in the last 256 bytes?
+    let window = n.saturating_sub(256);
+    if let Some(p) = data[window..].iter().rposition(|&b| b == 0x1b).map(|p| p + window) {
+        let seq = &data[p..];
+        let complete = match seq.get(1) {
+            None => false,
+            Some(b'[') => seq[2..].iter().any(|b| (0x40..=0x7e).contains(b)),
+            Some(b']') => seq.contains(&0x07) || seq.windows(2).any(|w| w == b"\x1b\\"),
+            Some(b'(') | Some(b')') => seq.len() >= 3,
+            Some(_) => true,
+        };
+        if !complete {
+            return n - p;
+        }
+    }
+    // Unfinished UTF-8 character?
+    for back in 1..=3.min(n) {
+        let b = data[n - back];
+        if b & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 };
+        return if need > back { back } else { 0 };
+    }
+    0
+}

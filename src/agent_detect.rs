@@ -1,0 +1,266 @@
+//! Finds how to start the built-in coding agents (Claude Code, Codex, Gemini) on this
+//! machine, so the person never has to type a command line.
+//!
+//! A built-in agent whose command is left empty is "automatic". It prefers a globally
+//! installed ACP adapter (`claude-agent-acp`, `codex-acp`, `gemini`) and otherwise uses
+//! `npx -y <package>` when Node.js is present. A command the person typed is used as is.
+//!
+//! Programs are looked up on PATH and also in the usual install folders (npm global,
+//! Volta, nvm, Homebrew, ~/.local/bin, …). An app started from the Dock or Start menu
+//! often has a shorter PATH than a terminal, and Node.js installed after TermAI started
+//! isn't on its PATH at all.
+
+use std::path::{Path, PathBuf};
+
+use crate::vault::AcpAgent;
+
+/// A built-in agent and the ways it can be started.
+pub struct Known {
+    pub id: &'static str,
+    /// The globally installed adapter program (`npm i -g <package>` puts it on PATH).
+    pub bin: &'static str,
+    /// The npm package that provides `bin`, run with `npx -y` when it isn't installed.
+    pub package: &'static str,
+    /// Arguments that make the program speak ACP.
+    pub args: &'static [&'static str],
+}
+
+pub const KNOWN: &[Known] = &[
+    Known { id: "claude-code", bin: "claude-agent-acp", package: "@agentclientprotocol/claude-agent-acp", args: &[] },
+    Known { id: "codex", bin: "codex-acp", package: "@agentclientprotocol/codex-acp", args: &[] },
+    Known { id: "gemini", bin: "gemini", package: "@google/gemini-cli", args: &["--experimental-acp"] },
+];
+
+pub fn known(id: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|k| k.id == id)
+}
+
+/// The npx command line a built-in agent used to be saved with (any of these counts as
+/// "automatic" when an older vault is loaded).
+pub fn is_stock_command(id: &str, command: &str) -> bool {
+    let c = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match id {
+        "claude-code" => matches!(
+            c.as_str(),
+            "npx -y @agentclientprotocol/claude-agent-acp" | "npx -y @zed-industries/claude-code-acp" | "npx @agentclientprotocol/claude-agent-acp" | "npx @zed-industries/claude-code-acp"
+        ),
+        "codex" => matches!(c.as_str(), "npx -y @agentclientprotocol/codex-acp" | "npx -y @zed-industries/codex-acp" | "npx @agentclientprotocol/codex-acp" | "npx @zed-industries/codex-acp"),
+        "gemini" => matches!(c.as_str(), "npx -y @google/gemini-cli --experimental-acp" | "npx @google/gemini-cli --experimental-acp" | "gemini --experimental-acp"),
+        _ => false,
+    }
+}
+
+/// A program and arguments ready to start, with folders to put in front of the child's PATH
+/// (so an npm `.cmd` shim, or npx itself, can find `node`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub path_prepend: Vec<PathBuf>,
+}
+
+/// How a built-in agent will start, for Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// The adapter is installed: starts straight away.
+    Installed(PathBuf),
+    /// Node.js is here, so npx downloads the adapter on first use (then caches it).
+    ViaNpx,
+    /// No adapter and no Node.js.
+    NeedsNode,
+    /// The person typed a command: whether its program was found.
+    Custom { found: bool, program: String },
+}
+
+/// How this agent would start right now.
+pub fn status(agent: &AcpAgent) -> Status {
+    let cmd = agent.command.trim();
+    if cmd.is_empty() {
+        if let Some(k) = known(&agent.id) {
+            if let Some(p) = find(k.bin) {
+                return Status::Installed(p);
+            }
+            return if find("npx").is_some() { Status::ViaNpx } else { Status::NeedsNode };
+        }
+    }
+    let program = crate::acp::split_command(cmd).into_iter().next().unwrap_or_default();
+    Status::Custom { found: !program.is_empty() && find(&program).is_some(), program }
+}
+
+/// `status`, remembered for a few seconds per agent and command (Settings draws every
+/// frame; this notices Node.js or an adapter installed while TermAI is open).
+pub fn status_cached(agent: &AcpAgent) -> Status {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<HashMap<(String, String), (Instant, Status)>>> = Mutex::new(None);
+    let key = (agent.id.clone(), agent.command.trim().to_string());
+    let mut g = CACHE.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some((at, s)) = map.get(&key) {
+        if at.elapsed() < Duration::from_secs(5) {
+            return s.clone();
+        }
+    }
+    let s = status(agent);
+    map.insert(key, (Instant::now(), s.clone()));
+    s
+}
+
+/// Works out the program to start for this agent, or a message saying what to install.
+pub fn resolve(agent: &AcpAgent) -> Result<Launch, String> {
+    let cmd = agent.command.trim();
+    let name = if agent.name.is_empty() { "The agent" } else { agent.name.as_str() };
+    let node_dirs = || find("node").and_then(|n| n.parent().map(Path::to_path_buf)).into_iter().collect::<Vec<_>>();
+    if cmd.is_empty() {
+        let Some(k) = known(&agent.id) else { return Err("Set the agent's command in Settings → Agents.".into()) };
+        if let Some(p) = find(k.bin) {
+            let mut pre: Vec<PathBuf> = p.parent().map(Path::to_path_buf).into_iter().collect();
+            pre.extend(node_dirs());
+            return Ok(Launch { program: p, args: k.args.iter().map(|s| s.to_string()).collect(), path_prepend: pre });
+        }
+        let Some(npx) = find("npx") else {
+            return Err(format!("{name} needs Node.js. Install it from nodejs.org (the LTS version), then try again. TermAI finds it without a restart."));
+        };
+        let mut args = vec!["-y".to_string(), k.package.to_string()];
+        args.extend(k.args.iter().map(|s| s.to_string()));
+        let mut pre: Vec<PathBuf> = npx.parent().map(Path::to_path_buf).into_iter().collect();
+        pre.extend(node_dirs());
+        return Ok(Launch { program: npx, args, path_prepend: pre });
+    }
+    let words = crate::acp::split_command(cmd);
+    let Some(program) = words.first() else { return Err("Set the agent's command in Settings → Agents.".into()) };
+    let resolved = find(program).ok_or_else(|| {
+        if matches!(program.as_str(), "npx" | "node" | "npm") {
+            format!("Couldn't find \"{program}\". Install Node.js from nodejs.org, or clear the command in Settings → Agents to let TermAI find the agent.")
+        } else {
+            format!("Couldn't find \"{program}\". Install it, or change the command in Settings → Agents.")
+        }
+    })?;
+    let mut pre: Vec<PathBuf> = resolved.parent().map(Path::to_path_buf).into_iter().collect();
+    pre.extend(node_dirs());
+    Ok(Launch { program: resolved, args: words[1..].to_vec(), path_prepend: pre })
+}
+
+/// Finds a program on PATH, then in the usual install folders.
+pub fn find(name: &str) -> Option<PathBuf> {
+    crate::session::find_program(name).or_else(|| crate::session::find_in_dirs(name, &extra_dirs()))
+}
+
+/// Install folders that are often missing from a GUI app's PATH.
+pub fn extra_dirs() -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = vec![];
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
+    if cfg!(windows) {
+        if let Some(a) = env("APPDATA") {
+            d.push(a.join("npm"));
+        }
+        for pf in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(p) = env(pf) {
+                d.push(p.join("nodejs"));
+            }
+        }
+        if let Some(l) = env("LOCALAPPDATA") {
+            d.push(l.join("Volta").join("bin"));
+            d.push(l.join("Microsoft").join("WinGet").join("Links"));
+            d.push(l.join("pnpm"));
+            d.push(l.join("Programs").join("nodejs"));
+        }
+        // nvm-windows links the active Node version here.
+        if let Some(s) = env("NVM_SYMLINK") {
+            d.push(s);
+        }
+        if let Some(h) = &home {
+            d.push(h.join("scoop").join("shims"));
+            d.push(h.join(".bun").join("bin"));
+            d.push(h.join(".volta").join("bin"));
+        }
+    } else {
+        if let Some(h) = &home {
+            for sub in [
+                ".local/bin",
+                ".npm-global/bin",
+                ".volta/bin",
+                ".bun/bin",
+                ".yarn/bin",
+                "bin",
+                ".local/share/pnpm",
+                "Library/pnpm",
+                ".linuxbrew/bin",
+                ".asdf/shims",
+                ".local/share/mise/shims",
+            ] {
+                d.push(h.join(sub));
+            }
+            // nvm and fnm: the newest installed Node version.
+            d.extend(newest_child(&h.join(".nvm/versions/node")).map(|p| p.join("bin")));
+            d.extend(newest_child(&h.join(".local/share/fnm/node-versions")).map(|p| p.join("installation/bin")));
+            d.extend(newest_child(&h.join("Library/Application Support/fnm/node-versions")).map(|p| p.join("installation/bin")));
+            d.extend(newest_child(&h.join(".fnm/node-versions")).map(|p| p.join("installation/bin")));
+        }
+        // nvm installed somewhere other than ~/.nvm.
+        if let Some(n) = env("NVM_DIR").filter(|n| !n.as_os_str().is_empty()) {
+            if home.as_ref().map(|h| h.join(".nvm")) != Some(n.clone()) {
+                d.extend(newest_child(&n.join("versions/node")).map(|p| p.join("bin")));
+            }
+        }
+        for p in ["/opt/homebrew/bin", "/snap/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin", "/usr/bin"] {
+            d.push(PathBuf::from(p));
+        }
+    }
+    d
+}
+
+/// The subfolder with the highest version-like name (v18.2.0 < v20.11.1).
+fn newest_child(dir: &Path) -> Option<PathBuf> {
+    let key = |p: &PathBuf| -> Vec<u64> {
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("").trim_start_matches('v').split('.').map(|x| x.parse().unwrap_or(0)).collect()
+    };
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).max_by_key(key)
+}
+
+/// Builds the child's PATH: `pre` first, then the current PATH, then the install folders.
+pub fn child_path(pre: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let mut all: Vec<PathBuf> = pre.to_vec();
+    if let Some(p) = std::env::var_os("PATH") {
+        all.extend(std::env::split_paths(&p));
+    }
+    all.extend(extra_dirs());
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|p| seen.insert(p.to_string_lossy().to_ascii_lowercase()));
+    std::env::join_paths(all).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_commands_are_automatic() {
+        assert!(is_stock_command("claude-code", "npx -y @agentclientprotocol/claude-agent-acp"));
+        assert!(is_stock_command("claude-code", "  npx  -y @zed-industries/claude-code-acp "));
+        assert!(is_stock_command("codex", "npx -y @zed-industries/codex-acp"));
+        assert!(is_stock_command("gemini", "npx -y @google/gemini-cli --experimental-acp"));
+        assert!(!is_stock_command("claude-code", "C:/tools/claude-agent-acp.cmd"));
+        assert!(!is_stock_command("my-agent", "npx -y @agentclientprotocol/claude-agent-acp"));
+    }
+
+    #[test]
+    fn custom_command_without_program_says_so() {
+        let a = AcpAgent { id: "x".into(), name: "X".into(), command: "definitely-not-a-real-program-xyz --acp".into(), note: String::new() };
+        let e = resolve(&a).unwrap_err();
+        assert!(e.contains("definitely-not-a-real-program-xyz"), "{e}");
+        assert_eq!(status(&a), Status::Custom { found: false, program: "definitely-not-a-real-program-xyz".into() });
+    }
+
+    #[test]
+    fn newest_version_folder() {
+        let tmp = std::env::temp_dir().join(format!("termai-nv-{}", std::process::id()));
+        for v in ["v18.2.0", "v20.11.1", "v9.0.0"] {
+            std::fs::create_dir_all(tmp.join(v)).unwrap();
+        }
+        assert_eq!(newest_child(&tmp).unwrap().file_name().unwrap(), "v20.11.1");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

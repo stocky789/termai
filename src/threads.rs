@@ -1,0 +1,1280 @@
+//! Threads: every session tab you used (ran a command in, or talked to the AI in),
+//! saved on this PC so it can be picked up again later — the AI conversation, the
+//! terminal's last output and the commands you ran. The History page lists them;
+//! Resume reconnects to the same host (or opens a local shell), puts the old output
+//! back above the new prompt and carries the conversation on, so the AI still knows
+//! everything that was said and done.
+//!
+//! Storage: `threads/<id>.json` (one thread) beside the vault, and `threads/index.json`
+//! (what the History page lists), rebuilt from the thread files when it is missing.
+//! Written a few seconds after the conversation changes (sooner than terminal-only
+//! changes), when a tab closes, on New chat and when TermAI quits.
+
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::ai::{self, Role};
+use crate::app::{App, ChatItem, ItemKind, Session, Step, StepState, TurnInfo};
+use crate::vault;
+
+/// Threads kept; the oldest go first.
+const MAX_THREADS: usize = 300;
+/// Terminal output kept per thread: the newest lines, then the newest characters.
+const TERM_LINES: usize = 1500;
+const TERM_CHARS: usize = 120_000;
+/// Command output and tool details kept per chat item (start and end).
+const ITEM_CHARS: usize = 20_000;
+/// Shell-editor history entries kept (↑ in the pinned editor).
+const SHELL_HISTORY: usize = 200;
+/// The conversation changed: written this long after the first change (so streamed
+/// text is saved every few seconds, not every frame).
+const CHAT_DELAY: f64 = 3.0;
+/// Only the terminal changed: written at most this often.
+const TERM_DELAY: f64 = 20.0;
+/// The earlier conversation given to a coding agent that starts without it.
+pub const RECAP_CHARS: usize = 16_000;
+
+// ---------------------------------------------------------------------
+// On disk
+// ---------------------------------------------------------------------
+
+/// What the History page shows of a thread.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Meta {
+    pub id: String,
+    /// The first thing asked, or the commands run when there was no conversation.
+    pub title: String,
+    pub host_id: Option<String>,
+    /// The tab's title when it was last saved ("web-01", "Local · pwsh").
+    pub host: String,
+    pub local: bool,
+    /// Unix seconds.
+    pub created: u64,
+    pub updated: u64,
+    /// Prompts the person sent.
+    pub prompts: usize,
+    /// The AI's last answer (or the last command), one line.
+    pub preview: String,
+    /// The model (or coding agent) that answered last.
+    pub model: String,
+    /// The title was given by the person (Rename), not taken from the first prompt.
+    pub named: bool,
+    /// Put away in the sidebar's Archive (any later activity brings it back: a thread
+    /// is saved with this off).
+    pub archived: bool,
+}
+
+/// The rest of a thread, read when it is resumed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Body {
+    pub agent_mode: bool,
+    pub os_hint: String,
+    pub address: String,
+    pub cwd: Option<String>,
+    /// The terminal's last output, plain text.
+    pub terminal: String,
+    /// Commands run from the pinned editor (newest last).
+    pub shell_history: Vec<String>,
+    pub items: Vec<Item>,
+    /// Shell integration (blocks) was on: turned on again in the next shell.
+    pub blocks: bool,
+    /// The classic terminal view was chosen (termview::ViewState::classic).
+    pub classic: bool,
+}
+
+/// A thread as read from disk.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub meta: Meta,
+    pub body: Body,
+    /// What to do once the session it reopens in is connected (not saved).
+    #[serde(skip)]
+    pub then: Option<Queued>,
+}
+
+/// Sent once a thread's session is connected: what the person typed while it was
+/// paused, or the first message of a new thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Queued {
+    /// To the AI (send_chat).
+    Prompt(String),
+    /// To the shell.
+    Command(String),
+}
+
+/// What the New thread screen holds until it is sent.
+#[derive(Default)]
+pub struct Draft {
+    pub text: String,
+    pub mode: DraftMode,
+    /// The host it runs on (None: this computer).
+    pub host: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum DraftMode {
+    /// The agent works towards the goal, running commands.
+    #[default]
+    Agent,
+    /// Answers and suggested commands; nothing runs on its own.
+    Chat,
+    /// The text is a shell command.
+    Shell,
+}
+
+/// A thread in the sidebar: one open in a session, or one only on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Key {
+    Live(u64),
+    Saved(String),
+}
+
+#[derive(Serialize)]
+struct SavedRef<'a> {
+    meta: &'a Meta,
+    body: &'a Body,
+}
+
+/// One chat item.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Item {
+    pub user: bool,
+    pub text: String,
+    pub is_output: bool,
+    pub ran: Vec<bool>,
+    /// Unix milliseconds (0 = unknown).
+    pub at: u64,
+    pub turn: Option<Turn>,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Turn {
+    pub model: String,
+    pub secs: Option<f64>,
+    pub tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PermOpt {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// What a chat item is. A coding agent's commands are saved as tool rows with their
+/// output (the agent's jobs don't outlive the session).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Message,
+    Thought,
+    Tool { id: String, tool: String, status: String, detail: String },
+    Permission { title: String, command: String, options: Vec<PermOpt>, answered: Option<String>, file: Option<Call> },
+    Plan { entries: Vec<(String, String)> },
+    Notice,
+    Nudge,
+    Step { call: Call, state: String, result: Option<String>, output: String, secs: f64, exit: Option<i32> },
+}
+
+fn to_ms(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn from_ms(ms: u64) -> Option<SystemTime> {
+    (ms > 0).then(|| UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+fn state_name(s: StepState) -> &'static str {
+    match s {
+        StepState::Approval => "approval",
+        StepState::Working => "working",
+        StepState::Done => "done",
+        StepState::Failed => "failed",
+        StepState::StillRunning => "still_running",
+        StepState::Skipped => "skipped",
+        StepState::Asked => "asked",
+    }
+}
+
+fn state_from(s: &str) -> StepState {
+    match s {
+        "approval" => StepState::Approval,
+        "working" => StepState::Working,
+        "done" => StepState::Done,
+        "failed" => StepState::Failed,
+        "still_running" => StepState::StillRunning,
+        "asked" => StepState::Asked,
+        _ => StepState::Skipped,
+    }
+}
+
+fn call_out(c: &ai::ToolCall) -> Call {
+    Call { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() }
+}
+
+fn call_in(c: Call) -> ai::ToolCall {
+    ai::ToolCall { id: c.id, name: c.name, args: c.args }
+}
+
+fn clip(t: &str) -> String {
+    crate::app::clip_middle(t, ITEM_CHARS)
+}
+
+/// A coding agent's job as "$ command" and its output, and whether it failed.
+fn job_text(acp: Option<&crate::acp::AcpClient>, terminal: &str) -> Option<(String, bool)> {
+    let job = acp?.job(terminal).or_else(|| acp?.job(&format!("released-{terminal}")))?;
+    let out = job.output.lock().unwrap().clone();
+    let exit = job.exit.lock().unwrap().clone();
+    let failed = matches!(&exit, Some((c, _)) if *c != Some(0));
+    let tail = match exit {
+        Some((Some(c), _)) => format!("\n(exit {c})"),
+        Some((None, Some(sig))) => format!("\n(ended: {sig})"),
+        _ => String::new(),
+    };
+    Some((format!("$ {}\n{}{tail}", job.command, out.trim_end()), failed))
+}
+
+fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
+    let mut text = c.text.clone();
+    let kind = match &c.kind {
+        ItemKind::Message => Kind::Message,
+        ItemKind::Thought => Kind::Thought,
+        ItemKind::Notice => Kind::Notice,
+        ItemKind::Nudge => Kind::Nudge,
+        ItemKind::Tool { id, tool, status, detail, terminal } => {
+            let detail = match terminal.as_deref().and_then(|t| job_text(acp, t)) {
+                Some((out, _)) => out,
+                None => detail.clone(),
+            };
+            Kind::Tool { id: id.clone(), tool: tool.clone(), status: status.clone(), detail: clip(&detail) }
+        }
+        ItemKind::Command { terminal, command } => {
+            let (detail, failed) = job_text(acp, terminal).unwrap_or_else(|| (format!("$ {command}"), false));
+            if text.trim().is_empty() {
+                text = command.clone();
+            }
+            Kind::Tool { id: terminal.clone(), tool: "execute".into(), status: if failed { "failed" } else { "completed" }.into(), detail: clip(&detail) }
+        }
+        ItemKind::Permission { title, command, options, answered, file, .. } => Kind::Permission {
+            title: title.clone(),
+            command: command.clone(),
+            options: options.iter().map(|o| PermOpt { id: o.id.clone(), name: o.name.clone(), kind: o.kind.clone() }).collect(),
+            answered: answered.clone(),
+            file: file.as_ref().map(call_out),
+        },
+        ItemKind::Plan(p) => Kind::Plan { entries: p.clone() },
+        ItemKind::Step(st) => Kind::Step {
+            call: call_out(&st.call),
+            state: state_name(st.state).into(),
+            result: st.result.as_deref().map(clip),
+            output: clip(&st.output),
+            secs: st.secs,
+            exit: st.exit,
+        },
+    };
+    Item {
+        user: c.role == Role::User,
+        text,
+        is_output: c.is_output,
+        ran: c.ran.clone(),
+        at: to_ms(c.at),
+        turn: c.turn.as_ref().map(|t| Turn { model: t.model.clone(), secs: t.secs, tokens: t.tokens }),
+        kind,
+    }
+}
+
+/// A saved item back as a chat item. Whatever still waited for the person or was
+/// running is closed: the agent that asked is gone.
+fn item_in(it: Item) -> ChatItem {
+    let kind = match it.kind {
+        Kind::Message => ItemKind::Message,
+        Kind::Thought => ItemKind::Thought,
+        Kind::Notice => ItemKind::Notice,
+        Kind::Nudge => ItemKind::Nudge,
+        Kind::Tool { id, tool, status, detail } => {
+            let status = if status == "completed" || status == "failed" { status } else { "failed".into() };
+            ItemKind::Tool { id, tool, status, detail, terminal: None }
+        }
+        Kind::Permission { title, command, options, answered, file } => ItemKind::Permission {
+            request: serde_json::Value::Null,
+            title,
+            command,
+            options: options.into_iter().map(|o| crate::acp::PermOption { id: o.id, name: o.name, kind: o.kind }).collect(),
+            answered: Some(answered.unwrap_or_else(|| "Not answered".into())),
+            file: file.map(call_in),
+        },
+        // Nothing is in progress any more.
+        Kind::Plan { entries } => ItemKind::Plan(entries.into_iter().map(|(t, s)| (t, if s == "in_progress" { "pending".into() } else { s })).collect()),
+        Kind::Step { call, state, result, output, secs, exit } => {
+            let mut st = Step::new(call_in(call));
+            // The answers the model got (App::chat_history) when these were stopped.
+            let (state, stopped) = match state_from(&state) {
+                StepState::Approval => (StepState::Skipped, Some("Not run: the person stopped the agent instead of approving it.")),
+                StepState::Working => (StepState::Skipped, Some("Stopped by the person before this finished.")),
+                s => (s, None),
+            };
+            st.state = state;
+            st.result = result.or_else(|| stopped.map(String::from));
+            st.output = output;
+            st.secs = secs;
+            st.exit = exit;
+            ItemKind::Step(Box::new(st))
+        }
+    };
+    let mut c = ChatItem::of(kind);
+    c.role = if it.user { Role::User } else { Role::Assistant };
+    c.text = it.text;
+    c.is_output = it.is_output;
+    if c.is_message() && c.role == Role::Assistant {
+        c.refresh_commands();
+        for (i, r) in it.ran.into_iter().enumerate().take(c.ran.len()) {
+            c.ran[i] = r;
+        }
+    }
+    c.at = from_ms(it.at).or(c.at);
+    c.turn = it.turn.map(|t| TurnInfo { model: t.model, started: None, secs: t.secs, tokens: t.tokens });
+    c
+}
+
+// ---------------------------------------------------------------------
+// From and into a session
+// ---------------------------------------------------------------------
+
+/// The person's prompt (not a nudge, not output the agent read back).
+fn is_prompt(c: &ChatItem) -> bool {
+    c.role == Role::User && c.is_message() && !c.is_output
+}
+
+/// A text as one line of at most `max` characters, skipping code fences.
+pub fn headline(text: &str, max: usize) -> String {
+    let joined = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```")).collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= max {
+        return joined;
+    }
+    let mut s: String = joined.chars().take(max.saturating_sub(1)).collect();
+    s.push('…');
+    s
+}
+
+/// The commands this session ran, newest last (its blocks, else the editor's history).
+fn commands(s: &Session) -> Vec<String> {
+    let blocks: Vec<String> = s.term.blocks.iter().map(|b| b.command.trim().to_string()).filter(|c| !c.is_empty()).collect();
+    if blocks.is_empty() {
+        s.term.view.history.clone()
+    } else {
+        blocks
+    }
+}
+
+/// Whether the session is worth a thread: it already has one, the person ran
+/// something in it, or there is a conversation (more than notices). A paused thread
+/// being looked at is never written (nothing in it changes).
+pub fn worth_keeping(s: &Session) -> bool {
+    let l = &s.thread;
+    s.paused.is_none() && !l.off && (l.id.is_some() || l.used || s.chat.iter().any(|c| !matches!(c.kind, ItemKind::Notice | ItemKind::Nudge)))
+}
+
+/// The thread's name: the one the person gave it, else its first prompt, else the
+/// last commands it ran, else None (the sidebar then shows the host).
+pub fn auto_title(s: &Session) -> Option<String> {
+    if let Some(t) = &s.thread.title {
+        return Some(t.clone());
+    }
+    if let Some(t) = s.chat.iter().find(|c| is_prompt(c)).map(|c| headline(&c.text, 120)).filter(|t| !t.is_empty()) {
+        return Some(t);
+    }
+    let blocks: Vec<&str> = s.term.blocks.iter().rev().map(|b| b.command.trim()).filter(|c| !c.is_empty()).take(3).collect();
+    let recent: Vec<&str> = if blocks.is_empty() { s.term.view.history.iter().rev().take(3).map(String::as_str).collect() } else { blocks };
+    (!recent.is_empty()).then(|| headline(&recent.into_iter().rev().collect::<Vec<_>>().join("  ·  "), 120))
+}
+
+/// The newest `TERM_LINES` lines of output (at most `TERM_CHARS` characters).
+fn terminal_tail(s: &Session) -> String {
+    let t = s.term.recent_text(TERM_LINES);
+    let t = t.trim_end();
+    if t.len() <= TERM_CHARS {
+        return t.to_string();
+    }
+    let mut i = t.len() - TERM_CHARS;
+    while !t.is_char_boundary(i) {
+        i += 1;
+    }
+    // Start on a whole line.
+    let rest = &t[i..];
+    rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest).to_string()
+}
+
+/// The session as a thread.
+pub fn snapshot(s: &Session, id: &str, created: u64) -> Saved {
+    let acp = s.acp.as_ref();
+    let items: Vec<Item> = s.chat.iter().map(|c| item_out(c, acp)).collect();
+    let cmds = commands(s);
+    let title = auto_title(s).unwrap_or_else(|| format!("Shell on {}", s.title));
+    let preview = s
+        .chat
+        .iter()
+        .rev()
+        .find(|c| c.role == Role::Assistant && c.is_message() && !c.text.trim().is_empty())
+        .map(|c| headline(&c.text, 200))
+        .or_else(|| cmds.last().map(|c| format!("$ {}", headline(c, 200))))
+        .unwrap_or_default();
+    let model = s.chat.iter().rev().find_map(|c| c.turn.as_ref().map(|t| t.model.clone())).unwrap_or_default();
+    let history = &s.term.view.history;
+    let meta = Meta {
+        id: id.to_string(),
+        title,
+        host_id: s.host_id.clone(),
+        host: s.title.clone(),
+        local: s.is_local,
+        created,
+        updated: vault::now_secs(),
+        prompts: s.chat.iter().filter(|c| is_prompt(c)).count(),
+        preview,
+        model,
+        named: s.thread.title.is_some(),
+        // Saved because it was used: out of the Archive.
+        archived: false,
+    };
+    let body = Body {
+        agent_mode: s.agent_mode,
+        os_hint: s.os_hint.clone(),
+        address: s.address.clone(),
+        cwd: s.term.cwd.clone(),
+        terminal: terminal_tail(s),
+        shell_history: history[history.len().saturating_sub(SHELL_HISTORY)..].to_vec(),
+        items,
+        blocks: s.term.integration || s.thread.blocks,
+        classic: s.term.view.classic,
+    };
+    Saved { meta, body, then: None }
+}
+
+/// A cheap summary of the conversation that changes whenever something worth saving
+/// does (streamed text grows, a step finishes, a question is answered).
+fn fingerprint(s: &Session) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.agent_mode.hash(&mut h);
+    s.chat.len().hash(&mut h);
+    for c in &s.chat {
+        c.text.len().hash(&mut h);
+        c.ran.hash(&mut h);
+        c.turn.as_ref().map(|t| t.secs.is_some()).hash(&mut h);
+        std::mem::discriminant(&c.kind).hash(&mut h);
+        match &c.kind {
+            ItemKind::Step(st) => {
+                (st.state as u8).hash(&mut h);
+                st.result.as_ref().map(String::len).hash(&mut h);
+                st.output.len().hash(&mut h);
+                st.exit.hash(&mut h);
+            }
+            ItemKind::Tool { status, detail, .. } => {
+                status.hash(&mut h);
+                detail.len().hash(&mut h);
+            }
+            ItemKind::Permission { answered, .. } => answered.hash(&mut h),
+            ItemKind::Plan(p) => p.hash(&mut h),
+            _ => {}
+        }
+    }
+    h.finish()
+}
+
+/// A session's link to its thread.
+#[derive(Default)]
+pub struct Link {
+    /// Set once the thread is first written (or when the session resumed one).
+    pub id: Option<String>,
+    pub created: u64,
+    /// The person ran something in this session.
+    pub used: bool,
+    /// The thread was deleted while its tab was open: not written again.
+    pub off: bool,
+    /// The name the person gave it (Rename).
+    pub title: Option<String>,
+    /// It came back from disk with a conversation or output (so a connection that is
+    /// still being made shows over the timeline, not instead of it).
+    pub restored: bool,
+    /// The thread had blocks on: the new shell gets its hooks once its prompt settles
+    /// (termview.rs), as for a host set to "always enable".
+    pub blocks: bool,
+    saved_fp: u64,
+    saved_mark: usize,
+    dirty_chat: Option<f64>,
+    dirty_term: Option<f64>,
+}
+
+/// The rows of the old output put back into a thread's terminal (dimmed, under a line
+/// saying where they come from; `live`: a new shell follows them).
+fn restored_output(text: &str, when: &str, live: bool) -> Vec<u8> {
+    let mut out = format!("\x1b[2m── Earlier output · {when} ──\r\n");
+    for line in text.lines() {
+        // Plain text only: no control characters reach the parser.
+        out.extend(line.chars().map(|c| if c.is_control() && c != '\t' { ' ' } else { c }));
+        out.push_str("\r\n");
+    }
+    if live {
+        out.push_str("── New session ──");
+    }
+    out.push_str("\x1b[0m\r\n");
+    out.into_bytes()
+}
+
+/// The earlier conversation, for a coding agent that starts without it (TermAI was
+/// closed, the thread resumed, or the agent restarted). Empty when nothing was said.
+pub fn recap(chat: &[ChatItem], max: usize) -> String {
+    if !chat.iter().any(|c| c.is_message() && !c.text.trim().is_empty()) {
+        return String::new();
+    }
+    let mut lines = vec![];
+    for c in chat {
+        match &c.kind {
+            ItemKind::Message if c.text.trim().is_empty() => {}
+            ItemKind::Message => {
+                let who = if c.role == Role::User { "Person" } else { "You" };
+                lines.push(format!("{who}: {}", c.text.trim()));
+            }
+            ItemKind::Step(st) => {
+                let how = match (st.state, st.exit) {
+                    (_, Some(code)) => format!(" (exit {code})"),
+                    (StepState::Skipped, _) => " (not run)".into(),
+                    (StepState::Failed, _) => " (failed)".into(),
+                    _ => String::new(),
+                };
+                lines.push(format!("You used {}: `{}`{how}", st.call.name, st.subject()));
+            }
+            ItemKind::Tool { tool, status, .. } => lines.push(format!("You used a tool ({tool}, {status}): {}", headline(&c.text, 200))),
+            ItemKind::Command { command, .. } => lines.push(format!("You ran: `{}`", headline(command, 300))),
+            ItemKind::Plan(p) => lines.push(format!("Your plan: {}", p.iter().map(|(t, s)| format!("[{s}] {t}")).collect::<Vec<_>>().join("; "))),
+            ItemKind::Permission { title, answered, .. } => lines.push(format!("You asked permission: {title} → {}", answered.as_deref().unwrap_or("no answer"))),
+            _ => {}
+        }
+    }
+    let body = crate::app::clip_middle(&lines.join("\n\n"), max);
+    format!(
+        "<context>\nThis conversation started earlier, before you were (re)started, so you don't have its history. \
+         What was said and done so far, oldest first (the terminal may have changed since; check before relying on it):\n\n{body}\n</context>\n\n"
+    )
+}
+
+/// The thread as Markdown (History › Copy as Markdown).
+pub fn markdown(t: &Saved) -> String {
+    let mut out = format!("# {}\n\n_{}_\n\n", t.meta.title, t.meta.host);
+    for it in &t.body.items {
+        match &it.kind {
+            Kind::Message if it.user && !it.is_output => out.push_str(&format!("**You:** {}\n\n", it.text.trim())),
+            Kind::Message if !it.text.trim().is_empty() => out.push_str(&format!("{}\n\n", it.text.trim())),
+            Kind::Step { call, output, exit, .. } => {
+                let step = Step::new(call_in(call.clone()));
+                let exit = exit.map(|c| format!(" (exit {c})")).unwrap_or_default();
+                out.push_str(&format!("`{}: {}`{exit}\n\n", call.name, step.subject()));
+                if !output.trim().is_empty() {
+                    out.push_str(&format!("```\n{}\n```\n\n", output.trim_end()));
+                }
+            }
+            Kind::Tool { detail, .. } => {
+                out.push_str(&format!("`{}`\n\n", headline(&it.text, 300)));
+                if !detail.trim().is_empty() {
+                    out.push_str(&format!("```\n{}\n```\n\n", detail.trim_end()));
+                }
+            }
+            Kind::Plan { entries } => {
+                for (t, s) in entries {
+                    out.push_str(&format!("- [{}] {t}\n", if s == "completed" { "x" } else { " " }));
+                }
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------
+
+/// The saved threads (their list in memory, each body on disk).
+pub struct Store {
+    /// None: nothing is read or written (demos, screenshots, --agent-test).
+    dir: Option<PathBuf>,
+    /// Newest first.
+    pub list: Vec<Meta>,
+    error: Option<String>,
+}
+
+/// Thread ids are UUIDs: anything else in the index is not used as a file name.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+impl Store {
+    pub fn off() -> Self {
+        Self { dir: None, list: vec![], error: None }
+    }
+
+    pub fn open() -> Self {
+        let dir = vault::Vault::path().parent().map(|p| p.join("threads")).unwrap_or_else(|| PathBuf::from("termai-threads"));
+        Self::open_at(dir)
+    }
+
+    fn open_at(dir: PathBuf) -> Self {
+        let list = match std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice::<Vec<Meta>>(&b).ok()) {
+            Some(l) => l,
+            None => Self::scan(&dir),
+        };
+        let mut s = Self { dir: Some(dir), list, error: None };
+        s.list.retain(|m| valid_id(&m.id));
+        s.list.sort_by(|a, b| b.updated.cmp(&a.updated));
+        s
+    }
+
+    /// The list rebuilt from the thread files (no index yet, or it was damaged).
+    fn scan(dir: &std::path::Path) -> Vec<Meta> {
+        let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+        rd.flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json") && e.file_name() != "index.json")
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .filter_map(|b| serde_json::from_slice::<Saved>(&b).ok())
+            .map(|t| t.meta)
+            .collect()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Meta> {
+        self.list.iter().find(|m| m.id == id)
+    }
+
+    /// The last error since it was last asked for (shown once as a toast).
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    fn file(&self, id: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        valid_id(id).then(|| dir.join(format!("{id}.json")))
+    }
+
+    fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::vault::write_private(path, bytes)
+    }
+
+    fn write_index(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        let r = serde_json::to_vec(&self.list).map_err(std::io::Error::other).and_then(|b| Self::write(&dir.join("index.json"), &b));
+        if let Err(e) = r {
+            self.error = Some(format!("Could not save the thread list: {e}"));
+        }
+    }
+
+    pub fn save(&mut self, meta: Meta, body: &Body) {
+        let Some(path) = self.file(&meta.id) else { return };
+        let r = serde_json::to_vec(&SavedRef { meta: &meta, body }).map_err(std::io::Error::other).and_then(|b| Self::write(&path, &b));
+        if let Err(e) = r {
+            self.error = Some(format!("Could not save the thread: {e}"));
+            return;
+        }
+        self.list.retain(|m| m.id != meta.id);
+        self.list.insert(0, meta);
+        self.list.sort_by(|a, b| b.updated.cmp(&a.updated));
+        while self.list.len() > MAX_THREADS {
+            if let Some(old) = self.list.pop() {
+                if let Some(p) = self.file(&old.id) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        self.write_index();
+    }
+
+    pub fn load(&self, id: &str) -> Option<Saved> {
+        let b = std::fs::read(self.file(id)?).ok()?;
+        let mut t: Saved = serde_json::from_slice(&b).ok()?;
+        // The list has the newest title and times.
+        if let Some(m) = self.get(id) {
+            t.meta = m.clone();
+        }
+        Some(t)
+    }
+
+    /// Renames a thread on disk (its list entry; `load` takes the title from there).
+    pub fn rename(&mut self, id: &str, title: &str) {
+        let Some(m) = self.list.iter_mut().find(|m| m.id == id) else { return };
+        m.title = title.to_string();
+        m.named = true;
+        self.write_index();
+    }
+
+    /// Archives (or brings back) these threads.
+    pub fn set_archived(&mut self, ids: &[String], on: bool) {
+        for m in self.list.iter_mut().filter(|m| ids.contains(&m.id)) {
+            m.archived = on;
+        }
+        self.write_index();
+    }
+
+    pub fn delete(&mut self, ids: &[String]) {
+        for id in ids {
+            if let Some(p) = self.file(id) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.list.retain(|m| !ids.contains(&m.id));
+        self.write_index();
+    }
+
+    pub fn clear(&mut self) {
+        for id in self.list.iter().map(|m| m.id.clone()).collect::<Vec<_>>() {
+            if let Some(p) = self.file(&id) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        self.list.clear();
+        self.write_index();
+    }
+}
+
+// ---------------------------------------------------------------------
+// The app
+// ---------------------------------------------------------------------
+
+impl App {
+    /// Writes threads whose conversation (soon) or terminal (now and then) changed.
+    /// Runs every frame; asks for a frame when a write is due.
+    pub(crate) fn threads_tick(&mut self, ctx: &egui::Context) {
+        if !self.threads.enabled() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let mut due = vec![];
+        let mut wake = f64::INFINITY;
+        for s in &mut self.sessions {
+            if !worth_keeping(s) {
+                continue;
+            }
+            let fp = fingerprint(s);
+            let mark = s.term.mark();
+            let l = &mut s.thread;
+            if fp != l.saved_fp {
+                l.dirty_chat.get_or_insert(now);
+            }
+            if mark != l.saved_mark {
+                l.dirty_term.get_or_insert(now);
+            }
+            let at = l.dirty_chat.map(|t| t + CHAT_DELAY).unwrap_or(f64::INFINITY).min(l.dirty_term.map(|t| t + TERM_DELAY).unwrap_or(f64::INFINITY));
+            if at <= now {
+                due.push(s.id);
+            } else {
+                wake = wake.min(at - now);
+            }
+        }
+        for sid in due {
+            self.save_thread(sid);
+        }
+        if wake.is_finite() {
+            ctx.request_repaint_after(Duration::from_secs_f64(wake.max(0.05)));
+        }
+        if let Some(e) = self.threads.take_error() {
+            self.toast_error(ctx, e);
+        }
+    }
+
+    /// Writes the session's thread now (when it is worth keeping).
+    pub(crate) fn save_thread(&mut self, sid: u64) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
+        if !self.threads.enabled() || !worth_keeping(s) {
+            return;
+        }
+        let id = s.thread.id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
+        if s.thread.created == 0 {
+            s.thread.created = vault::now_secs();
+        }
+        let t = snapshot(s, &id, s.thread.created);
+        s.thread.saved_fp = fingerprint(s);
+        s.thread.saved_mark = s.term.mark();
+        s.thread.dirty_chat = None;
+        s.thread.dirty_term = None;
+        self.threads.save(t.meta, &t.body);
+    }
+
+    /// Writes the thread if anything changed since it was last written (a tab closing,
+    /// TermAI quitting, a new chat).
+    pub(crate) fn save_thread_if_changed(&mut self, sid: u64) {
+        let changed = self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| {
+            worth_keeping(s) && (s.thread.id.is_none() || fingerprint(s) != s.thread.saved_fp || s.term.mark() != s.thread.saved_mark)
+        });
+        if changed {
+            self.save_thread(sid);
+        }
+    }
+
+    /// New chat (/clear, /new, the New chat button): the conversation so far stays in
+    /// the timeline and in its thread; what follows is a new thread.
+    pub fn new_chat(&mut self, sid: u64) {
+        self.stop_agent(sid);
+        self.save_thread_if_changed(sid);
+        if let Some(s) = self.session_mut(sid) {
+            crate::ai_timeline::archive_chat(s);
+            s.acp = None;
+            s.acp_prompted = false;
+            s.last_usage = None;
+            s.acp_usage = None;
+            s.thread = Link::default();
+        }
+    }
+
+    /// The live session (connected, connecting or dropped, not paused) of this thread.
+    pub fn thread_session(&self, id: &str) -> Option<u64> {
+        self.sessions.iter().find(|s| s.paused.is_none() && s.thread.id.as_deref() == Some(id)).map(|s| s.id)
+    }
+
+    /// The session showing this thread, live or paused.
+    pub fn shown_session(&self, id: &str) -> Option<u64> {
+        self.sessions.iter().find(|s| s.thread.id.as_deref() == Some(id)).map(|s| s.id)
+    }
+
+    /// History › Resume: shows the thread when it is live, else reconnects it.
+    pub fn resume_thread(&mut self, id: &str, ctx: &egui::Context) {
+        if let Some(sid) = self.thread_session(id) {
+            self.active = crate::app::Active::Session(sid);
+            return;
+        }
+        if let Some(sid) = self.shown_session(id) {
+            self.wake_thread(sid, None, ctx);
+            return;
+        }
+        match self.threads.load(id) {
+            Some(t) => self.open_thread(t, ctx),
+            None => self.toast_error(ctx, "Could not read this thread from disk."),
+        }
+    }
+
+    /// Opens a thread from the sidebar: its live session, or the saved thread paused
+    /// (read from disk, no connection until the person carries on).
+    pub fn show_thread(&mut self, id: &str, ctx: &egui::Context) {
+        if let Some(sid) = self.shown_session(id) {
+            self.active = crate::app::Active::Session(sid);
+            return;
+        }
+        let Some(t) = self.threads.load(id) else {
+            self.toast_error(ctx, "Could not read this thread from disk.");
+            return;
+        };
+        let sid = self.new_id();
+        let mut s = Session::new(sid, t.meta.host.clone(), t.meta.host_id.clone(), t.body.os_hint.clone(), t.meta.local, crate::app::dead_handle(), self.vault.settings.scrollback);
+        s.status = crate::app::Status::Paused;
+        s.address = t.body.address.clone();
+        self.sessions.push(s);
+        self.active = crate::app::Active::Session(sid);
+        self.restore_thread(sid, t, false, ctx);
+    }
+
+    /// Carries on a paused thread: a new connection (or local shell) with the thread
+    /// in it, then `then` once it is connected.
+    pub fn wake_thread(&mut self, sid: u64, then: Option<Queued>, ctx: &egui::Context) {
+        let Some(pos) = self.sessions.iter().position(|s| s.id == sid && s.paused.is_some()) else { return };
+        let s = &self.sessions[pos];
+        if !s.is_local && !s.host_id.as_ref().is_some_and(|h| self.vault.hosts.iter().any(|x| &x.id == h)) {
+            let host = s.title.clone();
+            self.toast_error(ctx, format!("{host} isn't in your vault any more, so this thread can't reconnect. Its conversation can still be copied from History."));
+            return;
+        }
+        let s = self.sessions.remove(pos);
+        let Some(mut t) = s.paused else { return };
+        // What changed while it was paused: the mode, its name.
+        t.body.agent_mode = s.agent_mode;
+        if let Some(name) = s.thread.title {
+            t.meta.title = name;
+            t.meta.named = true;
+        }
+        t.then = then;
+        self.open_thread(*t, ctx);
+    }
+
+    /// Paused threads nobody is looking at any more are dropped (they are on disk).
+    pub(crate) fn drop_hidden_paused(&mut self) {
+        let active = self.active;
+        self.sessions.retain(|s| s.paused.is_none() || active == crate::app::Active::Session(s.id));
+    }
+
+    /// Sends what waited for the connection (the first message of a new thread, or what
+    /// was typed in a paused one) once the session is connected.
+    /// On an SSH host it first waits for the blocks to come on (at most 12 s), so the
+    /// AI's first command is already a block and the view doesn't change under it.
+    pub(crate) fn dispatch_queued(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let hosts = &self.vault.hosts;
+        let ready: Vec<(u64, Queued)> = self
+            .sessions
+            .iter_mut()
+            .filter(|s| s.status == crate::app::Status::Connected && s.queued.is_some())
+            .filter_map(|s| {
+                let host_blocks = s.host_id.as_ref().and_then(|h| hosts.iter().find(|x| &x.id == h)).and_then(|h| h.blocks);
+                if crate::termview::blocks_pending(s, host_blocks) {
+                    let since = *s.term.view.queued_since.get_or_insert(now);
+                    if now - since <= 12.0 {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        return None;
+                    }
+                }
+                s.queued.take().map(|q| (s.id, q))
+            })
+            .collect();
+        for (sid, q) in ready {
+            match q {
+                Queued::Prompt(text) => {
+                    if let Some(s) = self.session_mut(sid) {
+                        crate::ai_bar::open_conversation(s);
+                    }
+                    self.send_chat(sid, text, ctx);
+                }
+                Queued::Command(cmd) => self.run_command(sid, &cmd),
+            }
+        }
+    }
+
+    /// Rename in the sidebar: a live thread's name (written with the thread), or a
+    /// saved one's on disk.
+    pub fn rename_thread(&mut self, key: Key, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        match key {
+            Key::Live(sid) => {
+                if let Some(s) = self.session_mut(sid) {
+                    s.thread.title = Some(title.to_string());
+                    if let Some(id) = s.thread.id.clone().filter(|_| s.paused.is_some()) {
+                        self.threads.rename(&id, title);
+                        return;
+                    }
+                }
+                self.save_thread(sid);
+            }
+            Key::Saved(id) => {
+                self.threads.rename(&id, title);
+                for s in &mut self.sessions {
+                    if s.thread.id.as_deref() == Some(id.as_str()) {
+                        s.thread.title = Some(title.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The New thread screen's Start: a local shell (or a connection to the chosen
+    /// host) with the first message sent once it is ready.
+    pub fn start_thread(&mut self, ctx: &egui::Context) {
+        let d = &mut self.draft;
+        let text = std::mem::take(&mut d.text).trim().to_string();
+        let mode = d.mode;
+        let then = match mode {
+            _ if text.is_empty() => None,
+            DraftMode::Shell => Some(Queued::Command(text)),
+            _ => Some(Queued::Prompt(text)),
+        };
+        let agent = mode == DraftMode::Agent;
+        let host = d.host.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h)).cloned();
+        match host {
+            None => {
+                let sid = self.open_local(ctx);
+                if let Some(s) = self.session_mut(sid) {
+                    s.agent_mode = agent;
+                    s.queued = then;
+                }
+            }
+            Some(h) => {
+                let meta = Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: vault::now_secs(), ..Default::default() };
+                let t = Saved { meta, body: Body { agent_mode: agent, os_hint: h.os_hint.clone(), ..Default::default() }, then };
+                self.connect_host_with(h, Some(Box::new(t)), ctx);
+            }
+        }
+    }
+
+    /// Opens a session for a thread: a local shell, or a connection to its host.
+    pub(crate) fn open_thread(&mut self, t: Saved, ctx: &egui::Context) {
+        if t.meta.local {
+            let sid = self.open_local(ctx);
+            self.restore_thread(sid, t, true, ctx);
+            return;
+        }
+        let host = t.meta.host_id.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h)).cloned();
+        match host {
+            Some(h) => self.connect_host_with(h, Some(Box::new(t)), ctx),
+            None => self.toast_error(ctx, format!("{} isn't in your vault any more, so this thread can't reconnect. Its conversation can still be copied from History.", t.meta.host)),
+        }
+    }
+
+    /// Puts a thread into a session: the old output, the pinned editor's history and
+    /// the conversation. `live`: a new shell follows and the AI carries on (told the
+    /// shell is new); else the session only shows the thread, paused.
+    pub(crate) fn restore_thread(&mut self, sid: u64, t: Saved, live: bool, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let keep = (!live).then(|| Box::new(t.clone()));
+        let Some(s) = self.session_mut(sid) else { return };
+        let when = crate::pages::ago(vault::now_secs().saturating_sub(t.meta.updated));
+        let Saved { meta, body, then } = t;
+        // A new thread (nothing in it yet) gets its id once it is used, like any session.
+        let restored = !body.terminal.trim().is_empty() || !body.items.is_empty();
+        s.thread = Link {
+            id: (restored || !live).then(|| meta.id.clone()),
+            created: meta.created,
+            used: restored,
+            restored,
+            title: meta.named.then(|| meta.title.clone()),
+            blocks: body.blocks,
+            ..Default::default()
+        };
+        s.agent_mode = body.agent_mode;
+        s.queued = then;
+        s.paused = keep;
+        s.term.view.classic = body.classic;
+        if !live {
+            // The AI input is what carries a paused thread on.
+            s.term.view.ai_mode = true;
+            s.pane.active = crate::focus::Pane::Ai;
+        }
+        if !body.terminal.trim().is_empty() {
+            s.term.feed(&restored_output(&body.terminal, &when, live), now);
+        }
+        if !live {
+            // No shell behind it: no cursor either.
+            s.term.feed(b"\x1b[?25l", now);
+        }
+        if s.term.view.history.is_empty() {
+            s.term.view.history = body.shell_history;
+        }
+        let mut chat: Vec<ChatItem> = body.items.into_iter().map(item_in).collect();
+        if live && chat.iter().any(|c| c.is_message()) {
+            chat.push(ChatItem::notice(format!(
+                "Resumed this thread (last active {when}). The AI has the whole conversation; the shell is a new one, so its folder, variables and running programs start fresh."
+            )));
+            let place = if s.is_local { "on this computer".to_string() } else { format!("on {}", s.title) };
+            let mut n = ChatItem::of(ItemKind::Nudge);
+            n.role = Role::User;
+            n.text = format!(
+                "[TermAI] The person closed this session and has now resumed the conversation in a new terminal session {place}. Anything that was running then has stopped, \
+                 and the shell's state (current folder, environment, background jobs) starts fresh. Check the current state before relying on earlier output. Wait for their next message."
+            );
+            chat.push(n);
+        }
+        chat.append(&mut s.chat);
+        s.chat = chat;
+    }
+
+    /// Deletes threads (an open session of one is not written again; a paused one goes
+    /// away).
+    pub fn delete_threads(&mut self, ids: &[String]) {
+        let hit = |s: &Session| s.thread.id.as_ref().is_some_and(|id| ids.contains(id));
+        self.sessions.retain(|s| s.paused.is_none() || !hit(s));
+        for s in &mut self.sessions {
+            if hit(s) {
+                s.thread.off = true;
+            }
+        }
+        self.thread_sel.retain(|id| !ids.contains(id));
+        self.threads.delete(ids);
+    }
+
+    /// Archives (or brings back) saved threads. A live one is closed (paused and saved)
+    /// first.
+    pub fn archive_threads(&mut self, ids: &[String], on: bool) {
+        if on {
+            let live: Vec<u64> = self.sessions.iter().filter(|s| s.paused.is_none() && s.thread.id.as_ref().is_some_and(|id| ids.contains(id))).map(|s| s.id).collect();
+            for sid in live {
+                self.close_session(sid);
+            }
+        }
+        self.thread_sel.retain(|id| !ids.contains(id));
+        self.threads.set_archived(ids, on);
+    }
+
+    /// Archive on a live thread: saved, closed, archived.
+    pub fn archive_live(&mut self, sid: u64) {
+        self.save_thread_if_changed(sid);
+        let id = self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.thread.id.clone());
+        self.close_session(sid);
+        if let Some(id) = id {
+            self.threads.set_archived(&[id], true);
+        }
+    }
+
+    /// History › Clear history: every thread, and the list of recent connections.
+    pub fn clear_threads(&mut self) {
+        self.sessions.retain(|s| s.paused.is_none());
+        for s in &mut self.sessions {
+            if s.thread.id.is_some() {
+                s.thread.off = true;
+            }
+        }
+        self.threads.clear();
+        self.vault.history.clear();
+    }
+}
+
+/// Sample threads for `--demo history` (not saved).
+pub fn demo_list(v: &vault::Vault) -> Vec<Meta> {
+    let now = vault::now_secs();
+    let host = |i: usize| v.hosts.get(i % v.hosts.len().max(1)).map(|h| (Some(h.id.clone()), h.title())).unwrap_or((None, "web-01".into()));
+    let mk = |i: usize, title: &str, prompts: usize, preview: &str, model: &str, ago: u64| {
+        let (host_id, host) = host(i);
+        Meta { id: format!("demo-{i}"), title: title.into(), host_id, host, local: false, created: now - ago - 600, updated: now - ago, prompts, preview: preview.into(), model: model.into(), ..Default::default() }
+    };
+    let archived = |mut m: Meta| {
+        m.archived = true;
+        m
+    };
+    vec![
+        mk(0, "Find out why the xo-proxy service won't start and fix it", 3, "Fixed: nginx already had port 443, so I moved xo-proxy to 8443. It's active and answers with HTTP 200.", "claude-opus-5-5", 120),
+        mk(2, "Why is the replica lagging behind the primary?", 5, "The replica's disk is saturated by the nightly backup; moving it to 02:00 should fix the lag.", "gpt-5", 3 * 3600),
+        mk(1, "sudo apt update  ·  sudo apt upgrade -y  ·  sudo reboot", 0, "$ sudo reboot", "", 26 * 3600),
+        Meta { id: "demo-local".into(), title: "Clean up old Docker images".into(), host_id: None, host: "Local · pwsh".into(), local: true, created: now - 4 * 86400, updated: now - 4 * 86400 + 900, prompts: 2, preview: "Removed 14 dangling images and freed 6.2 GB.".into(), model: "claude-sonnet-4-5".into(), ..Default::default() },
+        archived(mk(3, "Set up WireGuard on the Pi", 7, "WireGuard is up on wg0; the phone profile is in /etc/wireguard/phone.conf.", "claude-opus-5-5", 9 * 86400)),
+        archived(mk(4, "Rotate the TLS cert on staging", 2, "Renewed with certbot; nginx reloaded.", "gpt-5", 20 * 86400)),
+        archived(mk(5, "Why is the NAS fan so loud?", 3, "One disk runs at 58 °C; the fan curve follows the hottest disk.", "claude-opus-5-5", 40 * 86400)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("termai-threads-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn sample_chat() -> Vec<ChatItem> {
+        let mut st = Step::new(ai::ToolCall { id: "c1".into(), name: "run_command".into(), args: serde_json::json!({"command": "df -h"}) });
+        st.state = StepState::Done;
+        st.exit = Some(0);
+        st.output = "/dev/sda1  40G  12G  28G  30% /".into();
+        st.result = Some("exit 0".into());
+        let mut waiting = Step::new(ai::ToolCall { id: "c2".into(), name: "run_command".into(), args: serde_json::json!({"command": "rm -rf /tmp/x"}) });
+        waiting.state = StepState::Approval;
+        let mut prompt = ChatItem::user("How full is the disk?".into());
+        prompt.turn = Some(TurnInfo { model: "gpt-5".into(), started: Some(3.0), secs: Some(2.5), tokens: Some(900) });
+        vec![
+            prompt,
+            ChatItem::of(ItemKind::Step(Box::new(st))),
+            ChatItem::assistant("30 % used. Clean up with:\n```sh\nsudo apt clean\n```".into()),
+            ChatItem::of(ItemKind::Step(Box::new(waiting))),
+            ChatItem::of(ItemKind::Permission { request: serde_json::Value::Null, title: "Edit file".into(), command: String::new(), options: vec![], answered: None, file: None }),
+        ]
+    }
+
+    #[test]
+    fn items_round_trip_and_close_what_waited() {
+        let chat = sample_chat();
+        let saved: Vec<Item> = chat.iter().map(|c| item_out(c, None)).collect();
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Vec<ChatItem> = serde_json::from_str::<Vec<Item>>(&json).unwrap().into_iter().map(item_in).collect();
+        assert_eq!(back.len(), chat.len());
+        assert_eq!(back[0].role, Role::User);
+        assert_eq!(back[0].text, "How full is the disk?");
+        assert_eq!(back[0].turn.as_ref().and_then(|t| t.secs), Some(2.5));
+        let ItemKind::Step(st) = &back[1].kind else { panic!("not a step") };
+        assert_eq!((st.state, st.exit, st.output.as_str(), st.call.str("command")), (StepState::Done, Some(0), "/dev/sda1  40G  12G  28G  30% /", "df -h".to_string()));
+        // The assistant's runnable commands come back.
+        assert_eq!(back[2].commands, vec!["sudo apt clean".to_string()]);
+        // An approval the agent waited for can't be given any more.
+        let ItemKind::Step(st) = &back[3].kind else { panic!("not a step") };
+        assert_eq!(st.state, StepState::Skipped);
+        assert!(matches!(&back[4].kind, ItemKind::Permission { answered: Some(_), .. }));
+        // The model sees the same history as before (approval → stopped).
+        let before = crate::app::App::chat_history_items(&chat);
+        let after = crate::app::App::chat_history_items(&back);
+        assert_eq!(before.len(), after.len());
+        assert!(before.iter().zip(&after).all(|(a, b)| a.role == b.role && a.text == b.text && a.tool_id == b.tool_id));
+    }
+
+    #[test]
+    fn store_saves_lists_loads_and_rebuilds_its_index() {
+        let dir = tmp_dir("store");
+        let mut s = Store::open_at(dir.clone());
+        assert!(s.list.is_empty());
+        let id = uuid::Uuid::new_v4().to_string();
+        let body = Body { terminal: "$ df -h\n/dev/sda1 30%".into(), items: sample_chat().iter().map(|c| item_out(c, None)).collect(), ..Default::default() };
+        s.save(Meta { id: id.clone(), title: "Disk".into(), updated: 10, ..Default::default() }, &body);
+        let older = uuid::Uuid::new_v4().to_string();
+        s.save(Meta { id: older.clone(), title: "Older".into(), updated: 5, ..Default::default() }, &Body::default());
+        assert_eq!(s.list.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(), ["Disk", "Older"]);
+        let t = s.load(&id).unwrap();
+        assert_eq!(t.body.terminal, body.terminal);
+        assert_eq!(t.body.items, body.items);
+        // Reopened: from the index; without it: rebuilt from the files.
+        assert_eq!(Store::open_at(dir.clone()).list, s.list);
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+        assert_eq!(Store::open_at(dir.clone()).list, s.list);
+        // Renamed: kept across a restart and given to whoever loads it.
+        s.rename(&id, "Disk space on web-01");
+        let reopened = Store::open_at(dir.clone());
+        assert_eq!((reopened.get(&id).unwrap().title.as_str(), reopened.get(&id).unwrap().named), ("Disk space on web-01", true));
+        assert_eq!(reopened.load(&id).unwrap().meta.title, "Disk space on web-01");
+        // Archived: kept across a restart; a later save (the thread was used) brings it back.
+        s.set_archived(std::slice::from_ref(&id), true);
+        assert!(Store::open_at(dir.clone()).get(&id).unwrap().archived);
+        s.save(Meta { id: id.clone(), title: "Disk".into(), updated: 11, ..Default::default() }, &body);
+        assert!(!Store::open_at(dir.clone()).get(&id).unwrap().archived);
+        s.delete(std::slice::from_ref(&older));
+        assert!(s.load(&older).is_none());
+        assert_eq!(Store::open_at(dir.clone()).list.len(), 1);
+        // Ids from a tampered index never become paths.
+        assert!(s.load("../vault").is_none());
+        s.clear();
+        assert!(Store::open_at(dir.clone()).list.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recap_only_with_a_conversation() {
+        assert_eq!(recap(&[ChatItem::notice("Starting Claude Code…")], 1000), "");
+        let r = recap(&sample_chat(), 10_000);
+        assert!(r.starts_with("<context>"));
+        assert!(r.contains("Person: How full is the disk?"));
+        assert!(r.contains("`df -h` (exit 0)"));
+        assert!(r.contains("`rm -rf /tmp/x` (not run)") || r.contains("rm -rf /tmp/x"));
+    }
+
+    #[test]
+    fn restored_output_is_plain_dim_text() {
+        let b = restored_output("a\x07b\n\x1b[31mred", "2 h ago", true);
+        let t = String::from_utf8(b).unwrap();
+        assert!(t.starts_with("\x1b[2m── Earlier output · 2 h ago ──\r\n"));
+        assert!(t.contains("a b\r\n"));
+        assert!(t.contains(" [31mred\r\n"));
+        assert!(t.ends_with("── New session ──\x1b[0m\r\n"));
+        // Only shown (paused): no new session follows.
+        let t = String::from_utf8(restored_output("x", "now", false)).unwrap();
+        assert!(t.ends_with("x\r\n\x1b[0m\r\n") && !t.contains("New session"));
+    }
+
+    #[test]
+    fn headlines() {
+        assert_eq!(headline("Explain this:\n```\nerror: x\n```", 80), "Explain this: error: x");
+        assert_eq!(headline("abcdef", 4), "abc…");
+    }
+}

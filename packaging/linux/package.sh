@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Builds the Linux release packages into target/dist/.
+#
+#   packaging/linux/package.sh [tar|deb|appimage|all]     (default: all)
+#
+#   tar       termai-<version>-linux-x86_64.tar.gz   (unpack, then ./install.sh)
+#   deb       termai_<version>-1_amd64.deb           (needs cargo-deb)
+#   appimage  TermAI-<version>-x86_64.AppImage       (uses $APPIMAGETOOL, or downloads appimagetool)
+#
+# Needs: cargo, rsvg-convert (librsvg2-bin). Each target can be run on its own.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+ICON_SIZES="16 24 32 48 64 128 256 512"
+# At or below this size the bolder small artwork is used, as in build.rs (SMALL_MAX).
+SMALL_MAX=32
+ICONS="target/linux-icons/hicolor"
+DIST="target/dist"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+
+die() {
+    echo "package.sh: $*" >&2
+    exit 1
+}
+
+usage() {
+    echo "Usage: package.sh [tar|deb|appimage|all]" >&2
+    exit 2
+}
+
+# need <command> <how to get it>
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 is missing. $2"
+}
+
+[ "$#" -le 1 ] || usage
+TARGET="${1:-all}"
+case "$TARGET" in
+    tar | deb | appimage | all) ;;
+    *) usage ;;
+esac
+
+[ "$(uname -s)" = "Linux" ] || die "this script builds the Linux packages and must run on Linux"
+[ "$(uname -m)" = "x86_64" ] || die "only x86_64 is packaged; this machine is $(uname -m)"
+[ -f Cargo.toml ] || die "Cargo.toml not found in $PWD"
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+[ -n "$VERSION" ] || die "couldn't read the version from Cargo.toml"
+
+BUILT=0
+build() {
+    [ "$BUILT" = 0 ] || return 0
+    need cargo "Install Rust: https://rustup.rs"
+    cargo build --release
+    [ -f target/release/termai ] || die "target/release/termai wasn't built"
+    BUILT=1
+}
+
+ICONS_DONE=0
+icons() {
+    [ "$ICONS_DONE" = 0 ] || return 0
+    need rsvg-convert "Install it with: sudo apt install librsvg2-bin"
+    [ -f assets/icon/termai.svg ] || die "assets/icon/termai.svg is missing"
+    [ -f assets/icon/termai-small.svg ] || die "assets/icon/termai-small.svg is missing"
+
+    rm -rf "$ICONS"
+    local s src
+    for s in $ICON_SIZES; do
+        if [ "$s" -le "$SMALL_MAX" ]; then
+            src="assets/icon/termai-small.svg"
+        else
+            src="assets/icon/termai.svg"
+        fi
+        mkdir -p "$ICONS/${s}x${s}/apps"
+        rsvg-convert -w "$s" -h "$s" "$src" -o "$ICONS/${s}x${s}/apps/termai.png"
+    done
+    mkdir -p "$ICONS/scalable/apps"
+    cp "assets/icon/termai.svg" "$ICONS/scalable/apps/termai.svg"
+    ICONS_DONE=1
+}
+
+package_tar() {
+    build
+    icons
+    need tar "Install it with: sudo apt install tar"
+    [ -f LICENSE ] || die "LICENSE is missing"
+
+    local name="termai-$VERSION"
+    local stage="target/linux-stage"
+    local out="$DIST/termai-$VERSION-linux-x86_64.tar.gz"
+    rm -rf "$stage"
+    mkdir -p "$stage/$name/icons" "$DIST"
+    install -m 755 "target/release/termai" "$stage/$name/termai"
+    install -m 644 "packaging/linux/termai.desktop" "$stage/$name/termai.desktop"
+    install -m 755 "packaging/linux/install.sh" "$stage/$name/install.sh"
+    install -m 644 "LICENSE" "$stage/$name/LICENSE"
+    cp -R "$ICONS" "$stage/$name/icons/hicolor"
+    # The sources may come from a Windows checkout: make the modes right whatever they were.
+    find "$stage/$name/icons" -type d -exec chmod 755 {} +
+    find "$stage/$name/icons" -type f -exec chmod 644 {} +
+
+    tar -C "$stage" --owner=0 --group=0 -czf "$out" "$name"
+    echo "Wrote $out"
+}
+
+package_deb() {
+    build
+    icons
+    need cargo "Install Rust: https://rustup.rs"
+    cargo deb --version >/dev/null 2>&1 || die "cargo-deb is missing. Install it with: cargo install cargo-deb --locked"
+    need dpkg-shlibdeps "Install it with: sudo apt install dpkg-dev"
+    [ -f LICENSE ] || die "LICENSE is missing"
+
+    mkdir -p "$DIST"
+    # The assets come from a Windows checkout too; cargo-deb sets their modes from Cargo.toml.
+    cargo deb --no-build --output "$DIST/"
+    echo "Wrote the .deb to $DIST/"
+}
+
+# Prints the path of appimagetool, downloading it when $APPIMAGETOOL isn't set.
+appimagetool() {
+    if [ -n "${APPIMAGETOOL:-}" ]; then
+        [ -x "$APPIMAGETOOL" ] || die "APPIMAGETOOL=$APPIMAGETOOL isn't an executable file"
+        echo "$APPIMAGETOOL"
+        return 0
+    fi
+    local tool="target/tools/appimagetool-x86_64.AppImage"
+    if [ ! -x "$tool" ]; then
+        mkdir -p "target/tools"
+        echo "Downloading appimagetool..." >&2
+        if command -v curl >/dev/null 2>&1; then
+            curl -fL --retry 3 -o "$tool.part" "$APPIMAGETOOL_URL" >&2 || die "couldn't download $APPIMAGETOOL_URL"
+        elif command -v wget >/dev/null 2>&1; then
+            wget -O "$tool.part" "$APPIMAGETOOL_URL" >&2 || die "couldn't download $APPIMAGETOOL_URL"
+        else
+            die "curl or wget is needed to download appimagetool (or set APPIMAGETOOL to an existing one)"
+        fi
+        mv "$tool.part" "$tool"
+        chmod +x "$tool"
+    fi
+    echo "$tool"
+}
+
+package_appimage() {
+    build
+    icons
+
+    local appdir="target/appimage/TermAI.AppDir"
+    local out="$DIST/TermAI-$VERSION-x86_64.AppImage"
+    rm -rf "$appdir"
+    mkdir -p "$appdir/usr/bin" "$appdir/usr/share/icons" "$DIST"
+    install -m 755 "target/release/termai" "$appdir/usr/bin/termai"
+    cp -R "$ICONS" "$appdir/usr/share/icons/hicolor"
+    find "$appdir/usr/share/icons" -type d -exec chmod 755 {} +
+    find "$appdir/usr/share/icons" -type f -exec chmod 644 {} +
+    install -m 644 "packaging/linux/termai.desktop" "$appdir/termai.desktop"
+    install -m 644 "$ICONS/256x256/apps/termai.png" "$appdir/termai.png"
+    ln -s "termai.png" "$appdir/.DirIcon"
+    ln -s "usr/bin/termai" "$appdir/AppRun"
+
+    local tool
+    tool="$(appimagetool)"
+    # --appimage-extract-and-run: the tool itself then doesn't need FUSE.
+    ARCH=x86_64 "$tool" --appimage-extract-and-run "$appdir" "$out"
+    echo "Wrote $out"
+}
+
+case "$TARGET" in
+    tar) package_tar ;;
+    deb) package_deb ;;
+    appimage) package_appimage ;;
+    all)
+        package_tar
+        package_deb
+        package_appimage
+        ;;
+esac
