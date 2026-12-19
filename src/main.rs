@@ -18,6 +18,7 @@ mod cred_app;
 mod cred_ui;
 mod credentials;
 mod danger;
+mod editor;
 mod focus;
 mod fonts;
 mod glass;
@@ -28,6 +29,7 @@ mod shell_integration;
 #[cfg(test)]
 mod ssh_test;
 mod sftp;
+mod sftp_ops;
 mod style;
 mod term;
 mod termview;
@@ -42,7 +44,7 @@ use eframe::egui;
 pub struct Options {
     pub screenshot: Option<std::path::PathBuf>,
     /// Starts on a demo screen with sample data (also used for screenshots):
-    /// "hosts", "session", "settings", "sftp".
+    /// "hosts", "session", "settings", "sftp", "sftp-editor", "sftp-review".
     pub demo: Option<String>,
     /// Developer check of the built-in agent: `--agent-test "<goal>" --agent-log <file>`
     /// opens a local shell, gives the agent the goal (permission "safe", settings not

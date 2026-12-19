@@ -366,6 +366,15 @@ pub enum AiPurpose {
     Models,
 }
 
+/// Where Reconnect ▾ carries a thread on instead of its host's saved address.
+pub enum ReconnectTo {
+    /// Another address for the thread's host (`port` None: the host's own), saved to
+    /// the host or used just this once.
+    Address { address: String, port: Option<u16>, save: bool },
+    /// Another saved host (its id).
+    Host(String),
+}
+
 pub struct PasswordPrompt {
     pub host: Host,
     pub password: String,
@@ -637,14 +646,15 @@ impl App {
                 app.page = Page::History;
             }
             // The sample session saved as a thread two hours ago, shown paused from the
-            // sidebar (`paused`) or resumed in a new session (`resumed`).
-            Some(d @ ("resumed" | "paused")) => {
+            // sidebar (`paused`, `paused-reconnect` with Reconnect ▾ open) or resumed in a
+            // new session (`resumed`).
+            Some(d @ ("resumed" | "paused" | "paused-reconnect")) => {
                 app.threads.list = crate::threads::demo_list(&app.vault);
                 app.open_demo_session(&cc.egui_ctx);
                 if let Some(old) = app.sessions.pop() {
                     let mut t = crate::threads::snapshot(&old, "demo", vault::now_secs() - 7500);
                     t.meta.updated = vault::now_secs() - 7200;
-                    if d == "paused" {
+                    if d != "resumed" {
                         t.meta.id = app.threads.list[1].id.clone();
                         app.threads.list[1].title = t.meta.title.clone();
                         let id = app.new_id();
@@ -654,6 +664,9 @@ impl App {
                         app.sessions.push(s);
                         app.active = Active::Session(id);
                         app.restore_thread(id, t, false, &cc.egui_ctx);
+                        if d == "paused-reconnect" {
+                            egui::Popup::open_id(&cc.egui_ctx, egui::Id::unique(("reconnect_menu", id)));
+                        }
                         return app;
                     }
                     let id = app.new_id();
@@ -672,7 +685,9 @@ impl App {
                 }
             }
             // Agent B: SFTP tab with sample data; Settings opened on a given section.
-            Some("sftp") => app.open_demo_sftp(),
+            Some("sftp") => app.open_demo_sftp(false, false),
+            Some("sftp-editor") => app.open_demo_sftp(true, false),
+            Some("sftp-review") => app.open_demo_sftp(true, true),
             // The Files page's host picker.
             Some("sftp-home") => app.active = Active::SftpHome,
             // Appearance with the interface font picker open (system fonts drawn in their own face).
@@ -1114,13 +1129,42 @@ impl App {
 
     /// A new connection (or local shell) in place of this session, carrying on its thread.
     pub fn reconnect(&mut self, id: u64, ctx: &egui::Context) {
+        self.reconnect_on(id, None, ctx);
+    }
+
+    /// Reconnect ▾: carries this SSH thread on somewhere else than its host's saved
+    /// address (a VM that came back with another IP), or on another saved host.
+    pub fn reconnect_to(&mut self, id: u64, to: ReconnectTo, ctx: &egui::Context) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == id) else { return };
+        let host = match to {
+            ReconnectTo::Host(hid) => self.vault.hosts.iter().find(|h| h.id == hid).cloned(),
+            ReconnectTo::Address { address, port, save } => {
+                let Some(h) = s.host_id.as_ref().and_then(|hid| self.vault.hosts.iter_mut().find(|h| &h.id == hid)) else { return };
+                if save {
+                    h.address = address;
+                    h.port = port.unwrap_or(h.port);
+                    let h = h.clone();
+                    self.mark_dirty(ctx);
+                    Some(h)
+                } else {
+                    Some(Host { address, port: port.unwrap_or(h.port), ..h.clone() })
+                }
+            }
+        };
+        if let Some(h) = host {
+            self.reconnect_on(id, Some(h), ctx);
+        }
+    }
+
+    /// Reconnects to `to`, else to the session's own host (or a new local shell).
+    fn reconnect_on(&mut self, id: u64, to: Option<Host>, ctx: &egui::Context) {
         let Some(s) = self.sessions.iter().find(|s| s.id == id) else { return };
         if s.paused.is_some() {
-            self.wake_thread(id, None, ctx);
+            self.wake_thread(id, None, to, ctx);
             return;
         }
-        let local = s.is_local;
-        let host = s.host_id.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h).cloned());
+        let local = s.is_local && to.is_none();
+        let host = to.or_else(|| s.host_id.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h).cloned()));
         if !local && host.is_none() {
             return;
         }
@@ -1160,7 +1204,7 @@ impl App {
     pub fn run_command(&mut self, id: u64, cmd: &str) {
         if self.sessions.iter().any(|s| s.id == id && s.paused.is_some()) {
             let ctx = self.ctx.clone();
-            self.wake_thread(id, Some(crate::threads::Queued::Command(cmd.trim_end().to_string())), &ctx);
+            self.wake_thread(id, Some(crate::threads::Queued::Command(cmd.trim_end().to_string())), None, &ctx);
             return;
         }
         let mut b = cmd.trim_end().as_bytes().to_vec();
@@ -1322,7 +1366,7 @@ impl App {
         }
         // A paused thread: reconnect, then send it.
         if s.paused.is_some() {
-            self.wake_thread(sid, Some(crate::threads::Queued::Prompt(text)), ctx);
+            self.wake_thread(sid, Some(crate::threads::Queued::Prompt(text)), None, ctx);
             return;
         }
         let acp_engine = s.agent_mode && engine != "builtin";
@@ -3520,7 +3564,7 @@ impl App {
     pub fn start_acp_now(&mut self, sid: u64, ctx: &egui::Context) {
         // A paused thread: the agent starts in the reconnected session.
         if self.sessions.iter().any(|s| s.id == sid && s.paused.is_some()) {
-            self.wake_thread(sid, None, ctx);
+            self.wake_thread(sid, None, None, ctx);
             return;
         }
         let engine = self.vault.settings.ai.agent_engine.clone();

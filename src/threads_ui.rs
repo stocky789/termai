@@ -956,7 +956,7 @@ impl App {
 }
 
 /// Under a paused thread's header: where it was, and Reconnect.
-pub(crate) fn paused_banner(ui: &mut egui::Ui, s: &Session, acts: &mut Vec<Act>) {
+pub(crate) fn paused_banner(ui: &mut egui::Ui, s: &Session, choices: Option<&ReconnectChoices>, acts: &mut Vec<Act>) {
     let when = s.paused.as_ref().map(|t| crate::pages::ago(crate::vault::now_secs().saturating_sub(t.meta.updated))).unwrap_or_default();
     let place = if s.is_local { "this computer".to_string() } else { s.title.clone() };
     egui::Panel::top(("paused_banner", s.id)).frame(egui::Frame::new().fill(style::bg_base()).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 })).show(ui, |ui| {
@@ -972,11 +972,152 @@ pub(crate) fn paused_banner(ui: &mut egui::Ui, s: &Session, acts: &mut Vec<Act>)
                     ui.add(egui::Label::new(RichText::new(format!("The conversation is all here. {more}; sending a message or a command reconnects and carries on.")).size(style::TS_SMALL).color(style::TEXT_TERTIARY)).wrap());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if btn(Kind::Primary, "Reconnect").icon(Icon::Refresh).ui(ui).clicked() {
-                        acts.push(Act::Reconnect);
-                    }
+                    reconnect_button(ui, s.id, false, choices, |to| acts.push(to.map_or(Act::Reconnect, Act::ReconnectTo)));
                 });
             });
         });
     });
+}
+
+/// What Reconnect ▾ offers an SSH thread: its host's address to change, and the other
+/// saved hosts to carry it on instead.
+pub(crate) struct ReconnectChoices {
+    /// The host's address as it is typed in the field ("10.0.0.194", "web:2222"); None
+    /// when the host is gone from the vault.
+    address: Option<String>,
+    /// The other hosts: id, title, user@address.
+    others: Vec<(String, String, String)>,
+}
+
+impl ReconnectChoices {
+    /// None when there is nowhere else to go.
+    pub(crate) fn new(hosts: &[crate::vault::Host], current: Option<&str>) -> Option<Self> {
+        let address = current.and_then(|id| hosts.iter().find(|h| h.id == id)).map(|h| {
+            let a = h.address.trim();
+            match h.port {
+                22 => a.to_string(),
+                p if a.contains(':') => format!("[{a}]:{p}"),
+                p => format!("{a}:{p}"),
+            }
+        });
+        let others: Vec<_> = hosts.iter().filter(|h| Some(h.id.as_str()) != current).map(|h| (h.id.clone(), h.title(), h.target())).collect();
+        (address.is_some() || !others.is_empty()).then_some(ReconnectChoices { address, others })
+    }
+}
+
+/// "host", "host:port", "[v6]:port" or a bare IPv6 address → (address, port).
+fn parse_address(text: &str) -> Option<(String, Option<u16>)> {
+    let t = text.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        let (a, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?.parse::<u16>().ok().filter(|&p| p != 0)?),
+        };
+        return (!a.is_empty()).then(|| (a.to_string(), port));
+    }
+    match t.split_once(':') {
+        // Two colons or more: a bare IPv6 address.
+        Some((_, rest)) if rest.contains(':') => Some((t.to_string(), None)),
+        Some((a, p)) if !a.is_empty() => Some((a.to_string(), Some(p.parse::<u16>().ok().filter(|&p| p != 0)?))),
+        Some(_) => None,
+        None => Some((t.to_string(), None)),
+    }
+}
+
+/// Reconnect, with a ▾ beside it when there are `choices`: carry the thread on at a new
+/// address (a VM that came back with another IP) or on another saved host.
+/// `pick(None)` is a plain reconnect.
+pub(crate) fn reconnect_button(ui: &mut egui::Ui, sid: u64, small: bool, choices: Option<&ReconnectChoices>, mut pick: impl FnMut(Option<crate::app::ReconnectTo>)) {
+    use crate::app::ReconnectTo;
+    let mut b = btn(Kind::Primary, "Reconnect").icon(Icon::Refresh);
+    if small {
+        b = b.small();
+    }
+    let Some(c) = choices else {
+        if b.ui(ui).clicked() {
+            pick(None);
+        }
+        return;
+    };
+    let (main, chev) = style::split_btn(ui, egui::Id::unique(("reconnect", sid)), b, "Reconnect at another address, or on another host");
+    if main.clicked() {
+        pick(None);
+    }
+    let pid = egui::Id::unique(("reconnect_menu", sid));
+    // The address being typed and the Save switch, while the menu is open.
+    let state_id = pid.with("state");
+    if !egui::Popup::is_id_open(ui.ctx(), pid) {
+        ui.data_mut(|d| d.remove::<(String, bool)>(state_id));
+    }
+    egui::Popup::menu(&chev)
+        .id(pid)
+        .frame(style::menu_frame())
+        .gap(4.0)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(300.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(addr) = &c.address {
+                let stored = ui.data(|d| d.get_temp::<(String, bool)>(state_id));
+                let first = stored.is_none();
+                let (mut text, mut save) = stored.unwrap_or_else(|| (addr.clone(), true));
+                style::menu_header(ui, "Connect at another address");
+                egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 6 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = style::SP_8;
+                    let mut out = style::field_mono(&mut text, "10.0.0.12 or host:2222").desired_width(f32::INFINITY).show(ui);
+                    if first {
+                        // Opened with the old address selected: typing replaces it.
+                        out.response.request_focus();
+                        out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+                        out.state.store(ui.ctx(), out.response.id);
+                    }
+                    let enter = out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    style::toggle(ui, &mut save, "Save as this host's address");
+                    let parsed = parse_address(&text);
+                    let go = btn(Kind::Primary, "Connect").enabled(parsed.is_some()).ui(ui).clicked() || enter;
+                    if let (true, Some((address, port))) = (go, parsed) {
+                        pick(Some(ReconnectTo::Address { address, port, save }));
+                        ui.close();
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(state_id, (text, save)));
+            }
+            if !c.others.is_empty() {
+                if c.address.is_some() {
+                    style::menu_separator(ui);
+                }
+                style::menu_header(ui, "Or move the thread to another host");
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for (id, title, target) in &c.others {
+                        if style::menu_item(ui, Some(Icon::Server), title, target, false).clicked() {
+                            pick(Some(ReconnectTo::Host(id.clone())));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_address;
+
+    #[test]
+    fn parses_reconnect_addresses() {
+        let p = |s: &str| parse_address(s);
+        assert_eq!(p(" 192.168.1.192 "), Some(("192.168.1.192".into(), None)));
+        assert_eq!(p("vm.lan:2222"), Some(("vm.lan".into(), Some(2222))));
+        assert_eq!(p("fe80::1"), Some(("fe80::1".into(), None)));
+        assert_eq!(p("[fe80::1]:2200"), Some(("fe80::1".into(), Some(2200))));
+        assert_eq!(p("[fe80::1]"), Some(("fe80::1".into(), None)));
+        for bad in ["", "  ", "a b", "host:", "host:0", "host:99999", ":22", "[]:22", "[::1]x"] {
+            assert_eq!(p(bad), None, "{bad:?}");
+        }
+    }
 }

@@ -70,6 +70,8 @@ pub enum TAct {
     Copied,
     Sftp,
     Reconnect,
+    /// Reconnect ▾: at another address or on another host.
+    ReconnectTo(crate::app::ReconnectTo),
     Close,
     NewSnippet,
     NewTab,
@@ -111,6 +113,8 @@ pub struct TermEnv<'a> {
     pub shell: crate::cmdspec::Shell,
     /// The host's custom icon file (host_icons.rs), shown in the header.
     pub host_icon: Option<String>,
+    /// Reconnect ▾ (an SSH thread that is closed or paused).
+    pub reconnect: Option<crate::threads_ui::ReconnectChoices>,
 }
 
 impl<'a> TermEnv<'a> {
@@ -134,6 +138,9 @@ impl<'a> TermEnv<'a> {
             descriptions: st.complete_descriptions,
             shell,
             host_icon: sess.and_then(|s| s.host_id.as_deref()).and_then(|hid| app.vault.hosts.iter().find(|h| h.id == hid)).and_then(|h| h.icon.clone()),
+            reconnect: sess
+                .filter(|s| !s.is_local && (s.paused.is_some() || matches!(s.status, Status::Closed(_))))
+                .and_then(|s| crate::threads_ui::ReconnectChoices::new(&app.vault.hosts, s.host_id.as_deref())),
         }
     }
 }
@@ -195,9 +202,7 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, acts: &mut Vec
                     if s.status == Status::Paused {
                         // Reconnect is in the paused banner under the header.
                     } else if matches!(s.status, Status::Closed(_)) {
-                        if btn(Kind::Primary, "Reconnect").icon(Icon::Refresh).small().ui(ui).clicked() {
-                            acts.push(TAct::Reconnect);
-                        }
+                        crate::threads_ui::reconnect_button(ui, s.id, true, env.reconnect.as_ref(), |to| acts.push(to.map_or(TAct::Reconnect, TAct::ReconnectTo)));
                     } else if connecting {
                         // While connecting only cancelling makes sense (CN-1/CO-3).
                         if btn(Kind::Ghost, "Cancel").icon(Icon::Close).small().tip("Stop connecting and close this tab (Ctrl+Shift+W)").ui(ui).clicked() {
@@ -1266,6 +1271,7 @@ impl App {
                 TAct::Copied => self.toast(ctx, "Copied to the clipboard"),
                 TAct::Sftp => self.open_sftp(id, ctx),
                 TAct::Reconnect => self.reconnect(id, ctx),
+                TAct::ReconnectTo(to) => self.reconnect_to(id, to, ctx),
                 TAct::Close => self.close_session(id),
                 TAct::NewSnippet => {
                     self.active = crate::app::Active::Vault;
@@ -1585,6 +1591,7 @@ mod tests {
                         descriptions: true,
                         shell: crate::cmdspec::Shell::Posix,
                         host_icon: None,
+                        reconnect: None,
                     };
                     ui.add_space(500.0);
                     let (mut a, mut b) = (Vec::new(), Vec::new());

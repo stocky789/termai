@@ -862,7 +862,7 @@ impl App {
             return;
         }
         if let Some(sid) = self.shown_session(id) {
-            self.wake_thread(sid, None, ctx);
+            self.wake_thread(sid, None, None, ctx);
             return;
         }
         match self.threads.load(id) {
@@ -892,11 +892,12 @@ impl App {
     }
 
     /// Carries on a paused thread: a new connection (or local shell) with the thread
-    /// in it, then `then` once it is connected.
-    pub fn wake_thread(&mut self, sid: u64, then: Option<Queued>, ctx: &egui::Context) {
+    /// in it, then `then` once it is connected. `to`: the host to connect to instead
+    /// of the thread's own (Reconnect ▾).
+    pub fn wake_thread(&mut self, sid: u64, then: Option<Queued>, to: Option<crate::vault::Host>, ctx: &egui::Context) {
         let Some(pos) = self.sessions.iter().position(|s| s.id == sid && s.paused.is_some()) else { return };
         let s = &self.sessions[pos];
-        if !s.is_local && !s.host_id.as_ref().is_some_and(|h| self.vault.hosts.iter().any(|x| &x.id == h)) {
+        if to.is_none() && !s.is_local && !s.host_id.as_ref().is_some_and(|h| self.vault.hosts.iter().any(|x| &x.id == h)) {
             let host = s.title.clone();
             self.toast_error(ctx, format!("{host} isn't in your vault any more, so this thread can't reconnect. Its conversation can still be copied from History."));
             return;
@@ -910,7 +911,10 @@ impl App {
             t.meta.named = true;
         }
         t.then = then;
-        self.open_thread(*t, ctx);
+        match to {
+            Some(h) => self.connect_host_with(h, Some(t), ctx),
+            None => self.open_thread(*t, ctx),
+        }
     }
 
     /// Paused threads nobody is looking at any more are dropped (they are on disk).
