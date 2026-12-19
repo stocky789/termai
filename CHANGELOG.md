@@ -5,9 +5,10 @@ All notable changes to **TermAI** are recorded here in clear, non-technical lang
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Release tags use a `v` prefix (for example `v1.0.0`). Release sections use the same four buckets throughout: **Major Feature**, **Minor Feature**, **Bug Fixes**, and **Miscellaneous**.
 
 > **How releases work:** The newest numbered heading below is the current version, and it must
-> match the version in `Cargo.toml`. When a commit reaches `main` with a numbered heading that has
-> no tag yet, the release workflow builds it, tags it `vX.Y.Z` and publishes it with that section
-> as the release notes. Entries under `[Unreleased]` never change a release.
+> match the version in `Cargo.toml`. Every commit that reaches `main` is built and published as
+> that version, tagged `vX.Y.Z`, with that section as the release notes. If the version is already
+> released, its tag, files and notes are replaced with the new build. Entries under `[Unreleased]`
+> never appear in release notes.
 
 ## [Unreleased]
 
