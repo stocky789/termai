@@ -100,6 +100,8 @@ pub struct SessionContext {
     pub screen: String,
     /// The person's permission setting ("full" = run anything without asking).
     pub autonomy: String,
+    /// The agent gets the thread tools (crosstalk.rs).
+    pub threads: bool,
 }
 
 /// Told to the AI when the person chose Full auto: no confirmations, no interactive prompts.
@@ -122,8 +124,8 @@ How to work:
 - Use ask_user only when you truly need something only the person knows (a choice between options with real trade-offs, a name or address). Then stop and wait for their answer. Never use it for passwords or other secrets.
 
 Credentials (passwords, passphrases, usernames, tokens, 2FA codes):
-- Just run the command that needs them (plain `sudo …`, `git push`, `ssh`, `mysql -p`, `docker login -u NAME --password-stdin`). When it waits at a prompt, call ask_secret (kind, a label such as \"sudo password for deploy\", and a target such as \"deploy@web-01\"): TermAI shows the person a secure field and types what they enter straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\"; then call wait to see how the command went.
-- For logins with several prompts, call request_credentials first (one card, e.g. username + token), then send_secret with each handle when its prompt appears (submit \"eof\" for --password-stdin).
+- Just run the command that needs them (plain `sudo …`, `git push`, `ssh`, `mysql -p`, `docker login -u NAME`), never with --password-stdin or other ways of reading a secret that show typing. When it waits at its password prompt, call ask_secret (kind, a label such as \"sudo password for deploy\", and a target such as \"deploy@web-01\"): TermAI shows the person a secure field and types what they enter straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\"; then call wait to see how the command went.
+- For logins with several prompts, call request_credentials first (one card, e.g. username + token), then send_secret with each handle when its prompt appears. TermAI types only at a password prompt it can see; otherwise you get an error and nothing is typed.
 - NEVER ask the person to type or paste a secret into the chat, never send one with send_input, and never put one on a command line, in an environment variable or in a file: no `sudo -S`, no `echo … |`, no --password=…, no -p<password>. If they decline, pick another way or stop.
 - If TermAI already shows its secure prompt for a waiting command (you are told the person is entering credentials), don't type into the command; wait.
 
@@ -182,7 +184,8 @@ fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool) -> String {
         format!("\n\nRecent terminal output (most recent last):\n```\n{}\n```", ctx.screen.trim_end())
     };
     let full = if ctx.autonomy == "full" && matches!(mode, Mode::Agent | Mode::Chat) { format!("\n\n{FULL_AUTO_RULES}") } else { String::new() };
-    format!("{place}\n\n{rules}{permissions}{full}{screen}")
+    let threads = if mode == Mode::Agent && tools && ctx.threads { format!("\n\n{}", crate::crosstalk::rules("")) } else { String::new() };
+    format!("{place}\n\n{rules}{permissions}{threads}{full}{screen}")
 }
 
 /// The agent's tools, in OpenAI function-calling form.
@@ -221,7 +224,7 @@ pub fn agent_tools() -> Value {
                 "kind": {"type": "string", "enum": ["password", "passphrase", "username", "otp", "token", "other"], "description": "What the prompt asks for (default password)."},
                 "label": {"type": "string", "description": "Shown to the person, e.g. \"sudo password for deploy on web-01\"."},
                 "target": {"type": "string", "description": "What it is for, e.g. \"deploy@web-01\", \"https://github.com\", \"~/.ssh/id_ed25519\" (lets TermAI offer a saved value)."},
-                "submit": {"type": "string", "enum": ["enter", "none", "eof"], "description": "After the value: enter (default), none, or eof (Ctrl+D, for --password-stdin)."}
+                "submit": {"type": "string", "enum": ["enter", "none", "eof"], "description": "After the value: enter (default), none, or eof (Ctrl+D)."}
             }, "required": ["label"]})
         ),
         f(
@@ -239,7 +242,7 @@ pub fn agent_tools() -> Value {
         ),
         f(
             "send_secret",
-            "Type a secret collected with request_credentials (by its handle) into the running command, e.g. at its password prompt, or with submit eof for --password-stdin. You never see the value. Returns {\"status\":\"sent\"} or an error (unknown or expired handle, nothing running). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
+            "Type a secret collected with request_credentials (by its handle) into the running command, at its password prompt. You never see the value. Returns {\"status\":\"sent\"} or an error (unknown or expired handle, nothing running, no password prompt showing). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
             json!({"type": "object", "properties": {
                 "handle": {"type": "string", "description": "A handle from request_credentials."},
                 "submit": {"type": "string", "enum": ["enter", "none", "eof"], "description": "After the value: enter (default), none, or eof (Ctrl+D)."}
@@ -279,6 +282,15 @@ pub fn agent_tools() -> Value {
             }, "required": ["path", "content"]})
         )
     ])
+}
+
+/// [`agent_tools`], with the thread tools (crosstalk.rs) when they are on.
+pub fn agent_tools_with(threads: bool) -> Value {
+    let mut list = agent_tools().as_array().cloned().unwrap_or_default();
+    if threads {
+        list.extend(crate::crosstalk::builtin_tools());
+    }
+    Value::Array(list)
 }
 
 /// Reads actions from a text reply (for services without tool calling).
@@ -665,7 +677,7 @@ fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra]) 
     }
     let mut body = json!({"model": s.openai_model, "messages": messages});
     if tools {
-        body["tools"] = agent_tools();
+        body["tools"] = agent_tools_with(s.cross_threads);
         body["parallel_tool_calls"] = json!(false);
     }
     let effort = if extras.contains(&Extra::Effort) { effort_for_openai(&s.effort) } else { None };
@@ -993,7 +1005,7 @@ mod tests {
         let mut s = AiSettings::default();
         s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
         s.openai_model = "test-model".into();
-        let ctx = SessionContext { host: "web-01".into(), os_hint: "ubuntu".into(), shell: "SSH".into(), screen: "$ ls".into(), autonomy: "ask".into() };
+        let ctx = SessionContext { host: "web-01".into(), os_hint: "ubuntu".into(), shell: "SSH".into(), screen: "$ ls".into(), autonomy: "ask".into(), threads: false };
         let r = call(&s, Mode::Command, &ctx, &[Msg::user("disk space")]).unwrap();
         assert_eq!(clean_command(&r.text), "df -h");
         let req = server.join().unwrap();
@@ -1049,7 +1061,7 @@ mod tests {
         s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
         s.effort = "high".into();
         s.fast_mode = true;
-        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into() };
+        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into(), threads: false };
         let a = call(&s, Mode::Chat, &ctx, &[Msg::user("hi")]).unwrap();
         let seen = server.join().unwrap();
         assert!(seen[0].contains("\"reasoning_effort\":\"high\"") && seen[0].contains("\"service_tier\":\"priority\""), "{}", seen[0]);
@@ -1069,7 +1081,7 @@ mod tests {
             Ok(m) => println!("models ({}): {}", m.len(), m.iter().take(40).cloned().collect::<Vec<_>>().join(", ")),
             Err(e) => println!("models: {e}"),
         }
-        let ctx = SessionContext { host: "probe".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into() };
+        let ctx = SessionContext { host: "probe".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "ask".into(), threads: false };
         for (effort, fast) in [("auto", false), ("high", false), ("max", false), ("auto", true)] {
             s.effort = effort.into();
             s.fast_mode = fast;
@@ -1112,7 +1124,7 @@ mod tests {
 
     #[test]
     fn full_auto_tells_the_ai_not_to_ask() {
-        let mut ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into() };
+        let mut ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into(), threads: false };
         let p = system_prompt(Mode::Agent, &ctx, true);
         assert!(p.contains("FULL AUTO") && !p.contains("Avoid destructive"), "{p}");
         ctx.autonomy = "ask".into();
@@ -1155,7 +1167,7 @@ mod tests {
         });
         let mut s = AiSettings::default();
         s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
-        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into() };
+        let ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into(), threads: false };
         let first = ToolCall { id: "call_1".into(), name: "run_command".into(), args: json!({"command": "apt-get upgrade -y", "wait_seconds": 60}) };
         let hist = vec![
             Msg::user("upgrade the server"),
@@ -1167,7 +1179,8 @@ mod tests {
         assert_eq!(a.calls[0].name, "wait");
         assert_eq!(a.calls[0].num("seconds"), Some(120.0));
         let body: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
-        assert_eq!(body["tools"].as_array().map(|t| t.len()), Some(10));
+        // The ten of this session and the twelve that reach other threads.
+        assert_eq!(body["tools"].as_array().map(|t| t.len()), Some(22));
         let m = body["messages"].as_array().unwrap();
         assert_eq!(m[2]["tool_calls"][0]["function"]["name"], "run_command");
         assert_eq!(m[3]["role"], "tool");

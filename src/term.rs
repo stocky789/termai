@@ -1960,6 +1960,10 @@ impl Terminal {
         if let Some(card) = cards.iter().find(|c| selected == Some(self.blocks[c.0].id)).map(|c| c.1) {
             painter.rect_stroke(card, 0.0, egui::Stroke::new(1.0, st::ACCENT_FG), egui::StrokeKind::Inside);
         }
+        // What another thread's agent runs here: marching dots around its block.
+        if let Some(card) = cards.iter().find(|c| o.remote_block.is_some() && o.remote_block == Some(self.blocks[c.0].id)).map(|c| c.1) {
+            crate::chrome::ants(&painter, card.shrink2(Vec2::new(5.0, 2.5)), 8.0, st::AI_FG, Some(o.now));
+        }
 
         let screen = self.parser.screen();
         let hidden = hidden_cells(&cells);
@@ -2476,6 +2480,8 @@ pub struct ViewOpts<'a> {
     pub attention: Option<&'a str>,
     /// AI mode: blocks offer Explain / Fix / Ask AI. Off in Shell mode (no AI there).
     pub ai: bool,
+    /// The block another thread's agent is running (dotted border; crosstalk.rs).
+    pub remote_block: Option<u64>,
 }
 
 /// What a block's buttons asked for.
@@ -3523,7 +3529,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
-                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true };
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
                     last = t.show(ui, egui::Id::unique("t"), rect, &o);
                     for (k, r) in &last.cards {
                         ui.interact(r.intersect(last.clip.unwrap()), egui::Id::unique(("card", *k)), Sense::click_and_drag());
@@ -3546,7 +3552,7 @@ mod tests {
             let mut res = None;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0))), time: Some(time), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
-                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true };
+                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
                 res = t.show(ui, egui::Id::unique("t"), Rect::from_min_size(egui::pos2(0.0, 0.0), size), &o).resized;
             });
             out.textures_delta.clear();

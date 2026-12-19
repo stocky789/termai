@@ -33,6 +33,8 @@ enum Mark {
     Dot(Color32),
     /// Saved, not connected.
     Paused,
+    /// Another thread's agent is working here (orbiting dots).
+    Remote,
 }
 
 /// What the sidebar was asked to do this frame.
@@ -105,6 +107,7 @@ fn live_row(s: &Session, active: Active) -> Row {
     let waiting = crate::ai_bar::pending_approval(s).is_some();
     let (mark, state) = match &s.status {
         _ if waiting => (Mark::Attention, "Waiting for you".to_string()),
+        _ if s.remote.is_some() => (Mark::Remote, s.remote.as_ref().map(|r| format!("{} is working here, from “{}”", r.peer.agent, r.peer.thread)).unwrap_or_default()),
         _ if busy => (Mark::Busy, "AI working".to_string()),
         Status::Connected => (Mark::Dot(style::SUCCESS), if s.is_local { "Local shell".to_string() } else { "Connected".to_string() }),
         Status::Connecting(_) => (Mark::Dot(style::WARNING), "Connecting…".to_string()),
@@ -153,6 +156,12 @@ fn paint_mark(p: &egui::Painter, c: egui::Pos2, mark: Mark, now: f64) {
         }
         Mark::Paused => {
             p.circle_stroke(c, 3.2, egui::Stroke::new(1.2, style::TEXT_TERTIARY));
+        }
+        Mark::Remote => {
+            for k in 0..3 {
+                let a = (now * 2.6) as f32 + k as f32 * std::f32::consts::TAU / 3.0;
+                p.circle_filled(c + vec2(a.cos(), a.sin()) * 4.2, 1.35, style::AI_FG.gamma_multiply(1.0 - 0.28 * k as f32));
+            }
         }
     }
 }
@@ -203,7 +212,7 @@ fn thread_row(ui: &mut egui::Ui, r: &Row, closable: bool, reserve: f32, now: f64
             p.text(pos2(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, style::elide(ui, &r.sub, sf.clone(), w), sf, style::TEXT_TERTIARY);
         }
     }
-    if matches!(r.mark, Mark::Busy) {
+    if matches!(r.mark, Mark::Busy | Mark::Remote) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
     let mut closed = false;

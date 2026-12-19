@@ -576,6 +576,8 @@ struct ItemCx<'a> {
     link_down: bool,
     /// The step's note was already shown (above its group row).
     hide_note: bool,
+    /// A coding agent's tool calls that went to another thread (by tool call id).
+    cross: Option<&'a std::collections::HashMap<String, crate::crosstalk::Peer>>,
 }
 
 /// Index of the ACP permission that still waits for an answer, if any.
@@ -586,7 +588,7 @@ pub(crate) fn pending_permission(s: &Session) -> Option<usize> {
 fn is_row_item(item: &crate::app::ChatItem) -> bool {
     match &item.kind {
         ItemKind::Step(st) => !matches!(st.state, crate::app::StepState::Approval | crate::app::StepState::Asked),
-        ItemKind::Tool { .. } | ItemKind::Command { .. } => true,
+        ItemKind::Tool { .. } | ItemKind::Command { .. } | ItemKind::Remote(_) => true,
         _ => false,
     }
 }
@@ -601,6 +603,7 @@ fn finished_row(item: &crate::app::ChatItem, acp: Option<&crate::acp::AcpClient>
             Some(j) => j.exit.lock().unwrap().is_some(),
             None => true,
         },
+        ItemKind::Remote(r) => r.state != crate::crosstalk::RState::Working,
         _ => false,
     }
 }
@@ -655,7 +658,7 @@ fn group_summary(chat: &[crate::app::ChatItem], items: &[usize]) -> (String, Str
         match &chat[i].kind {
             ItemKind::Step(st) => {
                 match st.call.name.as_str() {
-                    "run_command" => cmds += 1,
+                    "run_command" | "run_in_thread" | "run_in_threads" => cmds += 1,
                     "read_file" => read += 1,
                     "edit_file" | "write_file" => changed += 1,
                     _ => other += 1,
@@ -677,6 +680,16 @@ fn group_summary(chat: &[crate::app::ChatItem], items: &[usize]) -> (String, Str
                 }
             }
             ItemKind::Command { .. } => cmds += 1,
+            ItemKind::Remote(r) => {
+                match r.what {
+                    crate::crosstalk::What::Run => cmds += 1,
+                    _ => other += 1,
+                }
+                if r.state == crate::crosstalk::RState::Failed {
+                    failed += 1;
+                }
+                secs += r.secs;
+            }
             _ => other += 1,
         }
     }
@@ -735,6 +748,9 @@ pub(crate) fn timeline_shows(s: &Session, item: &crate::app::ChatItem) -> Shows 
         ItemKind::Step(st) if st.call.name == "run_command" && st.state != crate::app::StepState::Approval => item.block.and_then(|b| shell(b, note)),
         ItemKind::Tool { terminal: Some(t), tool, .. } if tool == "execute" => s.acp_shell_blocks.get(t).and_then(|b| shell(*b, false)),
         ItemKind::Command { terminal, .. } => s.acp_shell_blocks.get(terminal).and_then(|b| shell(*b, false)),
+        // Another thread's command: its card's header stands over the block while it
+        // runs; a block that scrolled away leaves the row with what it printed.
+        ItemKind::Remote(_) => item.block.and_then(|b| s.term.blocks.iter().find(|x| x.id == b && x.output.is_some())).map(|x| if x.finished { Shows::Block(x.id) } else { Shows::NoteOnly }),
         _ => None,
     };
     found.unwrap_or(Shows::Yes)
@@ -779,6 +795,7 @@ pub(crate) fn card_items(ui: &mut egui::Ui, s: &Session, items: &[crate::app::Ch
         link_up,
         link_down,
         hide_note,
+        cross: live.then_some(&s.cross_calls),
     };
     if let Some(h) = header {
         turn_header(ui, h);
@@ -793,6 +810,7 @@ pub(crate) fn card_items(ui: &mut egui::Ui, s: &Session, items: &[crate::app::Ch
                 let item = &items[*i];
                 match timeline_shows(s, item) {
                     Shows::No => {}
+                    Shows::NoteOnly if item.text.trim().is_empty() => {}
                     Shows::NoteOnly => step_note(ui, &item.text),
                     Shows::Block(b) => {
                         if !item.text.trim().is_empty() {
@@ -827,6 +845,7 @@ pub(crate) fn card_items(ui: &mut egui::Ui, s: &Session, items: &[crate::app::Ch
                     link_up,
                     link_down,
                     reveal: None,
+                    tag: None,
                 };
                 if step_line(ui, ("group", g[0]), &row, "", acts) {
                     for (n, &i) in g.iter().enumerate() {
@@ -931,7 +950,11 @@ fn chat_item(ui: &mut egui::Ui, item: &crate::app::ChatItem, cx: &ItemCx, acts: 
             ui.add_space(style::SP_8);
             return;
         }
-        ItemKind::Tool { tool, status, detail, terminal, .. } => {
+        ItemKind::Remote(r) => {
+            remote_item(ui, r, cx, acts);
+            return;
+        }
+        ItemKind::Tool { id, tool, status, detail, terminal } => {
             // AG-7: the same compact, expandable row as built-in steps.
             let st = match status.as_str() {
                 "completed" => RowStatus::Done,
@@ -947,7 +970,7 @@ fn chat_item(ui: &mut egui::Ui, item: &crate::app::ChatItem, cx: &ItemCx, acts: 
             // A long command chain as its title: the first command and "+N more".
             let (text, more) = if tool == "execute" { command_summary(&item.text) } else { (item.text.clone(), 0) };
             let has_body = terminal.is_some() || !detail.trim().is_empty() || more > 0;
-            let row = StepRow { status: st, verb: "", prefix: Some(tool_icon(tool)), text, suffix: more_suffix(more), mono: false, meta: meta.to_string(), meta_tone: if st == RowStatus::Failed { Tone::Danger } else { Tone::Neutral }, expandable: has_body, link_up: cx.link_up, link_down: cx.link_down, reveal: None };
+            let row = StepRow { status: st, verb: "", prefix: Some(tool_icon(tool)), text, suffix: more_suffix(more), mono: false, meta: meta.to_string(), meta_tone: if st == RowStatus::Failed { Tone::Danger } else { Tone::Neutral }, expandable: has_body, link_up: cx.link_up, link_down: cx.link_down, reveal: None, tag: cx.cross.and_then(|m| m.get(id)).and_then(thread_tag) };
             if step_line(ui, ("tool", i), &row, &item.text, acts) {
                 row_body(ui, |ui| {
                     if more > 0 {
@@ -971,7 +994,7 @@ fn chat_item(ui: &mut egui::Ui, item: &crate::app::ChatItem, cx: &ItemCx, acts: 
             };
             let cmd = job.as_ref().map(|j| j.command.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| command.clone());
             let (text, more) = if cmd.is_empty() { ("Ran a command".to_string(), 0) } else { command_summary(&cmd) };
-            let row = StepRow { status: st, verb: "", prefix: None, text, suffix: more_suffix(more), mono: !cmd.is_empty(), meta, meta_tone: tone, expandable: job.is_some(), link_up: cx.link_up, link_down: cx.link_down, reveal: (!cmd.is_empty()).then_some(i) };
+            let row = StepRow { status: st, verb: "", prefix: None, text, suffix: more_suffix(more), mono: !cmd.is_empty(), meta, meta_tone: tone, expandable: job.is_some(), link_up: cx.link_up, link_down: cx.link_down, reveal: (!cmd.is_empty()).then_some(i), tag: None };
             if step_line(ui, ("cmd", i), &row, &cmd, acts) {
                 row_body(ui, |ui| job_output(ui, cx.acp, terminal, ("cmd_out", i)));
             }
@@ -1633,7 +1656,17 @@ struct StepRow {
     link_down: bool,
     /// "Show in terminal" for this chat item's command (on hover).
     reveal: Option<usize>,
+    /// The other thread this row acted in: its name and session, as a pill that goes there.
+    tag: Option<(String, u64)>,
 }
+
+/// The pill of a row that reached into another thread (none for a call without one).
+fn thread_tag(p: &crate::crosstalk::Peer) -> Option<(String, u64)> {
+    (!p.thread.is_empty()).then(|| (p.thread.clone(), p.sid))
+}
+
+/// The widest a thread pill's name gets.
+const TAG_MAX: f32 = 150.0;
 
 const ROW_H: f32 = 28.0;
 /// Width reserved for the right-hand meta column (AG-1).
@@ -1689,6 +1722,9 @@ fn step_line(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, ro
     let meta_w = if row.meta.is_empty() { 0.0 } else { p.layout_no_wrap(row.meta.clone(), meta_font.clone(), style::TEXT_TERTIARY).size().x.max(META_MIN - 8.0) + 8.0 };
     let chevron = if row.expandable { 18.0 } else { 0.0 };
     let reveal_w = if row.reveal.is_some() { 26.0 } else { 0.0 };
+    let tag_font = style::ui_font(style::TS_MICRO);
+    let tag_name = row.tag.as_ref().map(|(n, _)| style::elide(ui, n, tag_font.clone(), TAG_MAX));
+    let tag_w = tag_name.as_ref().map(|n| ui.painter().layout_no_wrap(n.clone(), tag_font.clone(), style::AI_FG).size().x + 28.0 + 8.0).unwrap_or(0.0);
     let mut x = rect.left() + 24.0;
     if !row.verb.is_empty() {
         let g = p.layout_no_wrap(row.verb.to_string(), style::ui_font(style::TS_SMALL), style::TEXT_SECONDARY);
@@ -1707,7 +1743,7 @@ fn step_line(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, ro
     let font = if row.mono { style::mono(style::TS_SMALL) } else { style::ui_font(style::TS_SMALL) };
     let suffix_font = style::ui_font(style::TS_SMALL);
     let suffix_w = if row.suffix.is_empty() { 0.0 } else { p.layout_no_wrap(row.suffix.clone(), suffix_font.clone(), style::TEXT_TERTIARY).size().x + 8.0 };
-    let avail = (rect.right() - x - meta_w - chevron - reveal_w - suffix_w - 8.0).max(30.0);
+    let avail = (rect.right() - x - meta_w - chevron - reveal_w - tag_w - suffix_w - 8.0).max(30.0);
     let one = row.text.lines().next().unwrap_or("").to_string() + if row.text.lines().count() > 1 { " …" } else { "" };
     let text = style::elide(ui, &one, font.clone(), avail);
     let col = if row.status == RowStatus::Skipped { style::TEXT_TERTIARY } else { style::TEXT_PRIMARY };
@@ -1725,9 +1761,24 @@ fn step_line(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, ro
         style::paint_icon(p, cr, if open { Icon::ChevronDown } else { Icon::ChevronRight }, style::mix(style::TEXT_TERTIARY, style::TEXT_SECONDARY, t));
     }
     let resp = if !hover.is_empty() && (row.mono || hover.len() > 40 || !row.suffix.is_empty()) { resp.on_hover_text(hover) } else { resp };
+    if let (Some((full, sid)), Some(name)) = (&row.tag, tag_name) {
+        // "↗ thread": where this row acted; a click goes there.
+        let right = rect.right() - chevron - meta_w - reveal_w - 4.0;
+        let pill = Rect::from_min_max(pos2(right - (tag_w - 8.0), rect.center().y - 9.0), pos2(right, rect.center().y + 9.0));
+        let b = ui.interact(pill, id.with("thread"), if *sid != 0 { egui::Sense::click() } else { egui::Sense::hover() });
+        let bt = if *sid != 0 { style::hover_t(ui, &b) } else { 0.0 };
+        let p = ui.painter();
+        p.rect_filled(pill, CornerRadius::same(9), style::mix(style::ai_soft_bg(), style::AI_FG.gamma_multiply(0.28), bt));
+        style::paint_icon(p, Rect::from_center_size(pos2(pill.left() + 12.0, pill.center().y), vec2(10.0, 10.0)), Icon::ArrowUpRight, style::AI_FG);
+        p.text(pos2(pill.left() + 20.0, pill.center().y), egui::Align2::LEFT_CENTER, name, tag_font, style::AI_FG);
+        if *sid != 0 && b.on_hover_text(format!("Go to “{full}”")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            acts.push(Act::ShowThread(*sid));
+            return open && row.expandable;
+        }
+    }
     if let Some(item) = row.reveal {
         // "Show in terminal": the block this command made.
-        let br = Rect::from_center_size(pos2(rect.right() - chevron - meta_w - 4.0 - 11.0, rect.center().y), vec2(22.0, 22.0));
+        let br = Rect::from_center_size(pos2(rect.right() - chevron - meta_w - tag_w - 4.0 - 11.0, rect.center().y), vec2(22.0, 22.0));
         let shown = ui.rect_contains_pointer(rect) || demo_show_code_actions();
         let b = ui.interact(br, id.with("reveal"), egui::Sense::click());
         if shown {
@@ -1922,10 +1973,26 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
         }
         S::Approval => {
             let typing = st.call.name == "send_input";
-            let risk = if typing { None } else { danger::assess(&subject) };
-            let title = if typing { "Type this into the running program?" } else { "Run this command?" };
-            let run_label = if typing { "Send" } else { "Run" };
-            let stop = approval_card(ui, title, "", &subject, risk.as_ref(), |ui, risk| {
+            let there = st.cross.as_ref().map(|p| p.thread.as_str()).filter(|t| !t.is_empty());
+            let risk = if matches!(st.call.name.as_str(), "run_command" | "run_in_thread" | "run_in_threads") { danger::assess(&subject) } else { None };
+            let (title, run_label) = match (st.call.name.as_str(), there) {
+                ("run_in_thread", Some(t)) => (format!("Run this in “{t}”?"), "Run"),
+                ("run_in_thread", None) => ("Run this in the other thread?".to_string(), "Run"),
+                ("send_to_thread", Some(t)) => (format!("Type this into “{t}”?"), "Send"),
+                ("send_to_thread", None) => ("Type this into the other thread?".to_string(), "Send"),
+                ("message_thread", Some(t)) => (format!("Send this to the agent in “{t}”?"), "Send"),
+                ("message_thread", None) => ("Send this to the other thread's agent?".to_string(), "Send"),
+                ("open_thread", _) => ("Open this thread?".to_string(), "Open"),
+                // ("3 threads", "all threads", or the one thread's name.)
+                ("run_in_threads", Some(t)) => (format!("Run this in {t}?"), "Run"),
+                ("run_in_threads", None) => ("Run this in several threads?".to_string(), "Run"),
+                ("copy_between_threads", _) => ("Copy this file?".to_string(), "Copy"),
+                ("stop_thread", Some(t)) => (format!("Stop the agent in “{t}”?"), "Stop it"),
+                ("stop_thread", None) => ("Stop the other thread's agent?".to_string(), "Stop it"),
+                _ if typing => ("Type this into the running program?".to_string(), "Send"),
+                _ => ("Run this command?".to_string(), "Run"),
+            };
+            let stop = approval_card(ui, &title, "", &subject, risk.as_ref(), |ui, risk| {
                 let mut run = confirm_run(ui, ("step_run", i), run_label, risk);
                 if cx.awaiting && cx.enter_approve && !risk.is_some_and(|d| d.severity.needs_confirm()) {
                     run = true;
@@ -1980,6 +2047,10 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 "ask_secret" => (if st.state == S::Working { "Asking for" } else { "Asked for" }, false),
                 "request_credentials" => (if st.state == S::Working { "Collecting" } else { "Collected" }, false),
                 "send_secret" => ("Typed", false),
+                t if crate::crosstalk::is_tool(t) => {
+                    let b = crate::crosstalk::brief(t, &st.call.args, st.state != S::Working);
+                    (b.verb, b.mono)
+                }
                 _ => ("", false),
             };
             let cred_tool = matches!(st.call.name.as_str(), "ask_secret" | "request_credentials" | "send_secret");
@@ -2002,8 +2073,8 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
             let text = if st.call.name == "wait" && st.state != S::Working { crate::app::secs_label(st.secs) } else { subject.clone() };
             // Warp-style: one line per step. A command chain shows its first command and
             // "+N more" (or the model's short description); the rest is in the expanded row.
-            let is_cmd = st.call.name == "run_command";
-            let desc = if is_cmd { st.call.str("description").trim().to_string() } else { String::new() };
+            let is_cmd = matches!(st.call.name.as_str(), "run_command" | "run_in_thread" | "run_in_threads");
+            let desc = if st.call.name == "run_command" { st.call.str("description").trim().to_string() } else { String::new() };
             let (text, more, prefix, mono) = if cred_tool {
                 (text, 0, Some(Icon::Key), false)
             } else if !desc.is_empty() {
@@ -2027,7 +2098,8 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 expandable: !st.output.trim().is_empty() || summarised,
                 link_up: cx.link_up,
                 link_down: cx.link_down,
-                reveal: is_cmd.then_some(i),
+                reveal: (st.call.name == "run_command").then_some(i),
+                tag: st.cross.as_ref().and_then(thread_tag),
             };
             if step_line(ui, ("step_open", i), &row, &subject, acts) {
                 row_body(ui, |ui| {
@@ -2042,6 +2114,47 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 });
             }
         }
+    }
+}
+
+/// What another thread's agent did in this one, as a row (its card names the agent).
+fn remote_item(ui: &mut egui::Ui, r: &crate::crosstalk::Remote, cx: &ItemCx, acts: &mut Vec<Act>) {
+    use crate::crosstalk::{RState, What};
+    let status = match r.state {
+        RState::Working => RowStatus::Working,
+        RState::Done => RowStatus::Done,
+        RState::Failed => RowStatus::Failed,
+        RState::StillRunning => RowStatus::StillRunning,
+        RState::Stopped => RowStatus::Skipped,
+    };
+    let (verb, text, more, mono) = match r.what {
+        What::Run => {
+            let (first, more) = command_summary(&r.text);
+            ("", first, more, true)
+        }
+        What::Input => ("Sent", r.text.clone(), 0, true),
+        What::Read => ("Read", "this thread".to_string(), 0, false),
+        What::Copy => (if r.state == RState::Working { "Copying" } else { "Copied" }, r.text.clone(), 0, false),
+    };
+    let (meta, tone) = match (r.state, r.exit) {
+        _ if r.what == What::Read => (String::new(), Tone::Neutral),
+        (RState::Working, _) => (String::new(), Tone::Neutral),
+        (RState::Stopped, _) => ("stopped".to_string(), Tone::Neutral),
+        (RState::Failed, None) => ("failed".to_string(), Tone::Danger),
+        (RState::StillRunning, _) => (format!("still running · {}", crate::app::secs_label(r.secs)), Tone::Warning),
+        (_, Some(c)) if c != 0 => (format!("exit {c} · {}", crate::app::secs_label(r.secs)), Tone::Danger),
+        _ if r.what == What::Input => (String::new(), Tone::Neutral),
+        _ => (crate::app::secs_label(r.secs), Tone::Neutral),
+    };
+    let summarised = r.what == What::Run && (more > 0 || r.text.contains('\n'));
+    let row = StepRow { status, verb, prefix: None, text, suffix: more_suffix(more), mono, meta, meta_tone: tone, expandable: !r.output.trim().is_empty() || summarised, link_up: cx.link_up, link_down: cx.link_down, reveal: None, tag: None };
+    if step_line(ui, ("remote", cx.i), &row, &r.text, acts) {
+        row_body(ui, |ui| {
+            if summarised {
+                full_command(ui, &r.text);
+            }
+            capped_output(ui, ("remote_out", cx.i), &r.output, style::TEXT_SECONDARY);
+        });
     }
 }
 
@@ -2252,6 +2365,7 @@ fn permission_card(ui: &mut egui::Ui, cx: &ItemCx, title: &str, command: &str, o
             link_up: false,
             link_down: false,
             reveal: None,
+            tag: None,
         };
         step_line(ui, ("perm", i), &row, &what, acts);
         ui.add_space(style::SP_4);
@@ -2538,7 +2652,8 @@ mod tests {
 
 // =====================================================================
 // Demo states for screenshots (`--demo ai-empty | ai-chat | ai-slash | ai-danger |
-// ai-agent | ai-working | ai-approval | ai-needs-you | ai-snippets | ai-themes`)
+// ai-agent | ai-working | ai-approval | ai-needs-you | ai-snippets | ai-themes |
+// ai-cross | ai-cross-out`)
 // =====================================================================
 
 /// Feeds a demo terminal: commands become blocks (the AI's fold to one line).
@@ -2774,6 +2889,58 @@ pub fn demo(app: &mut App, ctx: &egui::Context, which: &str) {
             s.chat.push(at(ChatItem::user("Why is the load average so high on this box?".into()), df));
             s.thinking = true;
             crate::ai_bar::demo_busy_for(ctx, s.id, 3.0);
+        }
+        "ai-cross" => {
+            // Another thread's agent at work here: what it ran (a card with its name and a
+            // dotted border), the command it runs now, and a message it sent to the AI here.
+            use crate::crosstalk::{Peer, RState, Remote, RemoteRun, What};
+            s.agent_mode = true;
+            let peer = Peer { sid: 0, thread: "Roll out the new API build".into(), agent: "Claude Code".into() };
+            let remote = |what: What, text: &str, state: RState, exit: Option<i32>, secs: f64| ChatItem::of(ItemKind::Remote(Box::new(Remote { op: 0, peer: peer.clone(), what, text: text.into(), state, output: String::new(), exit, secs })));
+            s.chat.push(at(remote(What::Read, "", RState::Done, None, 0.0), df));
+            let mut d = DemoTerm { t: &mut s.term, clock: 4.0 };
+            let b1 = d.run("systemctl is-active nginx && sudo nginx -t", "active\nnginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful\n", 0, 0.3, true);
+            s.chat.push(ChatItem { block: Some(b1), ..at(remote(What::Run, "systemctl is-active nginx && sudo nginx -t", RState::Done, Some(0), 0.3), df) });
+            let mut via = at(ChatItem::user("The API moves to port 9001 with this release. Point the `api` upstream at 127.0.0.1:9001 and reload nginx once I say the build is up.".into()), b1);
+            via.via = Some(peer.clone());
+            s.chat.push(via);
+            s.chat.push(at(ChatItem::assistant("The `api` upstream in `/etc/nginx/conf.d/api.conf` still points at `127.0.0.1:9000`. I've prepared the change and will reload as soon as the build is up.".into()), b1));
+            let cmd = "curl -fsS --retry 30 --retry-delay 2 http://127.0.0.1:9001/healthz";
+            let mut d = DemoTerm { t: &mut s.term, clock: now - 12.0 };
+            let b2 = d.start(cmd, "curl: (7) Failed to connect to 127.0.0.1 port 9001 after 0 ms: Connection refused\nWarning: Problem : connection refused. Will retry in 2 seconds. 27 retries left.\n", true);
+            s.chat.push(ChatItem { block: Some(b2), ..at(remote(What::Run, cmd, RState::Working, None, 0.0), b1) });
+            s.remote = Some(RemoteRun::demo(peer, cmd, now - 12.0, Some(b2)));
+        }
+        "ai-cross-out" => {
+            // The agent of this thread reaching into two others: its rows carry the thread.
+            use crate::crosstalk::Peer;
+            s.agent_mode = true;
+            s.chat.push(at(ChatItem::user("Roll out the new API build, then get web-01's nginx pointed at it".into()), df));
+            let cross = |id: &str, name: &str, args: serde_json::Value, state: StepState, secs: f64, out: &str, thread: Option<&str>| {
+                let mut st = Step::new(ai::ToolCall { id: id.into(), name: name.into(), args });
+                st.state = state;
+                st.secs = secs;
+                st.output = out.into();
+                st.exit = (name == "run_in_thread" && state == StepState::Done).then_some(0);
+                st.cross = thread.map(|t| Peer { sid: 0, thread: t.into(), agent: "TermAI".into() });
+                at(ChatItem::of(ItemKind::Step(Box::new(st))), df)
+            };
+            let mut first = cross("c1", "list_threads", json!({}), StepState::Done, 0.0, "", None);
+            first.text = "The build runs on api-01 and nginx is in your other thread, so I'll work across both.".into();
+            s.chat.push(first);
+            s.chat.push(cross("c2", "read_thread", json!({"thread": "t2"}), StepState::Done, 0.0, "", Some("api-01 · build")));
+            s.chat.push(cross("c3", "run_in_thread", json!({"thread": "t2", "command": "cd /srv/api && git pull --ff-only && make release"}), StepState::Done, 48.0, "Already up to date.\nbuilt release/api-2026.12.19\n", Some("api-01 · build")));
+            let mut ask = cross("c4", "message_thread", json!({"thread": "t3", "message": "The API moves to port 9001 with this release. Point the api upstream at 127.0.0.1:9001 and reload nginx once I say the build is up."}), StepState::Done, 9.0, "", Some("web-01 · nginx"));
+            ask.text = "The build is out. Its agent knows that nginx config, so I'll hand it the change.".into();
+            s.chat.push(ask);
+            s.chat.push(cross("c5", "copy_between_threads", json!({"from_thread": "t2", "from_path": "release/api-2026.12.19.tar.gz", "to_thread": "t3", "to_path": "/srv/releases/"}), StepState::Done, 3.4, "", Some("web-01 · nginx")));
+            let mut wait = cross("c6", "wait_for_thread", json!({"thread": "t3", "text": "listening on :9001"}), StepState::Done, 21.0, "", Some("web-01 · nginx"));
+            wait.text = "The release is on web-01 and its agent has reloaded nginx. Checking every web server answers on the new port.".into();
+            s.chat.push(wait);
+            s.chat.push(cross("c7", "run_in_threads", json!({"threads": ["t3", "t4", "t5"], "command": "curl -fsS --retry 30 --retry-delay 2 http://127.0.0.1:9001/healthz"}), StepState::Working, 0.0, "", Some("3 threads")));
+            DemoTerm { t: &mut s.term, clock: 9.0 }.prompt();
+            s.agent = Some(AgentRun { steps: 5, ..AgentRun::new(String::new()) });
+            crate::ai_bar::demo_busy_for(ctx, s.id, 71.0);
         }
         "ai-snippets" | "ai-themes" => {
             s.agent_mode = false;

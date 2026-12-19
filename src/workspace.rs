@@ -47,6 +47,10 @@ pub(crate) enum Act {
     RevealStep(usize),
     /// The secure credential card (cred_app.rs).
     Cred(crate::cred_app::CredAct),
+    /// Go to the thread on the other side of a cross-thread action (its session).
+    ShowThread(u64),
+    /// Stop what another thread's agent runs in this one.
+    StopRemote,
 }
 
 /// Feeds the pointer to the pane router, hands egui focus over when the active pane
@@ -232,6 +236,12 @@ impl App {
                 }
                 Act::RevealStep(i) => self.reveal_step(id, i, &ctx),
                 Act::Cred(a) => self.cred_act(id, a, &ctx),
+                Act::ShowThread(sid) => {
+                    if self.sessions.iter().any(|s| s.id == sid) {
+                        self.active = Active::Session(sid);
+                    }
+                }
+                Act::StopRemote => self.cross_stop_in(id, &ctx),
             }
         }
         self.apply_term_acts(id, tacts, &ctx);

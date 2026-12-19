@@ -903,6 +903,11 @@ pub fn result_no_running() -> String {
     json!({"status": "no_running_command", "error": "Nothing is running to type into. Start the command first (run_command), then call this when it waits for the secret. Never put the secret on the command line."}).to_string()
 }
 
+/// Nothing was typed: the terminal isn't at a prompt that hides typing.
+pub fn result_no_prompt() -> String {
+    json!({"status": "no_password_prompt", "error": "Nothing was typed: the terminal is not waiting at a password prompt, so the value would show on screen. Check the screen (the command may have finished, or it reads the secret in a way that shows typing). Run it so that it asks with its own password prompt, and call this only while that prompt shows."}).to_string()
+}
+
 pub fn result_sent() -> String {
     json!({"status": "sent"}).to_string()
 }
@@ -945,6 +950,7 @@ pub const STORE_TTL: f64 = 15.0 * 60.0;
 
 pub struct Entry {
     pub handle: String,
+    pub kind: Kind,
     pub value: Secret,
     pub created: f64,
 }
@@ -965,7 +971,7 @@ impl Store {
         if kind.is_secret() {
             fingerprint(value.expose());
         }
-        self.entries.push(Entry { handle: handle.clone(), value, created: now });
+        self.entries.push(Entry { handle: handle.clone(), kind, value, created: now });
         handle
     }
     pub fn get(&self, handle: &str, now: f64) -> Option<&Entry> {

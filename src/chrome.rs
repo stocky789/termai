@@ -225,6 +225,80 @@ pub fn spinner(p: &egui::Painter, center: egui::Pos2, r: f32, col: Color32, time
     p.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
 }
 
+/// A border of small dots around `rect`: what another thread's agent does here
+/// (crosstalk.rs). While it works (`live`: the time) the dots march clockwise and a soft
+/// glow travels round with them; afterwards they stand still and quiet.
+pub fn ants(p: &egui::Painter, rect: Rect, radius: f32, col: Color32, live: Option<f64>) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0).max(0.01);
+    let (w, h) = (rect.width() - 2.0 * r, rect.height() - 2.0 * r);
+    if w < 0.0 || h < 0.0 {
+        return;
+    }
+    let arc = FRAC_PI_2 * r;
+    let perim = 2.0 * (w + h) + 4.0 * arc;
+    // A whole number of dots, so the loop has no seam.
+    let n = ((perim / 6.0).round() as usize).clamp(4, 2000);
+    let step = perim / n as f32;
+    let (l, t, rt, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    // The point `d` along the border, clockwise from the top edge's start.
+    let at = |mut d: f32| {
+        if d < w {
+            return pos2(l + r + d, t);
+        }
+        d -= w;
+        if d < arc {
+            let a = -FRAC_PI_2 + d / r;
+            return pos2(rt - r + r * a.cos(), t + r + r * a.sin());
+        }
+        d -= arc;
+        if d < h {
+            return pos2(rt, t + r + d);
+        }
+        d -= h;
+        if d < arc {
+            let a = d / r;
+            return pos2(rt - r + r * a.cos(), b - r + r * a.sin());
+        }
+        d -= arc;
+        if d < w {
+            return pos2(rt - r - d, b);
+        }
+        d -= w;
+        if d < arc {
+            let a = FRAC_PI_2 + d / r;
+            return pos2(l + r + r * a.cos(), b - r + r * a.sin());
+        }
+        d -= arc;
+        if d < h {
+            return pos2(l, b - r - d);
+        }
+        let a = PI + (d - h) / r;
+        pos2(l + r + r * a.cos(), t + r + r * a.sin())
+    };
+    let shift = live.map(|t| ((t * 9.0) % step as f64) as f32).unwrap_or(0.0);
+    // Where the glow's head is, as a part of the way round.
+    let head = live.map(|t| ((t * 0.16) % 1.0) as f32);
+    let vis = p.clip_rect().expand(2.0);
+    for k in 0..n {
+        let d = (k as f32 * step + shift) % perim;
+        let c = at(d);
+        if !vis.contains(c) {
+            continue;
+        }
+        let glow = match head {
+            // Brightest at the head, fading along the tail behind it.
+            Some(hd) => (1.0 - (hd - d / perim).rem_euclid(1.0)).powi(5),
+            None => 0.0,
+        };
+        let alpha = if live.is_some() { 0.34 + 0.66 * glow } else { 0.4 };
+        p.circle_filled(c, 0.95 + 0.4 * glow, col.gamma_multiply(alpha));
+    }
+    if live.is_some() {
+        p.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
 // =====================================================================
 // Sidebar pieces (the thread sidebar itself is in threads_ui.rs)
 // =====================================================================

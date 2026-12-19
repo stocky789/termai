@@ -131,7 +131,29 @@ fn card_anchor(s: &Session) -> crate::term::Anchor {
     }
 }
 
+/// Why a value must not be typed now, if so. Typing into the visible terminal is
+/// only safe at a prompt that hides it: the cursor has to sit right after a line read
+/// as a credential prompt, and a secret never goes to a username prompt. Anywhere else
+/// (the shell's own prompt, a program that echoes) it would show on screen, or run as
+/// a command. A hidden job has no screen.
+pub fn refuse_typing(s: &mut Session, to: &Deliver, kind: Kind) -> Option<&'static str> {
+    if matches!(to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst)) {
+        return None;
+    }
+    if !command_running(s) {
+        return Some(NOT_AT_PROMPT);
+    }
+    match prompt_at_cursor(s) {
+        Some(d) if !(kind.is_secret() && d.kind == Kind::Username) => None,
+        _ => Some(NOT_AT_PROMPT),
+    }
+}
+
+/// The card's line when [`refuse_typing`] says no.
+const NOT_AT_PROMPT: &str = "Not typed: the terminal isn't waiting at a password prompt.";
+
 /// Types bytes into the program the card answers; the buffer is zeroed afterwards.
+/// Callers check [`refuse_typing`] first.
 pub fn deliver(s: &Session, to: &Deliver, bytes: Vec<u8>) -> bool {
     match to {
         Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst) => j.send_input(bytes),
@@ -444,11 +466,14 @@ impl App {
                     c.seen_output = last;
                 }
             }
-            // A detected prompt that went away (the program printed more: it timed out, or
-            // the answer came from elsewhere).
-            if !is_tool && s.term.last_output > seen + 0.05 && now - s.term.last_output > cr::QUIET_SECS && prompt_at_cursor(s).is_none() {
+            // A prompt that went away (the program printed more: it timed out, ended, or
+            // the answer came from elsewhere). A tool's card too, once it had its prompt.
+            let known = !is_tool || s.cred.as_ref().is_some_and(|c| !c.prompt.is_empty());
+            if known && s.term.last_output > seen + 0.05 && now - s.term.last_output > cr::QUIET_SECS && prompt_at_cursor(s).is_none() {
                 s.cred_handled = s.term.last_output;
-                finish_card(ctx, s, Finish::Gone("The prompt went away.".into()), now);
+                if finish_card(ctx, s, Finish::Gone("The prompt went away before the person answered.".into()), now) {
+                    ask_again.push(sid);
+                }
             }
         }
         for sid in ask_again {
@@ -525,10 +550,22 @@ impl App {
         let now = ctx.input(|i| i.time);
         let demo = self.demo;
         let Some(s) = self.session_mut(sid) else { return };
-        let Some(c) = s.cred.as_mut() else { return };
+        let Some(c) = s.cred.as_ref() else { return };
         if !c.ready() {
             return;
         }
+        if !c.collect {
+            let (to, kind) = (c.deliver.clone(), c.current_kind());
+            if let Some(why) = refuse_typing(s, &to, kind) {
+                if let Some(c) = s.cred.as_mut() {
+                    c.error = Some(why.into());
+                    c.focus = true;
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
+        let Some(c) = s.cred.as_mut() else { return };
         if c.collect {
             let Some(values) = c.take_all() else { return };
             let mut handles = vec![];
@@ -650,6 +687,11 @@ impl App {
                 if !command_running(s) {
                     return fail(self, cr::result_no_running());
                 }
+                let kind = entry.kind;
+                if refuse_typing(s, &Deliver::Shell, kind).is_some() {
+                    return fail(self, cr::result_no_prompt());
+                }
+                let Some(entry) = s.cred_store.get(&handle, now) else { return };
                 let bytes = entry.value.typed_bytes(submit);
                 let mark = s.term.mark();
                 // A detected prompt's card is answered by this.
@@ -754,13 +796,17 @@ impl App {
                     let _ = call.reply.send(cr::result_error("Unknown or expired handle. Collect it again with request_credentials."));
                     return;
                 };
-                let bytes = entry.value.typed_bytes(submit);
+                let kind = entry.kind;
                 let Some(to) = target(s) else {
-                    let mut b = bytes;
-                    cr::wipe_bytes(&mut b);
                     let _ = call.reply.send(cr::result_no_running());
                     return;
                 };
+                if refuse_typing(s, &to, kind).is_some() {
+                    let _ = call.reply.send(cr::result_no_prompt());
+                    return;
+                }
+                let Some(entry) = s.cred_store.get(&handle, now) else { return };
+                let bytes = entry.value.typed_bytes(submit);
                 if matches!(to, Deliver::Shell) && s.cred.as_ref().is_some_and(|c| !c.owner.is_tool() && !c.collect) {
                     finish_card(ctx, s, Finish::Gone(String::new()), now);
                 }
@@ -1225,14 +1271,13 @@ mod tests {
         assert_eq!(t.step(i).state, StepState::Failed);
         assert!(t.step(i).result.unwrap().contains("no_running_command"));
         assert!(t.s().cred.is_none());
-        // --password-stdin: the value, then end of input.
-        t.start("docker login -u bot --password-stdin ghcr.io", "");
+        t.start("docker login -u bot ghcr.io", "Password: ");
         t.run_to(1.0);
-        let i = t.tool("ask_secret", json!({"kind": "token", "label": "GHCR token", "target": "ghcr.io", "submit": "eof"}));
+        let i = t.tool("ask_secret", json!({"kind": "token", "label": "GHCR token", "target": "ghcr.io"}));
         assert!(t.s().cred.as_ref().is_some_and(|c| c.owner.is_tool()));
         t.fill(0, "ghp_tok3n-Value");
         t.act(CredAct::Submit);
-        assert_eq!(t.typed(), vec![("secret", b"ghp_tok3n-Value\x04\x04".to_vec())]);
+        assert_eq!(t.typed(), vec![("secret", b"ghp_tok3n-Value\r".to_vec())]);
         t.feed("\r\nLogin Succeeded\r\n");
         t.run_to(3.0);
         let r = t.step(i).result.unwrap();
@@ -1248,6 +1293,60 @@ mod tests {
         assert_eq!(t.typed(), vec![("data", vec![3])]);
         t.run_to(6.0);
         assert!(t.step(i).result.unwrap().contains("\"declined\""));
+    }
+
+    /// A secret is typed only at a prompt that hides it: never at the shell's own
+    /// prompt (it would show, and run as a command), never where nothing asks, and
+    /// never at a username prompt.
+    #[test]
+    fn a_secret_is_never_typed_without_a_password_prompt() {
+        // The agent's command left a shell prompt on screen (a nested ssh shell).
+        let mut t = T::new();
+        t.agent();
+        t.start("ssh xo", "matt@xo:~$ ");
+        t.run_to(1.0);
+        let i = t.tool("ask_secret", json!({"kind": "password", "label": "sudo password for matt on xo"}));
+        assert!(t.s().cred.is_some());
+        t.fill(0, "Sup3r-Secret-9");
+        t.act(CredAct::Submit);
+        assert!(t.typed().is_empty(), "nothing reaches the terminal");
+        let c = t.s().cred.as_ref().expect("the card stays");
+        assert!(c.error.as_deref().is_some_and(|e| e.starts_with("Not typed")));
+        assert_eq!(t.step(i).state, StepState::Working);
+        // The prompt shows: now it goes.
+        t.feed("sudo -v\r\n[sudo] password for matt: ");
+        t.run_to(2.0);
+        t.act(CredAct::Submit);
+        assert_eq!(t.typed(), vec![("secret", b"Sup3r-Secret-9\r".to_vec())]);
+        // The prompt ends before the answer (sudo timed out): the tool's card goes.
+        let mut t = T::new();
+        t.agent();
+        t.start("sudo -v", "[sudo] password for matt: ");
+        t.run_to(1.0);
+        let i = t.tool("ask_secret", json!({"kind": "password", "label": "sudo password"}));
+        t.feed("\r\nsudo: timed out reading password\r\nmatt@xo:~$ ");
+        t.run_to(2.0);
+        assert!(t.s().cred.is_none());
+        assert_eq!(t.step(i).state, StepState::Failed);
+        // A program reading with typing shown (no prompt): refused.
+        let mut t = T::new();
+        t.agent();
+        t.start("docker login -u bot --password-stdin ghcr.io", "");
+        t.run_to(1.0);
+        t.tool("ask_secret", json!({"kind": "token", "label": "GHCR token", "submit": "eof"}));
+        t.fill(0, "ghp_tok3n-Value");
+        t.act(CredAct::Submit);
+        assert!(t.typed().is_empty());
+        // A password never goes to a username prompt (it would show), nor a collected one.
+        let mut t = T::new();
+        t.agent();
+        t.start("git push", "Username for 'https://github.com': ");
+        t.run_to(1.0);
+        let now = t.t;
+        let h = t.s().cred_store.put("pass", Kind::Password, Secret::from_string("pw-Store-77".into()), now);
+        let i = t.tool("send_secret", json!({"handle": h}));
+        assert!(t.step(i).result.unwrap().contains("no_password_prompt"));
+        assert!(t.typed().is_empty());
     }
 
     #[test]

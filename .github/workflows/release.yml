@@ -17,6 +17,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  LINUX_DEPS: pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+  LINUX_PKG_DEPS: librsvg2-bin dpkg-dev rpm zstd
 
 jobs:
   plan:
@@ -77,8 +79,55 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  linux:
+    needs: plan
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build and packaging dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_DEPS $LINUX_PKG_DEPS
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          rm -rf target/dist
+          bash packaging/linux/package.sh all
+      - name: Verify packages
+        run: |
+          ls -lh target/dist/
+          dpkg-deb --info target/dist/*.deb
+          rpm -qpi target/dist/*.rpm
+          rpm -qpl target/dist/*.rpm
+          tar --zstd -tf target/dist/*.pkg.tar.zst
+          tar -tzf target/dist/*.tar.gz
+          test -x target/dist/*.AppImage
+      - name: Generate checksums
+        run: |
+          cd target/dist
+          for f in *.AppImage *.deb *.rpm *.pkg.tar.zst *.tar.gz; do
+            sha256sum "$f" > "$f.sha256"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            target/dist/*.AppImage
+            target/dist/*.deb
+            target/dist/*.rpm
+            target/dist/*.pkg.tar.zst
+            target/dist/*.tar.gz
+            target/dist/*.sha256
+          if-no-files-found: error
+
   publish:
-    needs: [plan, windows]
+    needs: [plan, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

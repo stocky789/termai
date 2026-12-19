@@ -490,6 +490,7 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
             waiting.then_some("AI needs you  ·  Jump to the approval")
         },
         ai: s.term.view.ai_mode,
+        remote_block: s.remote.as_ref().and_then(|r| r.block()),
     };
     crate::zoom::note_terminal(&ctx, term_rect);
     let out = s.term.show(ui, term_id, term_rect, &opts);

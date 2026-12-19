@@ -101,6 +101,9 @@ pub enum AcpEvent {
     /// One of TermAI's credential tools (ask_secret, request_credentials, send_secret):
     /// the window shows the secure card or types a stored secret, then answers `reply`.
     Credential(CredCall),
+    /// One of TermAI's thread tools (list_threads, run_in_thread, message_thread, …):
+    /// the window does it across its sessions, then answers `reply` (crosstalk.rs).
+    Cross(CrossCall),
     TurnDone(String),
     Error(String),
     Exited(String),
@@ -147,6 +150,22 @@ pub struct CredCall {
     pub job: Option<(String, Arc<Job>)>,
     /// Gets the tool's result (JSON text, never a secret).
     pub reply: mpsc::Sender<String>,
+}
+
+/// A coding agent's thread-tool call, for the window (see `AcpEvent::Cross`).
+pub struct CrossCall {
+    pub tool: String,
+    pub args: Value,
+    /// The agent's tool call it answers (its row in the conversation), when known.
+    pub tool_call: Option<String>,
+    /// Gets (ok, the text for the model).
+    pub reply: mpsc::Sender<(bool, String)>,
+}
+
+impl std::fmt::Debug for CrossCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossCall").field("tool", &self.tool).finish()
+    }
 }
 
 impl std::fmt::Debug for CredCall {
@@ -294,9 +313,11 @@ struct Shared {
     mcp_server: Mutex<Option<String>>,
     /// Commands started with that server's run_command (stopped when the turn is cancelled).
     mcp_jobs: Mutex<Vec<String>>,
-    /// The "termai" server offers all its tools (SSH sessions with Claude Code); else
-    /// only the credential tools.
+    /// The "termai" server offers its server tools (SSH sessions with Claude Code),
+    /// the credential tools (SSH sessions) and the thread tools (crosstalk.rs).
     mcp_full: std::sync::atomic::AtomicBool,
+    mcp_cred: std::sync::atomic::AtomicBool,
+    mcp_cross: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -552,6 +573,8 @@ impl AcpClient {
             mcp_server: Mutex::new(None),
             mcp_jobs: Mutex::new(Vec::new()),
             mcp_full: std::sync::atomic::AtomicBool::new(false),
+            mcp_cred: std::sync::atomic::AtomicBool::new(false),
+            mcp_cross: std::sync::atomic::AtomicBool::new(false),
         });
         let sh = shared.clone();
         std::thread::spawn(move || read_loop(reader, sh));
@@ -575,22 +598,41 @@ impl AcpClient {
     /// opens. Only sent when the agent says in `initialize` that it takes such servers.
     pub fn offer_server_tools(&self) {
         self.shared.mcp_full.store(true, Ordering::SeqCst);
-        *self.shared.mcp_server.lock().unwrap() = Some(format!("{MCP_SERVER_NAME}-{}", uuid::Uuid::new_v4().simple()));
+        self.shared.mcp_cred.store(true, Ordering::SeqCst);
+        self.serve();
     }
 
-    /// Whether the "termai" server (at least its credential tools) is offered.
+    /// Declares the "termai" server for session/new (once).
+    fn serve(&self) {
+        let mut m = self.shared.mcp_server.lock().unwrap();
+        if m.is_none() {
+            *m = Some(format!("{MCP_SERVER_NAME}-{}", uuid::Uuid::new_v4().simple()));
+        }
+    }
+
+    /// Whether the "termai" server's credential tools are offered.
     pub fn offers_tools(&self) -> bool {
-        self.shared.mcp_server.lock().unwrap().is_some()
+        self.shared.mcp_cred.load(Ordering::SeqCst)
+    }
+
+    /// Offers TermAI's thread tools (list_threads, read_thread, run_in_thread,
+    /// send_to_thread, message_thread, open_thread) on the "termai" server, in every
+    /// kind of session. Call before the session opens.
+    pub fn offer_cross_tools(&self) {
+        self.shared.mcp_cross.store(true, Ordering::SeqCst);
+        self.serve();
+    }
+
+    pub fn offers_cross_tools(&self) -> bool {
+        self.shared.mcp_cross.load(Ordering::SeqCst)
     }
 
     /// Offers only TermAI's credential tools (ask_secret, request_credentials,
     /// send_secret) as the "termai" server, for agents whose own tools already act in
     /// the right place. Call before the session opens; `offer_server_tools` wins.
     pub fn offer_credential_tools(&self) {
-        let mut m = self.shared.mcp_server.lock().unwrap();
-        if m.is_none() {
-            *m = Some(format!("{MCP_SERVER_NAME}-{}", uuid::Uuid::new_v4().simple()));
-        }
+        self.shared.mcp_cred.store(true, Ordering::SeqCst);
+        self.serve();
     }
 
     fn session_id(&self) -> Option<String> {
@@ -939,6 +981,24 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
                 "command_output" => (title, command) = ("Check on a command it started".into(), String::new()),
                 "stop_command" => (title, command) = ("Stop a command it started".into(), String::new()),
                 t if is_cred_tool(t) => (title, command) = ("Ask you for a password securely".into(), String::new()),
+                t if crate::crosstalk::is_tool(t) => {
+                    // What it does in which thread; a command is judged as any other.
+                    let name = raw["thread"].as_str().or_else(|| raw["host"].as_str()).unwrap_or("another thread").trim().to_string();
+                    let count = raw["threads"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let b = crate::crosstalk::brief(t, raw, false);
+                    (title, command) = match t {
+                        "run_in_thread" => (format!("Run in {name}"), b.text),
+                        "send_to_thread" => (format!("Type into {name}"), b.text),
+                        "message_thread" => (format!("Message the agent in {name}: “{}”", crate::app::one_line(&b.text, 160)), String::new()),
+                        "open_thread" => (format!("Open a thread on {name}"), String::new()),
+                        "run_in_threads" if count == 1 => ("Run in another thread".to_string(), b.text),
+                        "run_in_threads" => (format!("Run in {count} threads"), b.text),
+                        "copy_between_threads" => (format!("Copy a file between threads: {}", crate::app::one_line(&b.text, 200)), String::new()),
+                        "stop_thread" => (format!("Stop the agent in {name}"), String::new()),
+                        "close_thread" => (format!("Close {name}"), String::new()),
+                        _ => ("Look at your other threads".into(), String::new()),
+                    };
+                }
                 t if crate::agent_files::is_file_tool(t) => {
                     let path = raw["path"].as_str().unwrap_or("").to_string();
                     let call = crate::ai::ToolCall { id: tc["toolCallId"].as_str().unwrap_or("").to_string(), name: t.to_string(), args: raw.clone() };
@@ -1174,8 +1234,29 @@ pub fn mcp_tools() -> Value {
     ])
 }
 
+fn is_server_tool(name: &str) -> bool {
+    matches!(name, "run_command" | "command_output" | "stop_command") || crate::agent_files::is_file_tool(name)
+}
+
 fn is_mcp_tool(name: &str) -> bool {
-    matches!(name, "run_command" | "command_output" | "stop_command") || crate::agent_files::is_file_tool(name) || is_cred_tool(name)
+    is_server_tool(name) || is_cred_tool(name) || crate::crosstalk::is_tool(name)
+}
+
+/// Which of its tools a "termai" server offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Offer {
+    /// run_command, read_file, … on the server (SSH sessions with Claude Code).
+    pub server: bool,
+    /// ask_secret, request_credentials, send_secret.
+    pub cred: bool,
+    /// The thread tools (crosstalk.rs).
+    pub cross: bool,
+}
+
+impl Offer {
+    fn has(&self, name: &str) -> bool {
+        (self.server && is_server_tool(name)) || (self.cred && is_cred_tool(name)) || (self.cross && crate::crosstalk::is_tool(name))
+    }
 }
 
 /// TermAI's credential tools (served to every agent that takes MCP over ACP).
@@ -1186,7 +1267,7 @@ pub fn is_cred_tool(name: &str) -> bool {
 /// The credential tools' MCP definitions.
 pub fn mcp_cred_tools() -> Value {
     let kinds = json!(["password", "passphrase", "username", "otp", "token", "other"]);
-    let submit = json!({"type": "string", "enum": ["enter", "none", "eof"], "description": "What follows the value: enter (default) presses Enter, as for a normal prompt; none types nothing after it; eof ends input with Ctrl+D, for --password-stdin style reads."});
+    let submit = json!({"type": "string", "enum": ["enter", "none", "eof"], "description": "What follows the value: enter (default) presses Enter, as for a normal prompt; none types nothing after it; eof ends input with Ctrl+D. The value is typed only while the command waits at its own password prompt (which hides typing)."});
     json!([
         {
             "name": "ask_secret",
@@ -1232,7 +1313,7 @@ pub fn mcp_cred_tools() -> Value {
         {
             "name": "send_secret",
             "title": "Type a collected secret into the running command",
-            "description": "Types a secret collected with request_credentials (by its handle) into the running command, e.g. when its password prompt appears or for `--password-stdin` (submit: eof). You never see the value. Returns {\"status\":\"sent\"} or an error (unknown or expired handle, nothing running). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
+            "description": "Types a secret collected with request_credentials (by its handle) into the running command, when its password prompt appears. You never see the value. Returns {\"status\":\"sent\"} or an error (unknown or expired handle, nothing running, no password prompt showing). Never ask the person to paste secrets into chat. Never put secrets on a command line, in env vars or in files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1246,10 +1327,15 @@ pub fn mcp_cred_tools() -> Value {
     ])
 }
 
-/// The tools a "termai" server lists: all of them, or only the credential tools.
-pub fn mcp_tools_for(full: bool) -> Value {
-    let mut list = if full { mcp_tools().as_array().cloned().unwrap_or_default() } else { vec![] };
-    list.extend(mcp_cred_tools().as_array().cloned().unwrap_or_default());
+/// The tools a "termai" server lists.
+pub fn mcp_tools_for(o: Offer) -> Value {
+    let mut list = if o.server { mcp_tools().as_array().cloned().unwrap_or_default() } else { vec![] };
+    if o.cred {
+        list.extend(mcp_cred_tools().as_array().cloned().unwrap_or_default());
+    }
+    if o.cross {
+        list.extend(crate::crosstalk::mcp_tools());
+    }
     Value::Array(list)
 }
 
@@ -1288,7 +1374,14 @@ pub fn mcp_step(method: &str, params: &Value) -> McpStep {
 }
 
 /// [`mcp_step`] for a server that offers all tools (`full`) or only the credential tools.
+#[cfg(test)]
 pub fn mcp_step_for(method: &str, params: &Value, full: bool) -> McpStep {
+    mcp_step_offer(method, params, Offer { server: full, cred: true, cross: false })
+}
+
+/// Decides how to answer an inner MCP request for a server offering `offer`.
+pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
+    let full = offer.server;
     // Every MCP 2026-07-28 request names its revision in params._meta.
     match params["_meta"][MCP_META_VERSION].as_str() {
         None => return McpStep::Answer(mcp_error(-32602, &format!("Invalid params: missing {MCP_META_VERSION} in params._meta"), None)),
@@ -1305,7 +1398,9 @@ pub fn mcp_step_for(method: &str, params: &Value, full: bool) -> McpStep {
             "resultType": "complete",
             "supportedVersions": [MCP_PROTOCOL_VERSION],
             "capabilities": {"tools": {}},
-            "instructions": if full {
+            "instructions": if offer.cross && !offer.cred {
+                "TermAI's thread tools: list_threads shows the person's other threads in TermAI (other servers and shells, some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them all."
+            } else if full {
                 "Tools that act on the server the person is connected to over SSH, as their SSH user: run_command (any shell command, including grep/find/rg), read_file, edit_file, write_file. Paths are POSIX paths on the server. When a command waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret): TermAI asks the person securely and types it in; never ask for secrets in chat."
             } else {
                 "TermAI's credential tools: when a command running in the person's TermAI terminal waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret). TermAI asks the person securely and types it in; you never see it. Never ask for secrets in chat."
@@ -1316,7 +1411,7 @@ pub fn mcp_step_for(method: &str, params: &Value, full: bool) -> McpStep {
         }})),
         "tools/list" => McpStep::Answer(json!({"result": {
             "resultType": "complete",
-            "tools": mcp_tools_for(full),
+            "tools": mcp_tools_for(offer),
             "ttlMs": 0,
             "cacheScope": "private",
             "_meta": server_info
@@ -1324,7 +1419,7 @@ pub fn mcp_step_for(method: &str, params: &Value, full: bool) -> McpStep {
         "ping" => McpStep::Answer(json!({"result": {"resultType": "complete"}})),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
-            if !is_mcp_tool(name) || (!full && !is_cred_tool(name)) {
+            if !offer.has(name) {
                 return McpStep::Answer(mcp_error(-32602, &format!("Unknown tool: {name}"), None));
             }
             let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
@@ -1347,7 +1442,8 @@ fn handle_mcp(sh: &Arc<Shared>, id: Value, params: Value) {
         return;
     }
     let method = params["method"].as_str().unwrap_or("");
-    match mcp_step_for(method, &params["params"], sh.mcp_full.load(Ordering::SeqCst)) {
+    let offer = Offer { server: sh.mcp_full.load(Ordering::SeqCst), cred: sh.mcp_cred.load(Ordering::SeqCst), cross: sh.mcp_cross.load(Ordering::SeqCst) };
+    match mcp_step_offer(method, &params["params"], offer) {
         McpStep::Answer(v) => sh.respond(&id, v),
         McpStep::Call { name, args } => {
             let tool_call = params["toolCallId"].as_str().map(str::to_string);
@@ -1541,6 +1637,13 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
             (true, with_prompt_hint(command_report(&tid, &job, wait), &tid, asks))
         }
         t if is_cred_tool(t) => run_cred_tool(sh, t, args),
+        t if crate::crosstalk::is_tool(t) => {
+            // Done by the window, across its sessions; it answers within the tool's own
+            // wait (at most 10 minutes) or when the person stops it.
+            let (tx, rx) = mpsc::channel();
+            sh.emit(AcpEvent::Cross(CrossCall { tool: t.to_string(), args: args.clone(), tool_call, reply: tx }));
+            rx.recv_timeout(Duration::from_secs(15 * 60)).unwrap_or((false, "TermAI gave no answer.".into()))
+        }
         t if crate::agent_files::is_file_tool(t) => {
             let path = args["path"].as_str().unwrap_or("").to_string();
             let (host, resolved) = file_target(sh, &path);
@@ -1849,13 +1952,15 @@ pub struct Place<'a> {
     pub local_tools_off: bool,
     /// TermAI's credential tools (mcp__termai__ask_secret, …) are offered.
     pub cred_tools: bool,
+    /// TermAI's thread tools (mcp__termai__list_threads, …) are offered.
+    pub cross_tools: bool,
 }
 
 /// The first message for a new agent conversation: where it is working and what it sees.
 /// The "Credentials" part of the preamble when TermAI's credential tools are offered.
 pub const CREDENTIALS_RULES: &str = "Credentials (passwords, passphrases, usernames, tokens, 2FA codes):\n\
-- Just run the command that needs them (e.g. `sudo apt update`, `git push`, `docker login -u deploy --password-stdin`). When it waits at a prompt, call mcp__termai__ask_secret (kind, label, target, and the job_id if you have one): TermAI shows the person a secure prompt and types their answer straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\".\n\
-- For logins with several prompts, call mcp__termai__request_credentials first (one card for e.g. username + token), then mcp__termai__send_secret with each handle when its prompt appears (submit: \"eof\" for --password-stdin).\n\
+- Just run the command that needs them (e.g. `sudo apt update`, `git push`, `docker login -u deploy`), never with --password-stdin or other ways of reading a secret that show typing. When it waits at its password prompt, call mcp__termai__ask_secret (kind, label, target, and the job_id if you have one): TermAI shows the person a secure prompt and types their answer straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\". TermAI types only at a password prompt it can see; otherwise you get an error and nothing is typed.\n\
+- For logins with several prompts, call mcp__termai__request_credentials first (one card for e.g. username + token), then mcp__termai__send_secret with each handle when its prompt appears.\n\
 - If those tools are not available to you, still just run the command: TermAI notices the prompt and asks the person itself.\n\
 - NEVER ask the person to paste or type a secret into chat, and never put one on a command line, in an environment variable or in a file (no `echo pw | sudo -S`, no --password=…, no -p<pw>). If they decline, choose another way or stop.";
 
@@ -1901,6 +2006,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
         "You are running inside TermAI, a terminal app, beside the user's local shell. Your terminal tool runs on this computer.".to_string()
     };
     let place = if p.cred_tools { format!("{place}\n\n{CREDENTIALS_RULES}") } else { place };
+    let place = if p.cross_tools { format!("{place}\n\n{}", crate::crosstalk::rules(MCP_TOOL_PREFIX)) } else { place };
     let screen = screen.trim();
     if screen.is_empty() {
         format!("<context>\n{place}\n</context>\n\n")
@@ -1956,7 +2062,7 @@ mod tests {
 
     #[test]
     fn remote_preamble_says_where_it_is() {
-        let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "C:\\Users\\me", local_tools_off: false, cred_tools: false };
+        let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "C:\\Users\\me", local_tools_off: false, cred_tools: false, cross_tools: false };
         let t = context_preamble(&p, "");
         assert!(t.contains("remote Linux/Unix server, \"web-01\""), "{t}");
         assert!(t.contains("as the user `deploy`"));
@@ -1992,7 +2098,7 @@ mod tests {
         };
         for local_tools_off in [false, true] {
             for cred_tools in [false, true] {
-                let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "/home/me", local_tools_off, cred_tools };
+                let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "/home/me", local_tools_off, cred_tools, cross_tools: false };
                 let t = context_preamble(&p, "");
                 assert!(!t.contains("Windows) PC"), "{t}");
                 assert!(!t.contains("C:\\"), "{t}");

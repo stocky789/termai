@@ -62,6 +62,8 @@ pub struct ChatItem {
     /// On the person's prompt: who answered, and how long and how many tokens it took
     /// (the AI card's header chips; kept by ai_timeline.rs).
     pub turn: Option<TurnInfo>,
+    /// On a prompt: it came from another thread's agent, not from the person (crosstalk.rs).
+    pub via: Option<crate::crosstalk::Peer>,
 }
 
 /// What the AI card of one turn shows in its header.
@@ -91,6 +93,8 @@ pub enum ItemKind {
     Nudge,
     /// One action of the built-in agent (the item's text is what the model wrote with it).
     Step(Box<Step>),
+    /// Something another thread's agent did in this thread (crosstalk.rs).
+    Remote(Box<crate::crosstalk::Remote>),
 }
 
 /// One tool call of the built-in agent and what came of it.
@@ -104,6 +108,8 @@ pub struct Step {
     pub output: String,
     pub secs: f64,
     pub exit: Option<i32>,
+    /// The other thread a thread tool acts on (crosstalk.rs), once it is known.
+    pub cross: Option<crate::crosstalk::Peer>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,7 +129,7 @@ pub enum StepState {
 
 impl Step {
     pub fn new(call: ai::ToolCall) -> Self {
-        Self { call, state: StepState::Working, result: None, output: String::new(), secs: 0.0, exit: None }
+        Self { call, state: StepState::Working, result: None, output: String::new(), secs: 0.0, exit: None, cross: None }
     }
     /// The command, text or keys the step is about, for one-line display.
     pub fn subject(&self) -> String {
@@ -137,6 +143,7 @@ impl Step {
             "read_file" | "edit_file" | "write_file" => c.str("path"),
             "ask_secret" | "request_credentials" => c.str("label"),
             "send_secret" => "a collected secret".to_string(),
+            t if crate::crosstalk::is_tool(t) => crate::crosstalk::brief(t, &c.args, true).text,
             other => other.to_string(),
         }
     }
@@ -177,18 +184,18 @@ pub fn key_bytes(k: &str) -> Option<&'static [u8]> {
 
 impl ChatItem {
     pub fn user(text: String) -> Self {
-        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None }
+        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
     }
     pub fn assistant(text: String) -> Self {
         let commands = ai::extract_commands(&text);
         let ran = vec![false; commands.len()];
-        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None }
+        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
     }
     pub fn notice(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None }
+        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
     }
     pub fn of(kind: ItemKind) -> Self {
-        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None }
+        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None }
     }
     pub fn is_message(&self) -> bool {
         matches!(self.kind, ItemKind::Message)
@@ -339,6 +346,10 @@ pub struct Session {
     pub cred_handled: f64,
     /// The last value typed at a prompt: (time, what), to spot "Sorry, try again".
     pub cred_last: Option<(f64, String)>,
+    /// A command (or typing) from another thread's agent going on in this shell (crosstalk.rs).
+    pub remote: Option<crate::crosstalk::RemoteRun>,
+    /// A coding agent's thread-tool calls, by tool call id: the thread each acts on.
+    pub cross_calls: HashMap<String, crate::crosstalk::Peer>,
 }
 
 /// A coding agent's `terminal/create` command typed into the live shell: watched until
@@ -460,6 +471,8 @@ pub struct App {
     popup_was_open: bool,
     /// `--agent-test`: (goal, log file, session id once opened, started at, goal sent).
     agent_test: Option<AgentTest>,
+    /// What agents have going on in other threads (crosstalk.rs).
+    pub(crate) cross: crate::crosstalk::Hub,
 }
 
 /// One toast notification.
@@ -549,6 +562,7 @@ impl App {
             shot_requested: false,
             frames: 0,
             agent_test: None,
+            cross: Default::default(),
             zoom: Default::default(),
             fonts_applied: None,
             backdrop_window: crate::glass::window(cc),
@@ -1297,6 +1311,7 @@ impl App {
             shell: if s.is_local { "a local shell".into() } else { "an SSH session".into() },
             screen: crate::credentials::redact(&s.term.context_text(st.context_lines, vault::CONTEXT_MAX_CHARS)).into_owned(),
             autonomy: st.autonomy.clone(),
+            threads: st.cross_threads,
         }
     }
 
@@ -1312,7 +1327,7 @@ impl App {
                 }
                 c
             }
-            None => ai::SessionContext { host: "no session".into(), os_hint: String::new(), shell: "a shell".into(), screen: String::new(), autonomy: self.vault.settings.ai.autonomy.clone() },
+            None => ai::SessionContext { host: "no session".into(), os_hint: String::new(), shell: "a shell".into(), screen: String::new(), autonomy: self.vault.settings.ai.autonomy.clone(), threads: false },
         };
         let mut history = history;
         if mode == ai::Mode::Agent {
@@ -1342,7 +1357,11 @@ impl App {
         let mut out = vec![];
         for c in chat {
             match &c.kind {
-                ItemKind::Message | ItemKind::Nudge => out.push(Msg::new(c.role, c.text.clone())),
+                ItemKind::Message | ItemKind::Nudge => match &c.via {
+                    // From another thread's agent: the model is told who is speaking.
+                    Some(p) => out.push(Msg::new(c.role, format!("{}{}", p.preamble(), c.text))),
+                    None => out.push(Msg::new(c.role, c.text.clone())),
+                },
                 ItemKind::Step(st) => {
                     out.push(Msg { role: Role::Assistant, text: c.text.clone(), calls: vec![st.call.clone()], tool_id: None });
                     // Every call needs an answer, also when the person stopped the agent.
@@ -1359,6 +1378,12 @@ impl App {
     }
 
     pub fn send_chat(&mut self, sid: u64, text: String, ctx: &egui::Context) {
+        self.send_chat_via(sid, text, None, ctx);
+    }
+
+    /// [`send_chat`], or a message from another thread's agent (`via`: shown as its
+    /// prompt, and the AI is told who is speaking; crosstalk.rs).
+    pub(crate) fn send_chat_via(&mut self, sid: u64, text: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
         let engine = self.vault.settings.ai.agent_engine.clone();
         let Some(s) = self.session_mut(sid) else { return };
         if text.trim().is_empty() || s.thinking {
@@ -1366,14 +1391,18 @@ impl App {
         }
         // A paused thread: reconnect, then send it.
         if s.paused.is_some() {
-            self.wake_thread(sid, Some(crate::threads::Queued::Prompt(text)), None, ctx);
+            let then = match via {
+                Some(p) => crate::threads::Queued::From(p, text),
+                None => crate::threads::Queued::Prompt(text),
+            };
+            self.wake_thread(sid, Some(then), None, ctx);
             return;
         }
         let acp_engine = s.agent_mode && engine != "builtin";
         // What is sent shows in the timeline (even if the AI cards were hidden).
         s.ai_hidden = false;
         // TermAI's own slash commands (agents' own commands go to the agent).
-        if let Some(rest) = text.trim().strip_prefix('/') {
+        if let Some(rest) = text.trim().strip_prefix('/').filter(|_| via.is_none()) {
             let (name, arg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
             let agent_has = acp_engine && s.acp_commands.iter().any(|c| c.name == name);
             if !agent_has && self.builtin_slash(sid, name, arg, ctx) {
@@ -1381,13 +1410,15 @@ impl App {
             }
         }
         if acp_engine {
-            self.send_acp(sid, text, engine, ctx);
+            self.send_acp(sid, text, engine, via, ctx);
             return;
         }
         let plan = self.vault.settings.ai.autonomy == "plan";
         let lines = self.vault.settings.ai.context_lines;
         let Some(s) = self.session_mut(sid) else { return };
-        s.chat.push(ChatItem::user(text));
+        let mut item = ChatItem::user(text);
+        item.via = via;
+        s.chat.push(item);
         s.thinking = true;
         let mode = if s.agent_mode && plan {
             ai::Mode::Plan
@@ -1548,7 +1579,7 @@ impl App {
         }
         if agent_fast {
             // The agent has its own /fast toggle.
-            self.send_acp(sid, "/fast".into(), engine, ctx);
+            self.send_acp(sid, "/fast".into(), engine, None, ctx);
             return;
         }
         if let Some(s) = self.session_mut(sid) {
@@ -1625,6 +1656,8 @@ impl App {
             Hold(String),
         }
         let st = self.vault.settings.ai.clone();
+        // A thread tool: the thread it names, for its row.
+        let cross = if crate::crosstalk::is_tool(&call.name) { self.cross_peer_of(sid, &call.args) } else { None };
         let Some(s) = self.session_mut(sid) else { return };
         let (running, steps) = s.agent.as_ref().map(|a| (a.running.clone(), a.steps)).unwrap_or((None, 0));
         let max = st.max_agent_steps;
@@ -1638,6 +1671,8 @@ impl App {
                         StepState::Failed,
                         format!("Not run: `{}` is still running. Use wait to keep watching it, send_input to answer it, or send_input with key ctrl_c to stop it first. (If its shell prompt is already back, call wait with 2 seconds and TermAI will notice.)", r.command),
                     )
+                } else if s.remote.is_some() {
+                    Next::Now(StepState::Failed, "Not run: another thread's agent is running a command in this shell right now. Call wait with a few seconds, then try again.".into())
                 } else if max > 0 && steps >= max {
                     Next::Limit(max)
                 } else if st.may_auto_run(&cmd) {
@@ -1647,6 +1682,15 @@ impl App {
                 }
             }
             "wait" => Next::Start,
+            // The thread tools (crosstalk.rs): looking never asks; acting follows Permissions.
+            t if crate::crosstalk::only_reads(t) => Next::Start,
+            "run_in_thread" if !call.str("command").trim().is_empty() && !st.may_auto_run(&call.str("command")) => Next::Approve,
+            "send_to_thread" if call.str("key").is_empty() && !call.str("text").is_empty() && st.autonomy == "ask" => Next::Approve,
+            "run_in_threads" if !call.str("command").trim().is_empty() && !st.may_auto_run(&call.str("command")) => Next::Approve,
+            // Writing a file on another host: as write_file here.
+            "copy_between_threads" if !ai::file_tool_may_auto_run(&st, "write_file") => Next::Approve,
+            "message_thread" | "open_thread" | "stop_thread" if !matches!(st.autonomy.as_str(), "full" | "safe") => Next::Approve,
+            t if crate::crosstalk::is_tool(t) => Next::Start,
             "send_input" if s.cred.is_some() => Next::Hold(
                 "Not sent: the person is entering credentials in TermAI's secure prompt for the running command. Don't type into it now; TermAI tells you here when they are done.".into(),
             ),
@@ -1683,7 +1727,7 @@ impl App {
             }
             other => Next::Now(
                 StepState::Failed,
-                format!("There is no tool called {other}. Use run_command, wait, send_input, ask_secret, request_credentials, send_secret, ask_user, read_file, edit_file or write_file."),
+                format!("There is no tool called {other}. Use run_command, wait, send_input, ask_secret, request_credentials, send_secret, ask_user, read_file, edit_file, write_file or the thread tools."),
             ),
         };
         if matches!(next, Next::Approve) && crate::agent_files::changes_files(&call.name) {
@@ -1693,6 +1737,7 @@ impl App {
             }
         }
         let mut step = Step::new(call);
+        step.cross = cross;
         let mut item = ChatItem::of(ItemKind::Step(Box::new(step.clone())));
         item.text = note;
         match next {
@@ -1781,6 +1826,12 @@ impl App {
         }
         let Some(agent) = s.agent.as_mut() else { return };
         agent.waiting_approval = false;
+        if crate::crosstalk::is_tool(&call.name) {
+            // Answered by crosstalk.rs, at once or when the other thread is done.
+            self.cross_call(sid, &call.name, &call.args, crate::crosstalk::Reply::Step(call.id.clone()), ctx);
+            ctx.request_repaint();
+            return;
+        }
         if let Some(target) = file_target {
             // File tools don't use the terminal: they run in the background and
             // agent_tick picks up the result.
@@ -2271,6 +2322,7 @@ impl App {
         self.acp_poll(ctx);
         self.cred_tick(ctx);
         self.agent_tick(ctx);
+        self.cross_tick(ctx);
         for s in &mut self.sessions {
             crate::ai_timeline::anchor_items(s);
         }
@@ -3225,6 +3277,8 @@ impl Session {
             cred_next: 1,
             cred_handled: -1.0,
             cred_last: None,
+            remote: None,
+            cross_calls: HashMap::new(),
         }
     }
 }
@@ -3512,6 +3566,7 @@ impl App {
     /// its session, so its modes, models and options show up.
     pub fn start_acp(&mut self, sid: u64, agent: &vault::AcpAgent, ctx: &egui::Context) -> Result<(), String> {
         let pass_keys = self.vault.settings.ai.acp_pass_keys && !self.demo;
+        let cross = self.vault.settings.ai.cross_threads;
         let remote = self.sessions.iter().find(|s| s.id == sid).map(|s| !s.is_local).unwrap_or(false);
         let meta = acp_start_meta(&agent.id, &agent.command, &self.vault.settings.ai, remote);
         let Some(s) = self.session_mut(sid) else { return Err("No session.".into()) };
@@ -3550,6 +3605,10 @@ impl App {
             // Every agent gets the credential tools (ask_secret, …) for commands it runs
             // in the person's shell or on a hidden SSH channel.
             c.offer_credential_tools();
+        }
+        // And the thread tools (list_threads, run_in_thread, message_thread, …; crosstalk.rs).
+        if cross {
+            c.offer_cross_tools();
         }
         c.connect();
         s.acp = Some(c);
@@ -3596,7 +3655,7 @@ impl App {
     }
 
     /// Agent mode with an ACP agent: start it for this session if needed, then send the goal.
-    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, ctx: &egui::Context) {
+    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
         let Some(agent) = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).cloned() else {
             if let Some(s) = self.session_mut(sid) {
                 s.chat.push(ChatItem::notice("That agent isn't set up any more. Pick one in Settings → AI."));
@@ -3614,7 +3673,9 @@ impl App {
         let tools_off = is_claude_agent(&agent.id, &agent.command);
         if let Err(e) = self.start_acp(sid, &agent, ctx) {
             if let Some(s) = self.session_mut(sid) {
-                s.chat.push(ChatItem::user(text));
+                let mut item = ChatItem::user(text);
+                item.via = via;
+                s.chat.push(item);
                 s.chat.push(ChatItem::notice(e));
             }
             return;
@@ -3630,6 +3691,11 @@ impl App {
         let moved = !first && !s.is_local && cwd.is_some() && cwd != s.acp_cwd;
         s.acp_cwd = cwd.clone();
         let shown = text.clone();
+        // From another thread's agent: the agent is told who is speaking.
+        let text = match &via {
+            Some(p) => format!("{}{text}", p.preamble()),
+            None => text,
+        };
         // An agent that starts without the conversation so far (resumed thread, restart).
         let recap = if first { crate::threads::recap(&s.chat, crate::threads::RECAP_CHARS) } else { String::new() };
         let text_sent = if moved { format!("<context>\nThe person's shell on the server is now in `{}`.\n</context>\n\n{text}", cwd.as_deref().unwrap_or("")) } else { text };
@@ -3646,6 +3712,7 @@ impl App {
                 local_cwd: &local_cwd,
                 local_tools_off: tools_off && !s.is_local,
                 cred_tools: s.acp.as_ref().is_some_and(|c| c.offers_tools()),
+                cross_tools: s.acp.as_ref().is_some_and(|c| c.offers_cross_tools()),
             };
             format!("{}{recap}{full}{text}", crate::acp::context_preamble(&place, &screen))
         } else if context_lines == 0 {
@@ -3656,7 +3723,9 @@ impl App {
             if recent.trim().is_empty() { format!("{full}{text}") } else { format!("<context>\nTerminal output since your last message:\n```\n{}\n```\n</context>\n\n{full}{text}", recent.trim()) }
         };
         s.acp_mark = s.term.mark();
-        s.chat.push(ChatItem::user(shown));
+        let mut item = ChatItem::user(shown);
+        item.via = via;
+        s.chat.push(item);
         s.thinking = true;
         s.acp_open_msg = false;
         if let Some(c) = s.acp.as_ref() {
@@ -3671,6 +3740,7 @@ impl App {
         let ai_settings = self.vault.settings.ai.clone();
         let mut models_changed = false;
         let mut cred_calls = vec![];
+        let mut cross_calls = vec![];
         for s in &mut self.sessions {
             let Some(c) = s.acp.as_ref() else { continue };
             let evs: Vec<crate::acp::AcpEvent> = c.events.try_iter().collect();
@@ -3793,7 +3863,8 @@ impl App {
                                     if terminal.is_some() {
                                         *term = terminal;
                                     }
-                                    if let Some(x) = title {
+                                    // (A thread tool's row keeps the name TermAI gave it.)
+                                    if let Some(x) = title.filter(|_| !s.cross_calls.contains_key(&id)) {
                                         item.text = x;
                                     }
                                     break;
@@ -3827,6 +3898,11 @@ impl App {
                             ("command_output" | "stop_command", _) => true,
                             // Asking the person for a password in TermAI's own secure card.
                             (t, _) if crate::acp::is_cred_tool(t) => true,
+                            // Looking at the other threads changes nothing.
+                            (t, _) if crate::crosstalk::only_reads(t) => true,
+                            // Closing a thread it opened itself; a copy writes a file, as write_file does.
+                            ("close_thread", _) => true,
+                            ("copy_between_threads", _) => ai::file_tool_may_auto_run(&ai_settings, "write_file"),
                             // TermAI's file tools: as for the built-in agent (reads count as read-only commands).
                             (t, _) if crate::agent_files::is_file_tool(t) => ai::file_tool_may_auto_run(&ai_settings, t),
                             (_, "full") => true,
@@ -3860,6 +3936,7 @@ impl App {
                         s.acp_open_msg = false;
                     }
                     E::Credential(call) => cred_calls.push((s.id, call)),
+                    E::Cross(call) => cross_calls.push((s.id, call)),
                     E::RunInShell(run) => {
                         if acp_shell_free(s, now) {
                             acp_type_in_shell(s, run, now);
@@ -3903,6 +3980,9 @@ impl App {
         for (sid, call) in cred_calls {
             self.acp_cred_call(sid, call, ctx);
         }
+        for (sid, call) in cross_calls {
+            self.acp_cross_call(sid, call, ctx);
+        }
     }
 
     pub fn answer_permission(&mut self, sid: u64, item: usize, option: Option<String>) {
@@ -3922,6 +4002,8 @@ impl App {
 
     pub fn stop_agent(&mut self, sid: u64) {
         let ctx = self.ctx.clone();
+        // What it has going on in other threads stops with it.
+        self.cross_cancel_from(sid);
         let Some(s) = self.session_mut(sid) else { return };
         // A credential card an agent asked for goes with it (one for a detected prompt
         // stays: the command still waits for the person).
@@ -3977,6 +4059,7 @@ pub fn acp_shell_free(s: &Session, now: f64) -> bool {
         && s.status == Status::Connected
         && s.acp_shell.is_none()
         && s.agent.is_none()
+        && s.remote.is_none()
         && t.integration
         && t.at_prompt()
         && t.running_block().is_none()

@@ -413,21 +413,7 @@ async fn write_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileErr
                 Err(e) => match sftp_err(e) {
                     FileErr::NotFound if !exists => {
                         // Create the missing folders, then try again.
-                        let mut dir = String::new();
-                        let parts: Vec<&str> = path.split('/').collect();
-                        for p in &parts[..parts.len().saturating_sub(1)] {
-                            if p.is_empty() {
-                                dir.push('/');
-                                continue;
-                            }
-                            if !dir.is_empty() && !dir.ends_with('/') {
-                                dir.push('/');
-                            }
-                            dir.push_str(p);
-                            if !s.try_exists(dir.as_str()).await.unwrap_or(false) {
-                                s.create_dir(dir.as_str()).await.map_err(sftp_err)?;
-                            }
-                        }
+                        make_folders(&s, path).await?;
                         s.open_with_flags(path, flags).await.map_err(sftp_err)?
                     }
                     other => return Err(other),
@@ -563,6 +549,144 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
     }
 }
 
+// ---------- copying between hosts (crosstalk.rs) ----------
+
+/// The biggest file copy_between_threads moves (it streams, so memory is no limit).
+pub const COPY_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// (is a folder, size, Unix mode) of `path`, None when nothing is there.
+async fn stat(host: &Host, path: &str) -> Result<Option<(bool, u64, Option<u32>)>, FileErr> {
+    match host {
+        Host::Local => match tokio::fs::metadata(path).await {
+            Ok(md) => {
+                #[cfg(unix)]
+                let mode = Some(std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777);
+                #[cfg(not(unix))]
+                let mode = None;
+                Ok(Some((md.is_dir(), md.len(), mode)))
+            }
+            Err(e) => match io_err(e) {
+                FileErr::NotFound => Ok(None),
+                other => Err(other),
+            },
+        },
+        Host::Ssh(ssh) => {
+            let s = sftp(ssh).await?;
+            match s.metadata(path).await {
+                Ok(md) => Ok(Some((md.is_dir(), md.len(), md.permissions.map(|p| p & 0o7777)))),
+                Err(e) => match sftp_err(e) {
+                    FileErr::NotFound => Ok(None),
+                    other => Err(other),
+                },
+            }
+        }
+    }
+}
+
+/// Copies one file from `from` on `src` to `to` on `dst` (either may be this computer
+/// or an SSH host), streamed through TermAI. A `to` that is a folder (or ends with a
+/// slash) takes the file under its own name; missing folders are made; the Unix mode
+/// is kept where both sides have one. Returns (bytes, where it was written).
+pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, String), String> {
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    if from.trim().is_empty() || to.trim().is_empty() {
+        return Err("Both paths are needed.".into());
+    }
+    let from = absolute(src, from).await;
+    let mut to = absolute(dst, to).await;
+    let (size, mode) = match stat(src, &from).await {
+        Ok(Some((true, _, _))) => return Err(format!("{from} is a folder. Pack it first (tar czf) and copy the archive.")),
+        Ok(Some((false, n, _))) if n > COPY_MAX_BYTES => return Err(format!("{from} is {:.1} GB, too big to copy through TermAI. Use scp or rsync between the hosts.", n as f64 / 1_073_741_824.0)),
+        Ok(Some((false, n, mode))) => (n, mode),
+        Ok(None) => return Err(format!("{from} does not exist.")),
+        Err(e) => return Err(describe(e, &from, src, false)),
+    };
+    let into_folder = to.ends_with('/') || to.ends_with('\\') || matches!(stat(dst, &to).await, Ok(Some((true, _, _))));
+    if into_folder {
+        let windows = matches!(dst, Host::Local) && cfg!(windows);
+        to = join(&to, file_name(&from), windows);
+    }
+    let mut reader: Box<dyn AsyncRead + Unpin + Send> = match src {
+        Host::Local => Box::new(tokio::fs::File::open(&from).await.map_err(|e| describe(io_err(e), &from, src, false))?),
+        Host::Ssh(ssh) => {
+            let s = sftp(ssh).await.map_err(|e| describe(e, &from, src, false))?;
+            Box::new(s.open(from.as_str()).await.map_err(|e| describe(sftp_err(e), &from, src, false))?)
+        }
+    };
+    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = match dst {
+        Host::Local => {
+            if let Some(dir) = std::path::Path::new(&to).parent().filter(|d| !d.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(dir).await.map_err(|e| describe(io_err(e), &to, dst, true))?;
+            }
+            Box::new(tokio::fs::File::create(&to).await.map_err(|e| describe(io_err(e), &to, dst, true))?)
+        }
+        Host::Ssh(ssh) => {
+            use russh_sftp::protocol::OpenFlags;
+            let s = sftp(ssh).await.map_err(|e| describe(e, &to, dst, true))?;
+            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
+            let f = match s.open_with_flags(to.as_str(), flags).await {
+                Ok(f) => f,
+                Err(e) => match sftp_err(e) {
+                    FileErr::NotFound => {
+                        make_folders(&s, &to).await.map_err(|e| describe(e, &to, dst, true))?;
+                        s.open_with_flags(to.as_str(), flags).await.map_err(|e| describe(sftp_err(e), &to, dst, true))?
+                    }
+                    other => return Err(describe(other, &to, dst, true)),
+                },
+            };
+            Box::new(f)
+        }
+    };
+    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, &mut reader);
+    let n = tokio::io::copy_buf(&mut reader, &mut writer).await.map_err(|e| format!("The copy stopped after it began ({e}); {to} may be incomplete."))?;
+    writer.shutdown().await.map_err(|e| format!("Could not finish writing {to}: {e}"))?;
+    drop(writer);
+    if n != size {
+        return Err(format!("Only {n} of {size} bytes arrived; {to} is incomplete (did the file change while it was copied?)."));
+    }
+    // The mode comes along (a script stays executable); not worth failing the copy for.
+    if let Some(mode) = mode {
+        match dst {
+            Host::Ssh(ssh) => {
+                if let Ok(s) = sftp(ssh).await {
+                    let mut a = russh_sftp::protocol::FileAttributes::empty();
+                    a.permissions = Some(mode);
+                    let _ = s.set_metadata(to.as_str(), a).await;
+                }
+            }
+            Host::Local => {
+                #[cfg(unix)]
+                let _ = tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(mode)).await;
+            }
+        }
+    }
+    Ok((n, to))
+}
+
+/// Makes the folders above `path` that are missing.
+async fn make_folders(s: &russh_sftp::client::SftpSession, path: &str) -> Result<(), FileErr> {
+    let mut dir = String::new();
+    let parts: Vec<&str> = path.split('/').collect();
+    for p in &parts[..parts.len().saturating_sub(1)] {
+        if p.is_empty() {
+            dir.push('/');
+            continue;
+        }
+        if !dir.is_empty() && !dir.ends_with('/') {
+            dir.push('/');
+        }
+        dir.push_str(p);
+        if !s.try_exists(dir.as_str()).await.unwrap_or(false) {
+            s.create_dir(dir.as_str()).await.map_err(sftp_err)?;
+        }
+    }
+    Ok(())
+}
+
 // ---------- previews for the approval card ----------
 
 /// What an edit or write will change, worked out before the person presses Run.
@@ -629,6 +753,32 @@ pub fn request_preview(call: ToolCall, host: Host, path: String, ctx: egui::Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_streams_a_file_and_names_it_in_a_folder() {
+        let dir = std::env::temp_dir().join(format!("termai-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        // Bigger than one buffer, and not text.
+        let data: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let src = dir.join("in").join("build.bin");
+        std::fs::write(&src, &data).unwrap();
+        let p = |x: &std::path::Path| x.to_string_lossy().to_string();
+        let rt = crate::session::runtime();
+        // To a file path, in a folder that isn't there yet.
+        let to = dir.join("out").join("deep").join("copy.bin");
+        let (n, at) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&to))).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(std::fs::read(&at).unwrap(), data);
+        // To a folder: it keeps its name.
+        let (_, at) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&dir.join("out")))).unwrap();
+        assert!(at.ends_with("build.bin"), "{at}");
+        assert_eq!(std::fs::read(&at).unwrap(), data);
+        // A folder or a missing file is refused with words the agent can act on.
+        assert!(rt.block_on(copy(&Host::Local, &p(&dir.join("in")), &Host::Local, &p(&to))).unwrap_err().contains("folder"));
+        assert!(rt.block_on(copy(&Host::Local, &p(&dir.join("nope")), &Host::Local, &p(&to))).unwrap_err().contains("does not exist"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn paths_resolve_against_the_shell_folder() {
