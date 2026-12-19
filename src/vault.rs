@@ -284,9 +284,9 @@ impl AiSettings {
     pub fn base_url(&self) -> &str {
         self.openai_base_url.trim().trim_end_matches('/')
     }
-    /// Whether `known_models` is the current service's list.
-    pub fn models_listed(&self) -> bool {
-        !self.known_models.is_empty() && self.known_models_url == self.base_url()
+    /// Whether `known_models` is the list of the service at `url`.
+    pub fn models_listed(&self, url: &str) -> bool {
+        !self.known_models.is_empty() && self.known_models_url == url
     }
     /// The models the pickers offer: the ticked ones, with the one in use first if it isn't ticked.
     pub fn model_choices(&self) -> Vec<&str> {
@@ -478,6 +478,16 @@ pub struct Settings {
     /// A command waiting at a password / passphrase / username / 2FA prompt gets
     /// TermAI's secure credential card (Settings › Behaviour).
     pub detect_password_prompts: bool,
+    /// Check for new versions at start and every few hours (Settings › Updates).
+    pub update_check: bool,
+    /// Download a new version in the background so it installs with one click.
+    pub update_download: bool,
+    /// Put a downloaded update in place when TermAI closes.
+    pub update_on_quit: bool,
+    /// A release the person chose to skip ("1.2.0+57", update::Release::key).
+    pub update_skip: String,
+    /// The version that ran last, to say "Updated to …" once after an update.
+    pub last_version: String,
 }
 
 pub const LOOK_REV: u32 = 4;
@@ -506,6 +516,11 @@ impl Default for Settings {
             autocomplete: true,
             complete_descriptions: true,
             detect_password_prompts: true,
+            update_check: true,
+            update_download: true,
+            update_on_quit: false,
+            update_skip: String::new(),
+            last_version: String::new(),
         }
     }
 }
@@ -540,6 +555,10 @@ pub struct Vault {
     /// Folders the shell visited (OSC 7), per host id ("local" for local tabs), for
     /// `cd` completion, jumps and the bar's recent-folders menu (complete.rs).
     pub dirs: std::collections::BTreeMap<String, Vec<RecentDir>>,
+    /// The vault file was there but couldn't be read (damaged, or from a newer TermAI).
+    /// `save` then leaves it alone rather than replacing it with this empty vault.
+    #[serde(skip)]
+    pub load_failed: bool,
 }
 
 /// A folder the shell visited: how often and when last (frecency, see complete::frecency).
@@ -560,15 +579,29 @@ impl Vault {
         }
     }
 
+    /// The credential-store accounts this vault's hosts, keys and AI settings use.
+    pub fn keyring_accounts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.hosts.iter().map(|h| format!("host:{}", h.id)).collect();
+        out.extend(self.keys.iter().map(|k| format!("key:{}", k.id)));
+        out.push(crate::ai::OPENAI_KEY.into());
+        out.push(VAULT_KEY_ACCOUNT.into());
+        out
+    }
+
     pub fn load() -> Self {
         let path = Self::path();
         let mut v: Vault = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
+                // Keep a copy of what couldn't be read; the file itself is never overwritten.
+                let _ = std::fs::copy(&path, path.with_extension(format!("json.unreadable-{}", now_secs())));
+                Vault { load_failed: true, ..Self::default() }
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => Vault { load_failed: true, ..Self::default() },
         };
         v.migrate();
         // Not in tests: a vault key from the mock keychain would make the real keys unreadable.
-        if v.unseal_keys() && !cfg!(test) {
+        if v.unseal_keys() && !cfg!(test) && !v.load_failed {
             let _ = v.save();
         }
         v
@@ -649,6 +682,9 @@ impl Vault {
 
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::path();
+        if self.load_failed {
+            anyhow::bail!("{} couldn't be read at start, so it was left unchanged", path.display());
+        }
         write_private(&path, self.disk_json()?.as_bytes())?;
         // Threads and icons live under this folder too.
         #[cfg(unix)]

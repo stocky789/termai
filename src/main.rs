@@ -24,8 +24,11 @@ mod editor;
 mod focus;
 mod fonts;
 mod glass;
+mod handoff;
 mod host_icons;
+mod launch;
 mod pages;
+mod policy;
 mod session;
 mod shell_integration;
 #[cfg(test)]
@@ -39,12 +42,17 @@ mod threads;
 mod threads_ui;
 #[cfg(target_os = "linux")]
 mod keychain;
+mod update;
+mod update_ui;
 mod vault;
+#[cfg(windows)]
+mod winplat;
 mod workspace;
 mod zoom;
 
 use eframe::egui;
 
+#[derive(Default)]
 pub struct Options {
     pub screenshot: Option<std::path::PathBuf>,
     /// Starts on a demo screen with sample data (also used for screenshots):
@@ -56,11 +64,27 @@ pub struct Options {
     pub agent_test: Option<(String, std::path::PathBuf)>,
     /// Start at this interface zoom (`--zoom 1.5` or env `TERMAI_ZOOM=1.5`), e.g. for screenshots.
     pub zoom: Option<f32>,
+    /// `--cwd <dir>`: the first local shell starts there.
+    pub cwd: Option<std::path::PathBuf>,
+    /// A positional `ssh://[user@]host[:port]` link (the protocol handler), or why it was refused.
+    pub ssh_url: Option<Result<launch::SshUrl, String>>,
+    /// `--purge-data`: delete TermAI's files and keychain entries, then exit without a window.
+    pub purge_data: bool,
 }
 
 fn parse_args() -> Options {
-    let mut o = Options { screenshot: None, demo: None, agent_test: None, zoom: std::env::var("TERMAI_ZOOM").ok().and_then(|z| z.parse().ok()) };
-    let mut args = std::env::args().skip(1);
+    let mut o = Options { zoom: std::env::var("TERMAI_ZOOM").ok().and_then(|z| z.parse().ok()), ..Default::default() };
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // A link comes from a web page through the protocol handler (`termai.exe "%1"`): it
+    // comes first and must be the only argument, so a crafted link can't smuggle in options.
+    if launch::is_link_launch(&argv) {
+        o.ssh_url = Some(match argv.as_slice() {
+            [url] => launch::parse_ssh_url(url),
+            _ => Err("A link must be the only argument.".into()),
+        });
+        return o;
+    }
+    let mut args = argv.into_iter();
     let mut goal = None;
     let mut log = None;
     while let Some(a) = args.next() {
@@ -70,6 +94,10 @@ fn parse_args() -> Options {
             "--agent-test" => goal = args.next(),
             "--agent-log" => log = args.next().map(std::path::PathBuf::from),
             "--zoom" => o.zoom = args.next().and_then(|z| z.trim_end_matches('%').parse::<f32>().ok()).map(|z| if z > 5.0 { z / 100.0 } else { z }),
+            "--cwd" => o.cwd = args.next().map(|d| launch::cwd_arg(&d)),
+            "--purge-data" => o.purge_data = true,
+            // Restarted after an update (winplat::register_restart): a normal start.
+            "--restored" => {}
             _ => {}
         }
     }
@@ -80,7 +108,27 @@ fn parse_args() -> Options {
 }
 
 fn main() -> eframe::Result {
+    // Default-terminal switches, and the COM server for console sessions (handoff.rs).
+    #[cfg(windows)]
+    if let Some(code) = handoff::startup() {
+        std::process::exit(code);
+    }
+    // The elevated `--apply-update` helper, and cleaning up after the last update (update.rs).
+    if let Some(code) = update::startup() {
+        std::process::exit(code);
+    }
     let opts = parse_args();
+    if opts.purge_data {
+        launch::purge_data();
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        winplat::set_app_user_model_id();
+        if opts.screenshot.is_none() && opts.demo.is_none() && opts.agent_test.is_none() {
+            winplat::register_restart();
+        }
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("TermAI")
         .with_inner_size([1280.0, 800.0])

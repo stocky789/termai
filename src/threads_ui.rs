@@ -454,7 +454,7 @@ impl App {
                 }
                 let s = self.sessions.iter().find(|s| s.id == sid);
                 let ssh = s.is_some_and(|s| !s.is_local && s.status == Status::Connected);
-                let can_reconnect = s.is_some_and(|s| s.is_local || s.host_id.is_some());
+                let can_reconnect = s.is_some_and(|s| (s.is_local && !s.handoff) || s.host_id.is_some());
                 let title = row.title.clone();
                 style::context_menu(&resp, |ui| {
                     ui.set_min_width(220.0);
@@ -711,7 +711,7 @@ impl App {
                 icons(ui);
             });
         }
-        let ai = &self.vault.settings.ai;
+        let ai = &crate::policy::get().effective(&self.vault.settings.ai);
         let model = if ai.openai_model.trim().is_empty() { "No model set".to_string() } else { ai.openai_model.clone() };
         let agent = ai.acp_agents.iter().find(|a| a.id == ai.agent_engine).map(|a| a.name.clone()).unwrap_or_else(|| "TermAI".into());
         if crate::chrome::ai_status_row(ui, &model, collapsed).on_hover_text(format!("Chat: {model}\nAgent: {agent}\nYour own keys and agents, no subscription. Click to change.")).clicked() {
@@ -797,7 +797,7 @@ impl App {
         let mut open: Option<(String, bool)> = None;
         // The AI controls set what the thread's session starts with.
         let mut ai_acts: Vec<crate::workspace::Act> = vec![];
-        let ai = self.vault.settings.ai.clone();
+        let ai = crate::policy::get().effective(&self.vault.settings.ai);
         let engine_name = ai.acp_agents.iter().find(|a| a.id == ai.agent_engine).map(|a| a.name.clone()).unwrap_or_else(|| "TermAI".to_string());
         let no_controls = crate::acp::Controls::default();
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(style::bg_base())).show(ui, |ui| {

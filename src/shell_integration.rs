@@ -321,7 +321,7 @@ mod tests {
         use crate::session::{start_local, SessionCmd, SessionEvent};
         use std::time::{Duration, Instant};
         let bash = if cfg!(windows) { "C:/PROGRA~1/Git/bin/bash.exe --norc -i" } else { "bash --norc -i" };
-        let h = start_local(bash, 100, 30, eframe::egui::Context::default());
+        let h = start_local(bash, None, 100, 30, eframe::egui::Context::default());
         let mut t = Terminal::new(100, 30, 1000);
         let pump = |t: &mut Terminal, secs: f64, until: &dyn Fn(&Terminal) -> bool| {
             let end = Instant::now() + Duration::from_secs_f64(secs);
@@ -353,7 +353,7 @@ mod tests {
     fn real_shell_blocks(shell: &str, fail: &str) {
         use crate::session::{start_local, SessionCmd, SessionEvent};
         use std::time::{Duration, Instant};
-        let h = start_local(shell, 100, 30, eframe::egui::Context::default());
+        let h = start_local(shell, None, 100, 30, eframe::egui::Context::default());
         let mut t = Terminal::new(100, 30, 1000);
         let pump = |t: &mut Terminal, secs: f64, until: &dyn Fn(&Terminal) -> bool| {
             let end = Instant::now() + Duration::from_secs_f64(secs);

@@ -29,6 +29,32 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.2.0] - 2026-12-19
+
+### Major Feature
+
+- TermAI now updates itself. When a new version is out, a button appears in the title bar: one click downloads it, installs it and restarts TermAI. This works for every way of installing it: the Windows app, the AppImage, the tarball, and the .deb, .rpm and Arch packages (these ask for your password, the same as the system's own updates). Updates are signed, and each download is checked before it is installed.
+- Windows installer: each release now has an `.msi` for x64 and Arm PCs. Install just for yourself (no administrator rights) or for everyone, pick the extras you want, and launch TermAI from the last page. New versions upgrade in place and keep your choices, and Modify in Installed apps changes them later. The portable `.zip` is still published.
+- The installer can add a desktop shortcut, add TermAI to `PATH`, add "Open TermAI here" to the right-click menu of folders, open `ssh://` links in TermAI, make TermAI the default terminal app, and install software rendering for virtual machines and remote desktops without a working OpenGL driver (x64). Every option can also be set for silent installs; see the README.
+
+### Minor Feature
+
+- Settings › Updates shows your version and whether it is up to date, with Check now, what's new in the next version, and switches for checking automatically, downloading in the background and installing when TermAI closes.
+- The update button's panel shows what's new and the download's progress, and has Later and Skip this version.
+- One-line installers: `irm …/install.ps1 | iex` on Windows (no administrator rights; adds a Start menu shortcut and an entry in Settings › Apps) and `curl -fsSL …/install.sh | sh` on Linux (picks the right package for your system).
+- After an update, TermAI says which version it updated to.
+- `termai --cwd <folder>` opens the first local shell in that folder.
+- Opening an `ssh://user@host:port` link starts an SSH session, using a matching saved host when there is one.
+- TermAI can be the Windows 11 default terminal app, so command-line programs open in a TermAI tab (needs Windows Terminal installed). Uninstalling TermAI switches it back.
+- Administrators can turn off the AI features, or fix the AI endpoint and model for every user, with the installer or with the `DisableAI`, `AIEndpoint` and `AIModel` policies under `Software\Policies\TermAI`. TermAI then locks those settings.
+- An update installed while TermAI is running closes it and opens it again afterwards.
+- Uninstalling can also delete your TermAI settings, saved hosts and stored passwords: tick the box under Modify › Remove, or uninstall with `PURGEDATA=1`.
+- Installing for everyone can turn on the Windows OpenSSH Authentication Agent, so SSH keys loaded into it work in TermAI right away.
+
+### Miscellaneous
+
+- termai.exe no longer needs the Visual C++ runtime installed.
+
 ## [1.1.1] - 2026-12-19
 
 ### Minor Feature

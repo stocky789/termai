@@ -1126,7 +1126,7 @@ mod tests {
     impl T {
         fn new() -> T {
             let ctx = egui::Context::default();
-            let opts = crate::Options { screenshot: None, demo: Some("test".into()), agent_test: None, zoom: None };
+            let opts = crate::Options { demo: Some("test".into()), ..Default::default() };
             let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), opts);
             let (url, bodies) = fake_ai();
             app.vault.settings.ai.openai_base_url = url;

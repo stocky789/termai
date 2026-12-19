@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: TermAI.TermAI
+PackageVersion: {VERSION}
+InstallerType: wix
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Commands:
+  - termai
+Protocols:
+  - ssh
+ReleaseDate: {RELEASE_DATE}
+AppsAndFeaturesEntries:
+  - UpgradeCode: '{1E112CA7-211D-4DBD-8B5A-7BB9D3CEEC02}'
+# The MSI installs per user by default and per machine with ALLUSERS=1.
+Installers:
+  - Architecture: x64
+    Scope: user
+    InstallerUrl: https://github.com/stocky789/termai/releases/download/v{VERSION}/termai-{VERSION}-windows-x86_64.msi
+    InstallerSha256: {SHA256_X64}
+    InstallerSwitches:
+      Custom: MSIINSTALLPERUSER=1
+  - Architecture: x64
+    Scope: machine
+    InstallerUrl: https://github.com/stocky789/termai/releases/download/v{VERSION}/termai-{VERSION}-windows-x86_64.msi
+    InstallerSha256: {SHA256_X64}
+    InstallerSwitches:
+      Custom: ALLUSERS=1
+  - Architecture: arm64
+    Scope: user
+    InstallerUrl: https://github.com/stocky789/termai/releases/download/v{VERSION}/termai-{VERSION}-windows-aarch64.msi
+    InstallerSha256: {SHA256_ARM64}
+    InstallerSwitches:
+      Custom: MSIINSTALLPERUSER=1
+  - Architecture: arm64
+    Scope: machine
+    InstallerUrl: https://github.com/stocky789/termai/releases/download/v{VERSION}/termai-{VERSION}-windows-aarch64.msi
+    InstallerSha256: {SHA256_ARM64}
+    InstallerSwitches:
+      Custom: ALLUSERS=1
+ManifestType: installer
+ManifestVersion: 1.10.0

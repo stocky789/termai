@@ -1,0 +1,17 @@
+# First winget submission. Later versions are submitted by the winget job in
+# .github/workflows/release.yml (wingetcreate update), which needs a WINGET_TOKEN secret.
+#
+# To submit the first version: copy the three files in this folder, replace {VERSION} with the
+# released version and {SHA256_X64} / {SHA256_ARM64} with the contents of the release's
+# termai-{VERSION}-windows-x86_64.msi.sha256 and -aarch64.msi.sha256 files, and {RELEASE_DATE}
+# with the release date (YYYY-MM-DD), then check and submit them:
+#
+#   winget validate --manifest <folder>
+#   wingetcreate submit --token <github token> <folder>
+#
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+PackageIdentifier: TermAI.TermAI
+PackageVersion: {VERSION}
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

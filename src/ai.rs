@@ -612,10 +612,20 @@ pub fn ask(
     egui_ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
-        let result = call(&settings, mode, &ctx, &history);
+        let result = enforce(settings).and_then(|s| call(&s, mode, &ctx, &history));
         let _ = out.send(Reply { ticket, result });
         egui_ctx.request_repaint();
     });
+}
+
+/// The settings with the organization's policy applied, or why no request may be made.
+fn enforce(mut s: AiSettings) -> Result<AiSettings, String> {
+    let p = crate::policy::get();
+    if let Some(e) = p.ai_blocked() {
+        return Err(e);
+    }
+    p.apply(&mut s);
+    Ok(s)
 }
 
 fn agent() -> ureq::Agent {
@@ -934,7 +944,7 @@ pub fn list_models(s: &AiSettings) -> Result<Vec<String>, String> {
 /// Fetches the model list in the background; it arrives as a Reply whose text is one id per line.
 pub fn fetch_models(settings: AiSettings, ticket: u64, out: std::sync::mpsc::Sender<Reply>, egui_ctx: egui::Context) {
     std::thread::spawn(move || {
-        let result = list_models(&settings).map(|ids| Answer { text: ids.join("\n"), ..Default::default() });
+        let result = enforce(settings).and_then(|s| list_models(&s)).map(|ids| Answer { text: ids.join("\n"), ..Default::default() });
         let _ = out.send(Reply { ticket, result });
         egui_ctx.request_repaint();
     });
