@@ -1,0 +1,65 @@
+# Removes GitHub branches that were deleted on GitLab, which the GitLab mirror never does.
+# A branch is only removed when there is proof it was on GitLab: a successful mirror run for
+# its current commit. A branch that never reached GitLab, has an open pull request, or is
+# main or dev is always kept. Tags are never touched.
+name: Prune branches
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: prune-branches
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+
+jobs:
+  prune:
+    if: github.repository == 'stocky789/termai'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete branches that no longer exist on GitLab
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          gitlab="https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git"
+          github="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          # "<sha> <branch>" for every branch, sorted by branch name.
+          list() { git ls-remote --heads "$1" | sed 's#\trefs/heads/# #' | sort -k2; }
+
+          on_github=$(list "$github")
+          on_gitlab=$(list "$gitlab" | cut -d' ' -f2-)
+          # An empty or broken GitLab answer would make every branch look deleted.
+          if ! grep -qx main <<< "$on_gitlab"; then
+            echo "::error::Could not read the branch list from GitLab."
+            exit 1
+          fi
+
+          while read -r sha branch; do
+            [ -n "$branch" ] || continue
+            case "$branch" in main|dev) continue ;; esac
+            if grep -qxF -- "$branch" <<< "$on_gitlab"; then
+              continue
+            fi
+            mirrored=$(gh run list -R "$GITHUB_REPOSITORY" --workflow mirror.yml --branch "$branch" --commit "$sha" --status success --json databaseId --jq length)
+            if [ "$mirrored" = "0" ]; then
+              echo "Keeping $branch: it was never mirrored to GitLab, so it was not deleted there."
+              continue
+            fi
+            open=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq length)
+            if [ "$open" != "0" ]; then
+              echo "Keeping $branch: it has an open pull request."
+              continue
+            fi
+            echo "Deleting $branch: it was mirrored to GitLab and has since been deleted there."
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" > /dev/null
+          done <<< "$on_github"
