@@ -825,11 +825,16 @@ impl Terminal {
                             self.save_output(id);
                         }
                     }
-                    if self.blocks.last().map(|b| b.output.is_none()).unwrap_or(false) {
-                        self.blocks.pop();
-                    }
-                    let id = self.next_block;
-                    self.next_block += 1;
+                    // The prompt drawn again (readline redraws it on a resize): still the
+                    // same block, so what already points at it (the AI's command card,
+                    // start_step) keeps finding it.
+                    let id = match self.blocks.pop_if(|b| b.output.is_none()) {
+                        Some(b) => b.id,
+                        None => {
+                            self.next_block += 1;
+                            self.next_block - 1
+                        }
+                    };
                     self.blocks.push(Block::new(id, m.abs, self.cwd.clone()));
                 }
                 MarkKind::InputStart => {
@@ -3112,6 +3117,26 @@ mod tests {
         // The next thing typed at the prompt is the person's again.
         t.feed(b"pwd\r\n\x1b]133;C\x07/home/matt\r\n\x1b]133;D;0\x07", 3.0);
         assert!(!t.blocks.iter().rev().find(|b| b.command == "pwd").unwrap().ai);
+    }
+
+    #[test]
+    fn a_redrawn_prompt_keeps_the_agents_block() {
+        // The agent picks the live prompt's block, then the prompt is drawn again
+        // (readline on a resize) before the command is typed: the card's block is
+        // still the one the command runs in.
+        let mut t = Terminal::new(120, 12, 1000);
+        t.feed(BASH_PROMPT, 0.0);
+        let live = t.blocks.last().filter(|b| b.output.is_none() && t.integration).map(|b| b.id);
+        t.next_is_ai = true;
+        t.feed(b"\r", 0.2);
+        t.feed(BASH_PROMPT, 0.2);
+        t.feed(b" uptime\r\n\x1b]133;C\x07 up 3 days\r\n\x1b]133;D;0\x07", 1.0);
+        t.feed(BASH_PROMPT, 1.1);
+        let b = t.blocks.iter().find(|b| Some(b.id) == live).expect("the step's block survived the redraw");
+        assert_eq!(b.command, "uptime");
+        assert!(b.ai && b.finished);
+        assert_eq!(t.blocks.iter().filter(|b| b.output.is_some()).count(), 1);
+        assert!(t.blocks.last().unwrap().id > b.id, "the next prompt gets a new block");
     }
 
     #[test]
