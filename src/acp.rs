@@ -318,6 +318,8 @@ struct Shared {
     mcp_full: std::sync::atomic::AtomicBool,
     mcp_cred: std::sync::atomic::AtomicBool,
     mcp_cross: std::sync::atomic::AtomicBool,
+    /// The agent takes images in a prompt (`promptCapabilities.image`).
+    prompt_images: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -575,6 +577,7 @@ impl AcpClient {
             mcp_full: std::sync::atomic::AtomicBool::new(false),
             mcp_cred: std::sync::atomic::AtomicBool::new(false),
             mcp_cross: std::sync::atomic::AtomicBool::new(false),
+            prompt_images: std::sync::atomic::AtomicBool::new(false),
         });
         let sh = shared.clone();
         std::thread::spawn(move || read_loop(reader, sh));
@@ -656,7 +659,9 @@ impl AcpClient {
 
     /// Sends one prompt; sets the agent up first (initialize, session/new) when needed.
     /// Runs in the background; progress arrives as events.
-    pub fn prompt(&self, text: String) {
+    /// `media`: the pictures and files attached to it (attach.rs), sent as image blocks
+    /// when the agent takes images, else as links to the stored files.
+    pub fn prompt(&self, text: String, media: Vec<crate::attach::Media>) {
         let sh = self.shared.clone();
         let slot = self.session.clone();
         let meta = self.start_meta.lock().unwrap().clone();
@@ -668,7 +673,9 @@ impl AcpClient {
                     return;
                 }
             };
-            let params = json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]});
+            let mut blocks = vec![json!({"type": "text", "text": text})];
+            blocks.extend(crate::attach::acp_blocks(&media, sh.prompt_images.load(Ordering::SeqCst)));
+            let params = json!({"sessionId": session, "prompt": blocks});
             match sh.request("session/prompt", params, Duration::from_secs(60 * 60)) {
                 Ok(v) => sh.emit(AcpEvent::TurnDone(v["stopReason"].as_str().unwrap_or("end_turn").to_string())),
                 Err(e) => sh.emit(AcpEvent::Error(e)),
@@ -766,6 +773,11 @@ impl AcpClient {
     pub fn started(&self) -> bool {
         self.session_id().is_some()
     }
+
+    /// The agent program's last error output (empty when it has none).
+    pub fn stderr_tail(&self) -> String {
+        STDERR_TAILS.lock().unwrap().get(&(Arc::as_ptr(&self.shared) as usize)).map(|t| t.lock().unwrap().clone()).unwrap_or_default()
+    }
 }
 
 static STDERR_TAILS: std::sync::LazyLock<Mutex<HashMap<usize, Arc<Mutex<String>>>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -796,6 +808,7 @@ fn setup(sh: &Arc<Shared>, meta: &Value) -> Result<(String, String, Controls), S
         Duration::from_secs(120),
     )?;
     let name = init["agentInfo"]["title"].as_str().or_else(|| init["agentInfo"]["name"].as_str()).unwrap_or("").to_string();
+    sh.prompt_images.store(init["agentCapabilities"]["promptCapabilities"]["image"] == true, Ordering::SeqCst);
     // TermAI's own tools, when offered and the agent takes servers served over ACP
     // (claude-agent-acp advertises `agentCapabilities.mcpCapabilities.acp`).
     let mut servers = vec![];
@@ -2159,7 +2172,7 @@ mod tests {
         let s = std::net::TcpStream::connect(addr).unwrap();
         let reader = BufReader::new(s.try_clone().unwrap());
         let c = AcpClient::from_io(Box::new(reader), Box::new(s), Target::Local, egui::Context::default(), "/home/me".into());
-        c.prompt("check disk".into());
+        c.prompt("check disk".into(), vec![]);
         let mut got_chunk = false;
         let mut got_cmd = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(20);

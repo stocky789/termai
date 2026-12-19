@@ -48,6 +48,7 @@ enum Nav {
     Files(u64),
     Resume(String),
     Copy(String),
+    Export(String),
     /// Ask before deleting these (ids, what the question calls them).
     Delete(Vec<String>, String),
     /// Archive (true) or bring back (false).
@@ -298,7 +299,7 @@ impl App {
         self.ctx.memory_mut(|m| m.request_focus(composer_id()));
     }
 
-    /// History › Copy as Markdown, and the sidebar's menu.
+    /// History › Copy as Markdown, and the sidebar's menu (Export transcript… is the full one).
     pub fn copy_thread(&mut self, id: &str, ctx: &egui::Context) {
         match self.threads.load(id) {
             Some(t) => {
@@ -523,6 +524,9 @@ impl App {
                     }
                     if style::menu_item(ui, Some(Icon::Copy), "Copy as Markdown", "", false).clicked() {
                         *nav = Some(Nav::Copy(id.clone()));
+                    }
+                    if style::menu_item(ui, Some(Icon::Download), "Export transcript…", "", false).clicked() {
+                        *nav = Some(Nav::Export(id.clone()));
                     }
                     if style::menu_item(ui, Some(Icon::Vault), if archived { "Unarchive" } else { "Archive" }, "", false).clicked() {
                         *nav = Some(Nav::Archive(vec![id.clone()], !archived));
@@ -761,6 +765,7 @@ impl App {
             Nav::Files(sid) => self.open_sftp(sid, ctx),
             Nav::Resume(id) => self.resume_thread(&id, ctx),
             Nav::Copy(id) => self.copy_thread(&id, ctx),
+            Nav::Export(id) => self.export_thread_transcript(&id, ctx),
             Nav::Delete(ids, what) => crate::pages::ask_delete_threads(ctx, ids, what),
             Nav::Rename(key, text) => self.thread_rename = Some((key, text)),
             Nav::RenameDone(key, text) => {
@@ -788,6 +793,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let now_s = crate::vault::now_secs();
         let mut start = false;
+        let mut attach_errors: Vec<String> = vec![];
         let mut open: Option<(String, bool)> = None;
         // The AI controls set what the thread's session starts with.
         let mut ai_acts: Vec<crate::workspace::Act> = vec![];
@@ -807,7 +813,9 @@ impl App {
                             ui.label(RichText::new("Describe the goal and pick where it runs, or name a host with @. Shell gives you a plain terminal.").color(style::TEXT_SECONDARY));
                         });
                         ui.add_space(style::SP_20);
-                        // The composer.
+                        // The composer. An image pasted or files dropped go with the first message.
+                        let keep = self.threads.enabled();
+                        attach_errors.extend(crate::attach::add(&mut self.draft.files, crate::attach::intake(ui.ctx()), keep));
                         let d = &mut self.draft;
                         egui::Frame::new()
                             .fill(style::bg_elevated())
@@ -822,6 +830,9 @@ impl App {
                                     DraftMode::Chat => "Ask anything; it answers and suggests commands",
                                 };
                                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                                if d.mode != DraftMode::Shell {
+                                    crate::attach::strip(ui, &mut d.files);
+                                }
                                 let r = ui.add(
                                     egui::TextEdit::multiline(&mut d.text)
                                         .id(composer_id())
@@ -850,6 +861,9 @@ impl App {
                                         let tip = if d.mode == DraftMode::Shell { "Open the shell (Enter)" } else { "Start the thread (Enter)" };
                                         if crate::ai_panel::round_btn(ui, if d.mode == DraftMode::Shell { Icon::Terminal } else { Icon::Send }, true, tip).clicked() {
                                             start = true;
+                                        }
+                                        if d.mode != DraftMode::Shell && crate::attach::button(ui) {
+                                            attach_errors.extend(crate::attach::add(&mut d.files, crate::attach::pick(), keep));
                                         }
                                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                             if d.mode == DraftMode::Shell {
@@ -947,6 +961,9 @@ impl App {
         });
         for a in ai_acts {
             self.draft_ai_act(a, &ctx);
+        }
+        for e in attach_errors {
+            self.toast_error(&ctx, e);
         }
         if start {
             self.start_thread(&ctx);

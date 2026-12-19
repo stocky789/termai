@@ -71,7 +71,7 @@ pub fn pending_approval(s: &Session) -> Option<usize> {
 /// drawn so the card in the timeline and the input agree.
 pub fn enter_approves(ctx: &egui::Context, s: &Session) -> bool {
     let waiting = s.agent.as_ref().is_some_and(|a| a.waiting_approval) || ap::pending_permission(s).is_some();
-    waiting && s.term.view.ai_mode && s.chat_input.trim().is_empty() && ctx.memory(|m| m.has_focus(chat_id(s.id))) && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
+    waiting && s.term.view.ai_mode && s.chat_input.trim().is_empty() && s.chat_attach.is_empty() && ctx.memory(|m| m.has_focus(chat_id(s.id))) && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift)
 }
 
 /// The AI is working on this session's conversation.
@@ -218,6 +218,9 @@ pub fn conversation_menu(ui: &mut egui::Ui, s: &Session, acts: &mut Vec<Act>) {
         if style::menu_item_ex(ui, Some(Icon::Plus), "New conversation", "/clear", false, !s.chat.is_empty()).clicked() {
             acts.push(Act::ClearChat);
         }
+        if style::menu_item(ui, Some(Icon::Download), "Export transcript…", "/export", false).clicked() {
+            acts.push(Act::ExportTranscript);
+        }
         style::menu_separator(ui);
         if style::menu_item(ui, Some(Icon::Plug), "Set up providers…", "", false).clicked() {
             acts.push(Act::OpenSettings);
@@ -250,6 +253,11 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
         }
     }
     ap::slash_popup(ui, s, use_acp, id, acts);
+    // An image pasted (Ctrl+V) or files dropped on the window go onto the next message.
+    let incoming = crate::attach::intake(&ctx);
+    if !incoming.is_empty() {
+        acts.push(Act::Attach(incoming));
+    }
     let stroke = if focused { style::AI_FG.gamma_multiply(0.6) } else { style::border_default() };
     let frame = egui::Frame::new().fill(input_bg).corner_radius(CornerRadius::same(style::R_MD)).stroke(Stroke::new(1.0, stroke)).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 });
     frame.show(ui, |ui| {
@@ -268,6 +276,7 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
         } else {
             "Ask about this session, or type / for commands"
         };
+        crate::attach::strip(ui, &mut s.chat_attach);
         let r = ui.add(
             egui::TextEdit::multiline(&mut s.chat_input)
                 .id(cid)
@@ -308,7 +317,7 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
                         acts.push(Act::StopAgent);
                     }
                 } else {
-                    let can = !s.chat_input.trim().is_empty();
+                    let can = !s.chat_input.trim().is_empty() || !s.chat_attach.is_empty();
                     let tip = if s.agent_mode { "Start the agent (Enter)" } else { "Send (Enter)" };
                     if ap::round_btn(ui, Icon::Send, can, tip).clicked() && can {
                         acts.push(Act::SendChat);
@@ -316,8 +325,11 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
                 }
                 // Sends now, or queues behind the running turn when busy (an empty Enter
                 // while an approval waits approves it: enter_approves).
-                if enter && !s.chat_input.trim().is_empty() {
+                if enter && (!s.chat_input.trim().is_empty() || !s.chat_attach.is_empty()) {
                     acts.push(Act::SendChat);
+                }
+                if crate::attach::button(ui) {
+                    acts.push(Act::AttachPick);
                 }
                 ap::usage_meter(ui, s, use_acp);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

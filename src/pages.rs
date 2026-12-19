@@ -54,6 +54,7 @@ enum Confirm {
 enum ThreadAct {
     Resume(String),
     Copy(String),
+    Export(String),
     Archive(String, bool),
     Delete(String, String),
 }
@@ -1618,6 +1619,10 @@ impl App {
                         *act = Some(ThreadAct::Copy(m.id.clone()));
                         ui.close();
                     }
+                    if style::menu_item(ui, Some(Icon::Download), "Export transcript…", "", false).clicked() {
+                        *act = Some(ThreadAct::Export(m.id.clone()));
+                        ui.close();
+                    }
                     if style::menu_item(ui, Some(Icon::Vault), if m.archived { "Unarchive" } else { "Archive" }, "", false).clicked() {
                         *act = Some(ThreadAct::Archive(m.id.clone(), !m.archived));
                         ui.close();
@@ -1635,6 +1640,7 @@ impl App {
         match act {
             Some(ThreadAct::Resume(id)) => self.resume_thread(&id, &ctx),
             Some(ThreadAct::Copy(id)) => self.copy_thread(&id, &ctx),
+            Some(ThreadAct::Export(id)) => self.export_thread_transcript(&id, &ctx),
             Some(ThreadAct::Archive(id, on)) => self.archive_threads(&[id], on),
             Some(ThreadAct::Delete(id, title)) => ask_delete_threads(&ctx, vec![id], format!("\u{201c}{title}\u{201d}")),
             None => {}
@@ -1692,6 +1698,20 @@ impl App {
     fn settings_ai(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let testing = self.ai_jobs.values().any(|(_, p)| *p == AiPurpose::Test);
+        #[cfg(target_os = "linux")]
+        if let Some(rx) = &self.keyring_job {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.keyring_job = None;
+                    self.ai_key_state = None;
+                    if let Err(e) = r {
+                        self.toast_error(&ctx, e);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+                Err(_) => self.keyring_job = None,
+            }
+        }
         // The credential store is read once, not every frame.
         let key_state: Result<bool, String> =
             if self.demo { Ok(false) } else { self.ai_key_state.get_or_insert_with(|| vault::secret_get(ai::OPENAI_KEY).map(|k| k.is_some_and(|k| !k.is_empty()))).clone() };
@@ -1723,6 +1743,23 @@ impl App {
         });
         group(ui, "Authentication", |ui| {
             srow(ui, "API key", &key_note, |ui| {
+                // No default keyring: nothing can be saved until there is one.
+                #[cfg(target_os = "linux")]
+                if matches!(&key_state, Err(e) if crate::keychain::can_create(e)) {
+                    if self.keyring_job.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Waiting for the keyring prompt…").color(style::TEXT_SECONDARY));
+                    } else if btn(Kind::Secondary, "Create keyring").ui(ui).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::keychain::create_keyring());
+                            c.request_repaint();
+                        });
+                        self.keyring_job = Some(rx);
+                    }
+                    return;
+                }
                 let mut save = false;
                 let mut forget = false;
                 field_with_action(ui, &mut self.ai_key_input, if has_key { "Saved — type to replace" } else { "Paste your key" }, true, |ui, text| {
@@ -1739,15 +1776,21 @@ impl App {
                     self.ai_test_result = None;
                 }
                 if save {
-                    let msg = match vault::secret_set(ai::OPENAI_KEY, self.ai_key_input.trim()) {
-                        Ok(()) => "✔ Key saved in the system's credential store.".to_string(),
-                        Err(e) => format!("✖ Could not save the key: {e}"),
-                    };
-                    self.ai_key_input.clear();
-                    self.ai_key_state = None;
-                    self.ai_test_result = Some(msg);
-                    // The key may be what the model list needed.
-                    detect = true;
+                    // A failure shows in this row, where the key goes. The typed key
+                    // stays so it can be saved once the keychain works.
+                    match vault::secret_set(ai::OPENAI_KEY, self.ai_key_input.trim()) {
+                        Ok(()) => {
+                            self.ai_key_input.clear();
+                            self.ai_key_state = None;
+                            self.ai_test_result = Some("✔ Key saved in the system's credential store.".to_string());
+                            // The key may be what the model list needed.
+                            detect = true;
+                        }
+                        Err(e) => {
+                            self.ai_key_state = Some(Err(e));
+                            self.ai_test_result = None;
+                        }
+                    }
                 }
             });
             style::divider(ui);

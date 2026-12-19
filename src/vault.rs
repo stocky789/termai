@@ -724,8 +724,11 @@ fn entry(account: &str) -> keyring::Result<keyring::Entry> {
 }
 
 fn store_error(e: &keyring::Error) -> String {
-    if cfg!(target_os = "linux") && matches!(e, keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) {
-        return format!("The system keychain isn't available. Start and unlock a Secret Service keyring (GNOME Keyring, KWallet or KeePassXC). ({e})");
+    #[cfg(target_os = "linux")]
+    if matches!(e, keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_)) {
+        if let Some(p) = crate::keychain::problem() {
+            return p.message().into();
+        }
     }
     format!("The system credential store failed: {e}")
 }

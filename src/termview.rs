@@ -69,6 +69,8 @@ pub enum TAct {
     Block(u64, BlockAction),
     Copied,
     Sftp,
+    /// Save the session's full transcript to a file (threads::transcript).
+    ExportTranscript,
     Reconnect,
     /// Reconnect ▾: at another address or on another host.
     ReconnectTo(crate::app::ReconnectTo),
@@ -213,6 +215,9 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, acts: &mut Vec
                     }
                     if !s.is_local && s.status == Status::Connected && small_icon(ui, Icon::Folder, "Browse files with SFTP (Ctrl+Shift+S)").clicked() {
                         acts.push(TAct::Sftp);
+                    }
+                    if small_icon(ui, Icon::Download, "Export transcript: the conversation, tool calls, errors and terminal output as a Markdown file (/export)").clicked() {
+                        acts.push(TAct::ExportTranscript);
                     }
                     themes_button(ui, env, acts);
                     if let Some(sel) = s.term.selection_text().filter(|_| !connecting) {
@@ -856,7 +861,7 @@ fn error_row(ui: &mut egui::Ui, err: &str, s: &mut Session, acts: &mut Vec<TAct>
                 if small_icon(ui, Icon::Close, "Dismiss").clicked() {
                     s.error_hint = None;
                 }
-                if btn(Kind::Ghost, "Fix").small().tip("Ask the AI for a command that fixes this").ui(ui).clicked() {
+                if btn(Kind::Ghost, "Fix").small().tip("Let the agent find the cause and fix it").ui(ui).clicked() {
                     acts.push(TAct::FixError(err.to_string()));
                 }
                 if btn(Kind::Ghost, "Explain").small().tip("Explain this error with AI").ui(ui).clicked() {
@@ -1253,12 +1258,8 @@ impl App {
                 }
                 TAct::Explain(t) => self.explain(id, t, ctx),
                 TAct::FixError(err) => {
-                    if let Some(s) = self.session_mut(id) {
-                        s.error_hint = None;
-                        crate::ai_bar::open_conversation(s);
-                        s.agent_mode = false;
-                    }
-                    self.send_chat(id, format!("The last command failed with: {err}\nWhat is wrong, and what command fixes it?"), ctx);
+                    let c = self.session_mut(id).map(|s| s.term.recent_text(25)).unwrap_or_default();
+                    self.fix_with_agent(id, format!("The last command failed with: {err}\n\nRecent terminal output:\n```\n{}\n```", c.trim()), ctx);
                 }
                 TAct::AskAiSelection(t) => {
                     if let Some(s) = self.session_mut(id) {
@@ -1271,6 +1272,7 @@ impl App {
                 TAct::SetTheme(name) => self.set_session_theme(id, name, ctx),
                 TAct::Copied => self.toast(ctx, "Copied to the clipboard"),
                 TAct::Sftp => self.open_sftp(id, ctx),
+                TAct::ExportTranscript => self.export_session_transcript(id, ctx),
                 TAct::Reconnect => self.reconnect(id, ctx),
                 TAct::ReconnectTo(to) => self.reconnect_to(id, to, ctx),
                 TAct::Close => self.close_session(id),
@@ -1417,6 +1419,17 @@ impl App {
         let _ = s.handle.cmd.send(crate::session::SessionCmd::Data(b));
     }
 
+    /// Fix on a failed command: the agent (Agent mode) gets it as a goal, finds the
+    /// cause and fixes it, asking before each command as the permissions say.
+    /// (Explain stays a chat answer.)
+    fn fix_with_agent(&mut self, id: u64, failure: String, ctx: &egui::Context) {
+        let Some(s) = self.session_mut(id) else { return };
+        s.error_hint = None;
+        crate::ai_bar::open_conversation(s);
+        s.agent_mode = true;
+        self.send_chat(id, format!("{failure}\n\nFind out why it failed and fix it, then check that it works."), ctx);
+    }
+
     fn block_action(&mut self, id: u64, bid: u64, act: BlockAction, ctx: &egui::Context) {
         let Some(s) = self.session_mut(id) else { return };
         let Some(b) = s.term.blocks.iter().find(|b| b.id == bid).cloned() else { return };
@@ -1446,13 +1459,10 @@ impl App {
             }
             BlockAction::Fix => {
                 let c = s.term.block_context(bid, crate::vault::CONTEXT_MAX_CHARS);
-                s.error_hint = None;
-                crate::ai_bar::open_conversation(s);
-                s.agent_mode = false;
                 if let Some(b) = s.term.blocks.iter_mut().find(|b| b.id == bid) {
                     b.dismissed = true;
                 }
-                self.send_chat(id, format!("This command failed:\n```\n{c}\n```\nWhat is wrong, and what command fixes it?"), ctx);
+                self.fix_with_agent(id, format!("This command failed:\n```\n{c}\n```"), ctx);
             }
             BlockAction::Dismiss => {
                 s.error_hint = None;

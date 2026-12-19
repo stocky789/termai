@@ -505,6 +505,7 @@ fn answer_after(s: &Session, from: usize) -> Option<String> {
 /// One look at the command another thread runs here: Some when it is done (or the wait
 /// is over) with what goes back, None while it still runs.
 fn remote_poll(s: &mut Session, now: f64) -> Option<Outcome> {
+    let answered = crate::cred_app::prompt_answered(s);
     let r = s.remote.as_mut()?;
     if s.cred.is_some() {
         // The person is answering a password prompt in this thread: no timeout meanwhile.
@@ -539,6 +540,7 @@ fn remote_poll(s: &mut Session, now: f64) -> Option<Outcome> {
             (if code.is_some_and(|c| c != 0) { RState::Failed } else { RState::Done }, head, code)
         } else if asking || now >= r.until {
             let why = match crate::credentials::classify(&last_line, &[], Some(&r.command)) {
+                Some(d) if asking && answered => format!(" The {} prompt on screen (\"{}\") was already answered and nothing has printed since: what reads the keyboard now is unknown. Don't send a secret again.", d.kind.word(), d.prompt.trim()),
                 Some(d) if asking => format!(" It waits at a {} prompt (\"{}\"): the person is asked for it securely in that thread; never send secrets yourself.", d.kind.word(), d.prompt.trim()),
                 _ if asking => " It looks like it is waiting for input: send_to_thread types into it.".to_string(),
                 _ => String::new(),
@@ -809,7 +811,7 @@ impl App {
             };
             name = h.title();
             let meta = threads::Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: crate::vault::now_secs(), ..Default::default() };
-            let t = threads::Saved { meta, body: threads::Body { agent_mode: true, os_hint: h.os_hint.clone(), ..Default::default() }, then };
+            let t = threads::Saved { meta, body: threads::Body { agent_mode: true, os_hint: h.os_hint.clone(), ..Default::default() }, then, files: vec![] };
             self.connect_host_with(h, Some(Box::new(t)), ctx);
         }
         // The person stays where they are: the new thread shows in the sidebar.

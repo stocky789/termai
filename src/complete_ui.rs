@@ -427,7 +427,7 @@ pub fn demo(app: &mut crate::app::App, ctx: &egui::Context, variant: &str) {
     s.chat.clear();
     s.agent_mode = false;
     s.term.view.focus = true;
-    let e = |n: &str, dir: bool| Entry { name: n.into(), dir, hidden: false };
+    let e = |n: &str, dir: bool| Entry { name: n.into(), dir, exec: false, hidden: false };
     if pwsh {
         s.title = "Local · pwsh".into();
         s.is_local = true;

@@ -18,11 +18,19 @@ pub(crate) enum Act {
     /// Built-in agent: report the watched command's output now.
     CheckNow,
     SendChat,
+    /// Images or files pasted or dropped onto the AI input.
+    Attach(Vec<crate::attach::Incoming>),
+    /// The paperclip: pick files to attach.
+    AttachPick,
+    /// The × on a sent attachment (chat item, attachment id): take it out of the conversation.
+    Unattach(usize, String),
     Reconnect,
     /// Reconnect ▾: at another address or on another host.
     ReconnectTo(crate::app::ReconnectTo),
     Close,
     ClearChat,
+    /// Save the session's full transcript to a file.
+    ExportTranscript,
     Copied,
     HostKey(Option<bool>),
     EditHost,
@@ -196,10 +204,14 @@ impl App {
                     let text = self.session_mut(id).map(|s| std::mem::take(&mut s.chat_input)).unwrap_or_default();
                     self.send_chat_input(id, text, &ctx);
                 }
+                Act::Attach(incoming) => self.attach(id, incoming, &ctx),
+                Act::AttachPick => self.attach(id, crate::attach::pick(), &ctx),
+                Act::Unattach(item, a) => self.unattach(id, item, &a),
                 Act::Reconnect => self.reconnect(id, &ctx),
                 Act::ReconnectTo(to) => self.reconnect_to(id, to, &ctx),
                 Act::Close => self.close_session(id),
                 Act::ClearChat => self.new_chat(id),
+                Act::ExportTranscript => self.export_session_transcript(id, &ctx),
                 Act::Copied => self.toast(&ctx, "Copied to the clipboard"),
                 Act::HostKey(d) => self.answer_host_key(id, d, &ctx),
                 Act::AuthAnswer(ok) => {

@@ -136,21 +136,54 @@ fn card_anchor(s: &Session) -> crate::term::Anchor {
 /// as a credential prompt, and a secret never goes to a username prompt. Anywhere else
 /// (the shell's own prompt, a program that echoes) it would show on screen, or run as
 /// a command. A hidden job has no screen.
-pub fn refuse_typing(s: &mut Session, to: &Deliver, kind: Kind) -> Option<&'static str> {
+/// A prompt that was already answered stays on screen until the program prints more,
+/// so it doesn't count as waiting: in the meantime the keyboard may belong to
+/// something else (a program whose output never reaches this screen).
+pub fn refuse_typing(s: &mut Session, to: &Deliver, kind: Kind) -> Option<Refusal> {
     if matches!(to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst)) {
         return None;
     }
     if !command_running(s) {
-        return Some(NOT_AT_PROMPT);
+        return Some(Refusal::NoPrompt);
     }
     match prompt_at_cursor(s) {
+        Some(_) if prompt_answered(s) => Some(Refusal::Answered),
         Some(d) if !(kind.is_secret() && d.kind == Kind::Username) => None,
-        _ => Some(NOT_AT_PROMPT),
+        _ => Some(Refusal::NoPrompt),
     }
 }
 
-/// The card's line when [`refuse_typing`] says no.
-const NOT_AT_PROMPT: &str = "Not typed: the terminal isn't waiting at a password prompt.";
+/// Whether the prompt on screen was answered (or dismissed) and nothing printed since.
+pub fn prompt_answered(s: &Session) -> bool {
+    s.term.last_output <= s.cred_handled
+}
+
+/// Why [`refuse_typing`] said no.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    /// No credential prompt at the cursor.
+    NoPrompt,
+    /// The prompt at the cursor was already answered and nothing printed since.
+    Answered,
+}
+
+impl Refusal {
+    /// The card's line.
+    pub fn line(self) -> &'static str {
+        match self {
+            Refusal::NoPrompt => "Not typed: the terminal isn't waiting at a password prompt.",
+            Refusal::Answered => "Not typed: that prompt was already answered and nothing has shown since.",
+        }
+    }
+
+    /// The tool's result.
+    pub fn result(self) -> String {
+        match self {
+            Refusal::NoPrompt => cr::result_no_prompt(),
+            Refusal::Answered => cr::result_prompt_answered(),
+        }
+    }
+}
 
 /// Types bytes into the program the card answers; the buffer is zeroed afterwards.
 /// Callers check [`refuse_typing`] first.
@@ -558,7 +591,7 @@ impl App {
             let (to, kind) = (c.deliver.clone(), c.current_kind());
             if let Some(why) = refuse_typing(s, &to, kind) {
                 if let Some(c) = s.cred.as_mut() {
-                    c.error = Some(why.into());
+                    c.error = Some(why.line().into());
                     c.focus = true;
                 }
                 ctx.request_repaint();
@@ -640,6 +673,9 @@ impl App {
                 if !command_running(s) {
                     return fail(self, cr::result_no_running());
                 }
+                if s.cred.is_none() && prompt_answered(s) && prompt_at_cursor(s).is_some() {
+                    return fail(self, Refusal::Answered.result());
+                }
                 if let Some(c) = s.cred.as_mut() {
                     if c.owner.is_tool() || c.collect {
                         return fail(self, cr::result_error("Another secure prompt is already open."));
@@ -688,8 +724,8 @@ impl App {
                     return fail(self, cr::result_no_running());
                 }
                 let kind = entry.kind;
-                if refuse_typing(s, &Deliver::Shell, kind).is_some() {
-                    return fail(self, cr::result_no_prompt());
+                if let Some(why) = refuse_typing(s, &Deliver::Shell, kind) {
+                    return fail(self, why.result());
                 }
                 let Some(entry) = s.cred_store.get(&handle, now) else { return };
                 let bytes = entry.value.typed_bytes(submit);
@@ -742,6 +778,11 @@ impl App {
                     let _ = call.reply.send(cr::result_no_running());
                     return;
                 };
+                let hidden = matches!(&to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst));
+                if !hidden && s.cred.is_none() && prompt_answered(s) && prompt_at_cursor(s).is_some() {
+                    let _ = call.reply.send(Refusal::Answered.result());
+                    return;
+                }
                 if let Some(c) = s.cred.as_mut() {
                     if c.owner.is_tool() || c.collect || !matches!(to, Deliver::Shell) {
                         let _ = call.reply.send(cr::result_error("Another secure prompt is already open."));
@@ -801,8 +842,8 @@ impl App {
                     let _ = call.reply.send(cr::result_no_running());
                     return;
                 };
-                if refuse_typing(s, &to, kind).is_some() {
-                    let _ = call.reply.send(cr::result_no_prompt());
+                if let Some(why) = refuse_typing(s, &to, kind) {
+                    let _ = call.reply.send(why.result());
                     return;
                 }
                 let Some(entry) = s.cred_store.get(&handle, now) else { return };
@@ -1180,11 +1221,55 @@ mod tests {
                 ItemKind::Step(st) => format!("{} {} {}", st.result.clone().unwrap_or_default(), st.output, st.call.args),
                 _ => String::new(),
             })).collect();
-            all.extend(App::chat_history_items(&s.chat).into_iter().map(|m| m.text));
+            all.extend(App::chat_history_items(&s.chat, true).into_iter().map(|m| m.text));
             // What goes to the AI of the screen (App::ai_context, the ACP preamble).
             all.push(cr::redact(&s.term.context_text(200, 100_000)).into_owned());
             all.join("\n")
         }
+    }
+
+    /// An attachment the service refused is struck from its prompt and never sent again,
+    /// so the conversation carries on (attach.rs).
+    #[test]
+    fn an_attachment_the_model_refused_leaves_the_conversation() {
+        let mut t = T::new();
+        let a = crate::attach::Attachment::build("scan.bin".into(), vec![0, 1, 2, 3], false);
+        let id = a.id.clone();
+        let mut prompt = crate::app::ChatItem::user("what is this?".into());
+        prompt.files = vec![a];
+        t.s().chat.push(prompt);
+        assert_eq!(App::chat_history(t.s())[0].media.len(), 1);
+        t.app.ai_jobs.insert(99, (t.sid, AiPurpose::Chat));
+        let reply = ai::Reply { ticket: 99, result: Ok(ai::Answer { text: "I couldn't read that file.".into(), dropped: vec![id], ..Default::default() }) };
+        let ctx = t.ctx.clone();
+        t.app.handle_ai_reply(reply, &ctx);
+        let s = t.s();
+        assert_eq!(s.chat[0].files[0].dropped.as_deref(), Some(crate::attach::UNREADABLE));
+        assert!(s.chat.iter().any(|c| matches!(c.kind, ItemKind::Notice) && c.text.starts_with("scan.bin couldn't be read by ")));
+        let h = App::chat_history(s);
+        assert!(h[0].media.is_empty() && h[0].text.contains("[Attachment \"scan.bin\" (application/octet-stream) was removed"), "{}", h[0].text);
+    }
+
+    /// A coding agent that fails on an attachment is ended with the attachment taken
+    /// out: its own history still holds it, so only a new agent can carry on.
+    #[test]
+    fn a_coding_agent_restarts_without_the_attachment_it_could_not_read() {
+        let mut t = T::new();
+        let a = crate::attach::Attachment::build("scan.bin".into(), vec![0, 1, 2, 3], false);
+        let s = t.s();
+        s.acp_media = vec![a.id.clone()];
+        s.acp_name = "Claude Code".into();
+        s.acp_prompted = true;
+        s.thinking = true;
+        let mut prompt = crate::app::ChatItem::user("what is this?".into());
+        prompt.files = vec![a];
+        s.chat.push(prompt);
+        crate::app::acp_scrub(s);
+        assert!(s.chat[0].files[0].dropped.is_some());
+        assert!(s.acp.is_none() && !s.acp_prompted && !s.thinking && s.acp_media.is_empty());
+        assert_eq!(s.chat.last().unwrap().text, "scan.bin couldn't be read by Claude Code and was removed from this conversation.");
+        // The new agent's recap says it was never read.
+        assert!(crate::threads::recap(&s.chat, 4000).contains("scan.bin (removed, not read)"));
     }
 
     #[test]
@@ -1205,7 +1290,7 @@ mod tests {
         assert!(t.app.ai_jobs.is_empty(), "the agent waits while the person answers");
         // A model reply meanwhile ("Let me check:") is not nudged.
         t.app.ai_jobs.insert(99, (t.sid, AiPurpose::Chat));
-        let reply = ai::Reply { ticket: 99, result: Ok(ai::Answer { text: "Let me check the output:".into(), thinking: String::new(), usage: None, notes: vec![], secs: 0.0, calls: vec![] }) };
+        let reply = ai::Reply { ticket: 99, result: Ok(ai::Answer { text: "Let me check the output:".into(), thinking: String::new(), usage: None, notes: vec![], secs: 0.0, calls: vec![], dropped: vec![] }) };
         let ctx = t.ctx.clone();
         t.app.handle_ai_reply(reply, &ctx);
         assert!(!t.s().chat.iter().any(|c| matches!(c.kind, ItemKind::Nudge)));
@@ -1347,6 +1432,42 @@ mod tests {
         let i = t.tool("send_secret", json!({"handle": h}));
         assert!(t.step(i).result.unwrap().contains("no_password_prompt"));
         assert!(t.typed().is_empty());
+    }
+
+    /// A prompt that was answered and then nothing printed (here: ssh started a
+    /// full-screen program whose output went into `| head`) is not a password prompt
+    /// any more, though it still shows: nothing else is typed there, and the agent is
+    /// told so instead of being asked to call ask_secret.
+    #[test]
+    fn an_answered_prompt_does_not_take_a_second_secret() {
+        let mut t = T::new();
+        t.agent();
+        t.start("hermes --version 2>&1 | head", "matt@172.16.0.4's password: ");
+        t.run_to(1.0);
+        t.tool("ask_secret", json!({"kind": "password", "label": "SSH password"}));
+        t.fill(0, "Fir5t-Answer");
+        t.act(CredAct::Submit);
+        assert_eq!(t.typed(), vec![("secret", b"Fir5t-Answer\r".to_vec())]);
+        // Nothing prints. No new card opens for the same prompt line.
+        t.run_to(20.0);
+        assert!(t.s().cred.is_none());
+        assert!(super::prompt_answered(t.s()));
+        // ask_secret again: refused before the person is asked.
+        let i = t.tool("ask_secret", json!({"kind": "password", "label": "SSH password"}));
+        assert_eq!(t.step(i).state, StepState::Failed);
+        assert!(t.step(i).result.unwrap().contains("prompt_already_answered"));
+        assert!(t.s().cred.is_none());
+        // send_secret too.
+        let now = t.t;
+        let h = t.s().cred_store.put("pass", Kind::Password, Secret::from_string("Sec0nd-Try".into()), now);
+        let i = t.tool("send_secret", json!({"handle": h}));
+        assert!(t.step(i).result.unwrap().contains("prompt_already_answered"));
+        assert!(t.typed().is_empty());
+        // The program asks again (new output): typing is allowed again.
+        t.feed("\r\nPermission denied, please try again.\r\nmatt@172.16.0.4's password: ");
+        t.run_to(22.0);
+        assert!(!super::prompt_answered(t.s()));
+        assert!(super::refuse_typing(t.s(), &Deliver::Shell, Kind::Password).is_none());
     }
 
     #[test]

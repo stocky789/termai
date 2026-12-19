@@ -36,6 +36,7 @@ const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("plan", "Plan only: commands are proposed, nothing runs"),
     ("explain", "Explain the latest terminal output"),
     ("cmd", "Suggest one shell command: /cmd <what to do>"),
+    ("export", "Save the full transcript (conversation, tool calls, errors, terminal) to a file"),
     ("help", "List the commands"),
 ];
 
@@ -822,7 +823,18 @@ pub(crate) fn card_items(ui: &mut egui::Ui, s: &Session, items: &[crate::app::Ch
                             crate::ai_timeline::block_card(ui, s.id, b, live);
                         }
                     }
-                    Shows::Yes if item.role == Role::User && item.is_message() && !item.is_output => prompt_body(ui, &item.text, egui::Id::unique(("prompt_all", s.id, live, *i))),
+                    Shows::Yes if item.role == Role::User && item.is_message() && !item.is_output => {
+                        if !item.text.trim().is_empty() || item.files.is_empty() {
+                            prompt_body(ui, &item.text, egui::Id::unique(("prompt_all", s.id, live, *i)));
+                        }
+                        if !item.files.is_empty() {
+                            ui.add_space(style::SP_4);
+                            // (Not while the AI works: it is reading them.)
+                            if let Some(a) = crate::attach::sent_strip(ui, &item.files, live && !crate::ai_bar::busy(s)) {
+                                acts.push(Act::Unattach(*i, a));
+                            }
+                        }
+                    }
                     Shows::Yes => chat_item(ui, item, &cx_for(*i, link_up, link_down, false), acts),
                 }
             }
@@ -2881,6 +2893,26 @@ pub fn demo(app: &mut App, ctx: &egui::Context, which: &str) {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("prompt_all", s.id, true, 0usize)), true));
                 s.term.view.demo_scroll = 400;
             }
+        }
+        "ai-attach" => {
+            // A prompt with a picture, a text file and one the model couldn't read; two
+            // more wait on the next message.
+            s.agent_mode = false;
+            DemoTerm { t: &mut s.term, clock: 9.0 }.prompt();
+            let picture = |name: &str, rgb: [u8; 3]| {
+                let img = image::RgbImage::from_fn(320, 200, |x, y| image::Rgb([rgb[0].wrapping_add((x / 3) as u8), rgb[1].wrapping_add((y / 2) as u8), rgb[2]]));
+                let mut out = Vec::new();
+                let _ = image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png);
+                crate::attach::Attachment::build(name.into(), out, false)
+            };
+            let mut gone = crate::attach::Attachment::build("capture.heic".into(), vec![0, 0, 0, 24, 102, 116, 121, 112], false);
+            gone.dropped = Some(crate::attach::UNREADABLE.into());
+            let mut prompt = at(ChatItem::user("the dashboard shows this after the deploy, and this is the config it loads. what's wrong?".into()), df);
+            prompt.files = vec![picture("dashboard.png", [30, 60, 120]), crate::attach::Attachment::build("app.conf".into(), b"listen = 0.0.0.0:8443\nupstream = 127.0.0.1:9000\n".to_vec(), false), gone];
+            s.chat.push(prompt);
+            s.chat.push(at(ChatItem::notice("capture.heic couldn't be read by claude-opus-5-5 and was removed from this conversation."), df));
+            s.chat.push(at(ChatItem::assistant("The screenshot shows **502 Bad Gateway** from nginx, and `app.conf` points the upstream at `127.0.0.1:9000`, but nothing listens there after the deploy:\n```sh\nss -ltnp 'sport = :9000'\n```".into()), df));
+            s.chat_attach = vec![picture("pasted-image.png", [120, 40, 40]), crate::attach::Attachment::build("deploy.log".into(), b"starting\n".to_vec(), false)];
         }
         "ai-thinking" => {
             // Just asked: the AI's card holds the place with skeleton lines.
