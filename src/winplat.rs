@@ -24,6 +24,73 @@ pub fn set_app_user_model_id() {
     }
 }
 
+/// The argument of the child that checks Mesa can make an OpenGL context (see `choose_opengl`).
+pub const GL_PROBE_ARG: &str = "--gl-probe";
+
+/// With the installer's "Software rendering" option, Mesa's opengl32.dll sits next to
+/// termai.exe and Windows loads it instead of the system one before any of our code runs
+/// (glutin imports opengl32 statically), so there is no falling back to the GPU driver.
+/// Pins Mesa to llvmpipe: on a machine with a GPU it otherwise picks d3d12, which ends the
+/// process on the first texture upload. Mesa kills the process rather than returning an
+/// error, so a hidden child (`--gl-probe`) draws first; if it dies, the person is told why
+/// instead of the window flashing and vanishing. The verdict is kept until the Mesa files
+/// or the driver change. Call before any window exists.
+pub fn choose_opengl() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())) else { return };
+    let Ok(mesa) = std::fs::metadata(dir.join("libgallium_wgl.dll")) else { return };
+    if std::env::var_os("GALLIUM_DRIVER").is_none() {
+        std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+    }
+    let mtime = mesa.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let print = format!("{} {} {}", mesa.len(), mtime, std::env::var("GALLIUM_DRIVER").unwrap_or_default());
+    let cache = directories::ProjectDirs::from("org", "TermAI", "TermAI").map(|d| d.data_local_dir().join("software-gl.txt"));
+    let saved = cache.as_ref().and_then(|c| std::fs::read_to_string(c).ok());
+    let works = match saved.as_deref().and_then(|s| s.split_once(' ')) {
+        Some((verdict, p)) if p == print => verdict == "ok",
+        _ => {
+            let works = mesa_makes_context();
+            if let Some(c) = &cache {
+                let _ = std::fs::create_dir_all(c.parent().unwrap_or(&dir));
+                let _ = std::fs::write(c, format!("{} {print}", if works { "ok" } else { "off" }));
+            }
+            works
+        }
+    };
+    if !works {
+        software_rendering_failed();
+    }
+}
+
+fn software_rendering_failed() -> ! {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text = wide("TermAI can't draw its window with Software rendering on this PC.\n\nReinstall TermAI without the Software rendering option.");
+    let title = wide("TermAI");
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call; no owner window.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+    std::process::exit(1)
+}
+
+/// Runs `termai.exe --gl-probe`, which exits 0 once its hidden window has a context.
+fn mesa_makes_context() -> bool {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let Ok(exe) = std::env::current_exe() else { return true };
+    let Ok(mut child) = std::process::Command::new(exe).arg(GL_PROBE_ARG).creation_flags(CREATE_NO_WINDOW).spawn() else { return true };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
+
 /// The argument TermAI is restarted with after an update or a reboot (accepted and ignored:
 /// the saved threads are in the sidebar to resume).
 pub const RESTORED_ARG: &str = "--restored";
