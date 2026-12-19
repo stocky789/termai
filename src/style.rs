@@ -1091,11 +1091,12 @@ pub struct Btn<'a> {
     enabled: bool,
     width: Option<f32>,
     tip: Option<&'a str>,
+    corners: CornerRadius,
 }
 
 /// A button of `kind` with `text` (use `""` with `.icon()` for an icon-only button).
 pub fn btn(kind: Kind, text: &str) -> Btn<'_> {
-    Btn { kind, icon: None, text, small: false, enabled: true, width: None, tip: None }
+    Btn { kind, icon: None, text, small: false, enabled: true, width: None, tip: None, corners: CornerRadius::same(R_SM) }
 }
 
 impl<'a> Btn<'a> {
@@ -1125,19 +1126,34 @@ impl<'a> Btn<'a> {
         self
     }
 
-    /// Draws the button and returns its response.
-    pub fn ui(self, ui: &mut Ui) -> Response {
+    /// The button's height and its icon/text layout: (height, icon size, gap, text, content width).
+    fn layout(&self, ui: &Ui) -> (f32, f32, f32, std::sync::Arc<egui::Galley>, f32) {
         let h = if self.small { H_COMPACT } else { H_CONTROL };
         let font = sb(if self.small { TS_SMALL } else { TS_BODY });
         let isz = if self.small { 14.0 } else { 16.0 };
-        let pad = if self.small { 8.0 } else { 12.0 };
         let galley = ui.painter().layout_no_wrap(self.text.to_string(), font, Color32::WHITE);
         let gap = if self.icon.is_some() && !self.text.is_empty() { 6.0 } else { 0.0 };
         let content = galley.size().x + self.icon.map(|_| isz).unwrap_or(0.0) + gap;
-        let w = self.width.unwrap_or(if self.text.is_empty() { h } else { content + pad * 2.0 });
+        (h, isz, gap, galley, content)
+    }
+
+    fn size(&self, ui: &Ui) -> Vec2 {
+        let (h, _, _, _, content) = self.layout(ui);
+        let pad = if self.small { 8.0 } else { 12.0 };
+        vec2(self.width.unwrap_or(if self.text.is_empty() { h } else { content + pad * 2.0 }), h)
+    }
+
+    /// Draws the button and returns its response.
+    pub fn ui(self, ui: &mut Ui) -> Response {
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, h), sense);
-        let cr = CornerRadius::same(R_SM);
+        let (rect, resp) = ui.allocate_exact_size(self.size(ui), sense);
+        self.paint(ui, rect, resp)
+    }
+
+    /// Paints the button in `rect` (already allocated, `resp` its interaction).
+    fn paint(self, ui: &Ui, rect: Rect, resp: Response) -> Response {
+        let (_, isz, gap, galley, content) = self.layout(ui);
+        let cr = self.corners;
         if ui.is_rect_visible(rect) {
             let t = if self.enabled { hover_t(ui, &resp) } else { 0.0 };
             let down = self.enabled && resp.is_pointer_button_down_on();
@@ -1176,6 +1192,35 @@ impl<'a> Btn<'a> {
             None => resp,
         }
     }
+}
+
+/// `main` with a ▾ segment on its right for a menu of alternatives ("Reconnect ▾"):
+/// returns the main part's response and the chevron's (open the menu on that one).
+pub fn split_btn(ui: &mut Ui, id: egui::Id, main: Btn<'_>, chevron_tip: &str) -> (Response, Response) {
+    let size = main.size(ui);
+    let chev_w = if main.small { 20.0 } else { 24.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(size.x + chev_w, size.y), Sense::hover());
+    let (l, r) = rect.split_left_right_at_x(rect.left() + size.x);
+    let sense = |enabled: bool| if enabled { Sense::click() } else { Sense::hover() };
+    let round = CornerRadius::same(R_SM);
+    let chev = Btn {
+        kind: main.kind,
+        icon: Some(Icon::ChevronDown),
+        text: "",
+        small: true,
+        enabled: main.enabled,
+        width: Some(chev_w),
+        tip: Some(chevron_tip),
+        corners: CornerRadius { nw: 0, sw: 0, ..round },
+    };
+    let main = Btn { corners: CornerRadius { ne: 0, se: 0, ..round }, ..main };
+    let left = ui.interact(l, id.with("main"), sense(main.enabled));
+    let left = main.paint(ui, l, left);
+    let right = ui.interact(r, id.with("menu"), sense(chev.enabled));
+    let right = chev.paint(ui, r, right);
+    // The seam between the two parts.
+    ui.painter().vline(r.left(), r.y_range().shrink(5.0), Stroke::new(1.0, Color32::from_black_alpha(70)));
+    (left, right)
 }
 
 /// A square icon-only ghost button with a tooltip.

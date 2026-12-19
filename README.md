@@ -22,7 +22,7 @@ Use the AI when you want it: ask a question, have it explain a failed command, o
   - **Local:** Ollama or LM Studio, with no key at all.
   - **ACP agents:** Claude Code, Codex and Gemini CLI run inside a session through the Agent Client Protocol, so an existing Claude or ChatGPT subscription works without an API key.
 - **SSH:** saved hosts and groups, keys, jump hosts, ssh-agent, and local, remote and SOCKS5 port forwarding.
-- **SFTP:** a two-pane file browser with transfers.
+- **SFTP:** a two-pane file manager: copy, cut, paste, move, duplicate, delete and upload or download whole folders, by menu, keyboard or drag and drop, with permissions, filtering and back/forward. Text files open in a built-in editor with line numbers, change markers, find and replace, and a red/green review of the changes before saving.
 - **Threads:** every session is saved with its conversation and can be resumed.
 - **Secrets:** passwords and API keys go in the operating system's credential store, and SSH private keys are encrypted on disk.
 

@@ -19,6 +19,8 @@ pub(crate) enum Act {
     CheckNow,
     SendChat,
     Reconnect,
+    /// Reconnect ▾: at another address or on another host.
+    ReconnectTo(crate::app::ReconnectTo),
     Close,
     ClearChat,
     Copied,
@@ -159,7 +161,7 @@ impl App {
         // The thread's header (src/termview.rs), and what a paused thread offers.
         crate::termview::toolbar(ui, s, &tenv, &mut tacts);
         if s.paused.is_some() {
-            crate::threads_ui::paused_banner(ui, s, &mut acts);
+            crate::threads_ui::paused_banner(ui, s, tenv.reconnect.as_ref(), &mut acts);
         }
 
         // Connection screen until the shell is ready.
@@ -191,6 +193,7 @@ impl App {
                     self.send_chat_input(id, text, &ctx);
                 }
                 Act::Reconnect => self.reconnect(id, &ctx),
+                Act::ReconnectTo(to) => self.reconnect_to(id, to, &ctx),
                 Act::Close => self.close_session(id),
                 Act::ClearChat => self.new_chat(id),
                 Act::Copied => self.toast(&ctx, "Copied to the clipboard"),
@@ -648,6 +651,7 @@ mod tests {
                     descriptions: false,
                     shell: crate::cmdspec::Shell::Posix,
                     host_icon: None,
+                    reconnect: None,
                 };
                 egui::CentralPanel::no_frame().show(ui, |ui| {
                     let (mut tacts, mut aacts) = (Vec::new(), Vec::new());

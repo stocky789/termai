@@ -148,7 +148,7 @@ pub fn apply_edit(content: &str, old: &str, new: &str) -> Result<(String, usize)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Op {
+pub enum Op {
     Same,
     Del,
     Add,
@@ -156,7 +156,7 @@ enum Op {
 
 /// Line operations turning `a` into `b` (common start and end first, then an LCS
 /// on the middle; a very large middle counts as all removed and all added).
-fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
+pub fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
     let mut pre = 0;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
         pre += 1;

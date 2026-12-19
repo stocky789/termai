@@ -29,6 +29,27 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.1.0] - 2026-12-19
+
+### Major Feature
+
+- SFTP is now a full file manager. Select several items (Ctrl+click, Shift+click, Shift+arrows, Ctrl+A), then copy, cut and paste them between folders and between your computer and the server, duplicate them, move or copy them to a typed path, or delete them. Whole folders upload, download, copy and delete with everything in them.
+- Drag files between the panes, onto a folder or onto a breadcrumb to move or copy them, and drop files from your desktop to upload them.
+- When names already exist, you choose once: replace (folders are merged), keep both, or skip.
+- Text files open in a built-in editor tab: line numbers, the cursor's line and column, indent guides, smart indentation (Tab, Shift+Tab and Enter), find and replace, go to line, and green, blue and red markers for added, changed and removed lines. "Review changes" shows the edits as a red/green diff before you save, and closing an unsaved tab asks first.
+
+### Minor Feature
+
+- SFTP panes have back and forward history, a filter box, a show/hide hidden files switch, type-to-jump, a footer with the selection's size, and the folder you came from stays selected when you go up.
+- Properties dialog with the full date, owner, folder sizes on request, and a permissions editor (checkboxes or octal) for one or many items.
+- New file (it opens in the editor), Upload files or a folder with a picker, Download to a chosen folder, Open with the default app, and Open the terminal here.
+- The transfers drawer shows the speed, the time left, which file is copying, and can retry a failed or cancelled transfer. Copies keep the files' modification times and permissions.
+- Keyboard: Enter opens, Backspace goes up, Alt+Left/Right go back and forward, F2 renames, F4 edits, F5 refreshes, F7 makes a folder, Ctrl+N makes a file, Ctrl+D duplicates, Ctrl+Enter sends to the other side, Ctrl+L types a path, Del deletes, Alt+Enter shows properties.
+- The **Reconnect** button now has a drop-down arrow for resuming a thread somewhere else. If a
+  server comes back on a new IP address (for example, a VM that rebooted), type the new address
+  and carry on with the same conversation. You can save the new address to the host or use it
+  just this once. You can also move the thread to another saved host.
+
 ## [1.0.0] - 2026-12-19
 
 ### Major Feature
