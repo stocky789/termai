@@ -1,0 +1,37 @@
+# Forwards every branch and tag pushed to GitHub on to GitLab.
+# GitLab forwards the other way with its own push mirror, so the two stay in step.
+# Needs the repository secret GITLAB_TOKEN: a GitLab project access token with
+# write_repository and the Maintainer role.
+name: Mirror to GitLab
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["**"]
+
+concurrency:
+  group: mirror-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    if: github.repository == 'stocky789/termai'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Push to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          if [ -z "$GITLAB_TOKEN" ]; then
+            echo "::error::The GITLAB_TOKEN secret is not set."
+            exit 1
+          fi
+          # No force: if the two sides have diverged this fails and someone merges by hand.
+          git push "https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git" "${GITHUB_SHA}:${GITHUB_REF}"
