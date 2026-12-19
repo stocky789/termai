@@ -29,6 +29,12 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.2.1] - 2026-12-19
+
+### Bug Fixes
+
+- Windows: TermAI no longer flashes and closes on start when installed with the **Software rendering** option on a PC with a graphics card. Software rendering now always draws on the CPU, and if it still can't draw on a PC, TermAI says so and suggests reinstalling without the option instead of closing silently.
+
 ## [1.2.0] - 2026-12-19
 
 ### Major Feature

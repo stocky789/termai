@@ -108,6 +108,10 @@ fn parse_args() -> Options {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(winplat::GL_PROBE_ARG) {
+        gl_probe();
+    }
     // Default-terminal switches, and the COM server for console sessions (handoff.rs).
     #[cfg(windows)]
     if let Some(code) = handoff::startup() {
@@ -125,6 +129,7 @@ fn main() -> eframe::Result {
     #[cfg(windows)]
     {
         winplat::set_app_user_model_id();
+        winplat::choose_opengl();
         if opts.screenshot.is_none() && opts.demo.is_none() && opts.agent_test.is_none() {
             winplat::register_restart();
         }
@@ -160,4 +165,32 @@ fn main() -> eframe::Result {
     }
     native.persist_window = opts.screenshot.is_none();
     eframe::run_native("TermAI", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
+}
+
+/// `--gl-probe` (winplat::choose_opengl): an off-screen window like the real one that exits
+/// 0 once it has drawn a few frames; Mesa ends the process instead when it can't.
+#[cfg(windows)]
+fn gl_probe() -> ! {
+    struct Probe(u32);
+    impl eframe::App for Probe {
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+            // Text, so the font atlas is uploaded: that is where Mesa's d3d12 driver fails.
+            ui.label("TermAI");
+            self.0 += 1;
+            if self.0 > 3 {
+                std::process::exit(0);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([64.0, 64.0])
+        .with_position([-32000.0, -32000.0])
+        .with_decorations(!chrome::CUSTOM_TITLE_BAR)
+        .with_transparent(true)
+        .with_taskbar(false)
+        .with_active(false);
+    let native = eframe::NativeOptions { viewport, persist_window: false, ..Default::default() };
+    let _ = eframe::run_native("TermAI", native, Box::new(|_| Ok(Box::new(Probe(0)))));
+    std::process::exit(1)
 }
