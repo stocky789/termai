@@ -1,0 +1,57 @@
+# TermAI
+
+A fast, native terminal and SSH client with AI built in. Written in Rust, free and open source.
+
+Use the AI when you want it: ask a question, have it explain a failed command, or hand an agent a goal and approve each step. Switch it off and TermAI is a plain terminal.
+
+![An AI agent diagnosing a failed nginx restart over SSH, waiting for approval to run a fix](docs/screenshots/ai-session.png)
+
+## Why TermAI
+
+- **AI in the terminal itself.** The AI sees the session it is helping with and runs its commands there, on the local machine or over SSH.
+- **Free, with no account.** Bring your own API key or a local model (ACP via claude, antigravity and chatgpt available). There is no sign-up and no subscription.
+- **Fast.** A native Rust app, with no Electron and no web view.
+- **AI is optional.** Shell mode is a terminal with no AI in it.
+
+## Features
+
+- **Terminal:** local shells and SSH sessions, shown as a classic terminal or as command blocks.
+- **AI:** chat, command suggestions, explanations of failed commands, and an agent that works step by step and asks before it changes anything.
+- **Models:** three ways to connect one.
+  - **API key:** any OpenAI-compatible service (OpenAI, Gemini, OpenRouter, Groq, Mistral, DeepSeek, xAI).
+  - **Local:** Ollama or LM Studio, with no key at all.
+  - **ACP agents:** Claude Code, Codex and Gemini CLI run inside a session through the Agent Client Protocol, so an existing Claude or ChatGPT subscription works without an API key.
+- **SSH:** saved hosts and groups, keys, jump hosts, ssh-agent, and local, remote and SOCKS5 port forwarding.
+- **SFTP:** a two-pane file browser with transfers.
+- **Threads:** every session is saved with its conversation and can be resumed.
+- **Secrets:** passwords and API keys go in the operating system's credential store, and SSH private keys are encrypted on disk.
+
+## Screenshots
+
+| Hosts | SFTP |
+| --- | --- |
+| ![Saved hosts in groups](docs/screenshots/hosts.png) | ![Two-pane SFTP browser with a transfer in progress](docs/screenshots/sftp.png) |
+
+| Threads | Model settings |
+| --- | --- |
+| ![Saved threads that can be resumed](docs/screenshots/history.png) | ![AI provider and model settings](docs/screenshots/settings.png) |
+
+## Build
+
+TermAI needs [Rust](https://rustup.rs); the pinned toolchain installs itself on the first build.
+
+```
+cargo build --release
+```
+
+The binary is `target/release/termai` (`termai.exe` on Windows).
+
+On Debian or Ubuntu, install the build dependencies first:
+
+```
+sudo apt install build-essential pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
