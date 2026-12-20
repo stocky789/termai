@@ -23,9 +23,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Major Feature
 
+- The built-in agent can search the web for current documentation, release notes and troubleshooting advice with supported providers, including xAI Grok. You can see the query, results and available source links in the chat. Searches work even when the server you're connected to over SSH has no internet access.
+
 ### Minor Feature
 
+- Web searches run automatically in **Full auto** and **Auto-run safe**. In other modes, TermAI asks first. These rules also apply when a coding agent asks TermAI for permission to search the web or fetch a page.
+- TermAI enables live web search when starting Codex in **Full auto** or **Auto-run safe**, unless you've already set a search preference in `CODEX_CONFIG`.
+
 ### Bug Fixes
+
+- In **Auto-run safe**, a coding agent can no longer bypass command checks by labelling a shell command as a web search. Searching for a command like `rm -rf /` no longer triggers a warning about running it.
+- The built-in agent now reports a failed search if the provider returns an answer without evidence that it searched the web.
+- If you stop a search and start another, a late reply from the first search can no longer replace the new results.
 
 ### Miscellaneous
 

@@ -660,7 +660,7 @@ fn group_summary(chat: &[crate::app::ChatItem], items: &[usize]) -> (String, Str
             ItemKind::Step(st) => {
                 match st.call.name.as_str() {
                     "run_command" | "run_in_thread" | "run_in_threads" => cmds += 1,
-                    "read_file" => read += 1,
+                    "read_file" | "web_search" => read += 1,
                     "edit_file" | "write_file" => changed += 1,
                     _ => other += 1,
                 }
@@ -1023,8 +1023,8 @@ fn chat_item(ui: &mut egui::Ui, item: &crate::app::ChatItem, cx: &ItemCx, acts: 
             }
             return;
         }
-        ItemKind::Permission { title, command, options, answered, file, .. } => {
-            permission_card(ui, cx, title, command, options, answered.as_deref(), file.as_ref(), acts);
+        ItemKind::Permission { title, command, options, answered, file, web, .. } => {
+            permission_card(ui, cx, title, command, options, answered.as_deref(), file.as_ref(), *web, acts);
             return;
         }
         ItemKind::Message => {}
@@ -2020,6 +2020,7 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 ("copy_between_threads", _) => ("Copy this file?".to_string(), "Copy"),
                 ("stop_thread", Some(t)) => (format!("Stop the agent in “{t}”?"), "Stop it"),
                 ("stop_thread", None) => ("Stop the other thread's agent?".to_string(), "Stop it"),
+                ("web_search", _) => ("Search the web?".to_string(), "Search"),
                 _ if typing => ("Type this into the running program?".to_string(), "Send"),
                 _ => ("Run this command?".to_string(), "Run"),
             };
@@ -2075,6 +2076,7 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 "read_file" => (if st.state == S::Working { "Reading" } else { "Read" }, true),
                 "edit_file" => (if st.state == S::Working { "Editing" } else { "Edited" }, true),
                 "write_file" => (if st.state == S::Working { "Writing" } else { "Wrote" }, true),
+                "web_search" => (if st.state == S::Working { "Searching" } else { "Searched" }, false),
                 "ask_secret" => (if st.state == S::Working { "Asking for" } else { "Asked for" }, false),
                 "request_credentials" => (if st.state == S::Working { "Collecting" } else { "Collected" }, false),
                 "send_secret" => ("Typed", false),
@@ -2091,7 +2093,7 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 (S::Working, _) => (String::new(), Tone::Neutral),
                 _ if cred_tool => cred_meta(st.result.as_deref()),
                 (S::Skipped, _) => ("skipped".to_string(), Tone::Neutral),
-                (S::Failed, _) if file_tool => (format!("failed · {}", crate::app::secs_label(st.secs)), Tone::Danger),
+                (S::Failed, _) if file_tool || st.call.name == "web_search" => (format!("failed · {}", crate::app::secs_label(st.secs)), Tone::Danger),
                 (S::Done, _) if changes && !st.output.is_empty() => {
                     let (add, del) = crate::agent_files::diff_stat(&st.output);
                     (format!("+{add} −{del} · {}", crate::app::secs_label(st.secs)), Tone::Neutral)
@@ -2108,6 +2110,8 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
             let desc = if st.call.name == "run_command" { st.call.str("description").trim().to_string() } else { String::new() };
             let (text, more, prefix, mono) = if cred_tool {
                 (text, 0, Some(Icon::Key), false)
+            } else if st.call.name == "web_search" {
+                (text, 0, Some(Icon::Search), false)
             } else if !desc.is_empty() {
                 (desc, 0, Some(Icon::Terminal), false)
             } else if is_cmd {
@@ -2372,12 +2376,17 @@ fn link(ui: &mut egui::Ui, text: &str) -> bool {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Both the visible approval card and its offscreen shortcut must distinguish
+/// shell commands from file paths, search queries and URLs.
+pub(crate) fn permission_risk(command: &str, file: Option<&crate::ai::ToolCall>, web: bool) -> Option<DangerInfo> {
+    if command.is_empty() || file.is_some() || web { None } else { danger::assess(command) }
+}
+
 /// A coding agent's permission question (ACP).
 #[allow(clippy::too_many_arguments)]
-fn permission_card(ui: &mut egui::Ui, cx: &ItemCx, title: &str, command: &str, options: &[crate::acp::PermOption], answered: Option<&str>, file: Option<&crate::ai::ToolCall>, acts: &mut Vec<Act>) {
+fn permission_card(ui: &mut egui::Ui, cx: &ItemCx, title: &str, command: &str, options: &[crate::acp::PermOption], answered: Option<&str>, file: Option<&crate::ai::ToolCall>, web: bool, acts: &mut Vec<Act>) {
     let i = cx.i;
-    // TermAI's own file tools (mcp__termai__*): the path, not a command, so no risk line.
-    let risk = if command.is_empty() || file.is_some() { None } else { danger::assess(command) };
+    let risk = permission_risk(command, file, web);
     if let Some(a) = answered {
         // AG-9: answered → one line.
         let al = a.to_lowercase();
@@ -2597,6 +2606,13 @@ pub(crate) fn spinner(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32, no
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_queries_do_not_require_destructive_command_confirmation() {
+        let text = "rm -rf /";
+        assert!(permission_risk(text, None, true).is_none());
+        assert!(permission_risk(text, None, false).is_some_and(|d| d.severity.needs_confirm()));
+    }
 
     #[test]
     fn addresses_in_prose_are_key_facts() {
