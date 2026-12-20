@@ -1026,7 +1026,7 @@ impl Store {
         Self::open_at(dir)
     }
 
-    fn open_at(dir: PathBuf) -> Self {
+    pub(crate) fn open_at(dir: PathBuf) -> Self {
         let list = match std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice::<Vec<Meta>>(&b).ok()) {
             Some(l) => l,
             None => Self::scan(&dir),

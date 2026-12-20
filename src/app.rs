@@ -363,6 +363,9 @@ pub struct Session {
     pub remote: Option<crate::crosstalk::RemoteRun>,
     /// A coding agent's thread-tool calls, by tool call id: the thread each acts on.
     pub cross_calls: HashMap<String, crate::crosstalk::Peer>,
+    /// search_threads with include_archived this agent turn (capped, crosstalk.rs);
+    /// back to 0 when the person (or another thread) starts a new turn.
+    pub archive_searches: u8,
 }
 
 /// A coding agent's `terminal/create` command typed into the live shell: watched until
@@ -1488,6 +1491,8 @@ impl App {
         item.files = files;
         s.chat.push(item);
         s.thinking = true;
+        // A new turn of the built-in agent: its archive searches start again.
+        s.begin_agent_turn();
         let mode = if s.agent_mode && plan {
             ai::Mode::Plan
         } else if s.agent_mode {
@@ -3342,6 +3347,13 @@ pub(crate) fn dead_handle() -> SessionHandle {
 }
 
 impl Session {
+    /// The person (or another thread) starts a new agent turn: what is budgeted per turn
+    /// starts again. Called for the built-in agent (send_chat_via) and coding agents
+    /// (send_acp, each session/prompt).
+    pub fn begin_agent_turn(&mut self) {
+        self.archive_searches = 0;
+    }
+
     pub fn new(id: u64, title: String, host_id: Option<String>, os_hint: String, is_local: bool, handle: SessionHandle, scrollback: usize) -> Self {
         Self {
             id,
@@ -3401,6 +3413,7 @@ impl Session {
             cred_last: None,
             remote: None,
             cross_calls: HashMap::new(),
+            archive_searches: 0,
         }
     }
 }
@@ -3922,6 +3935,8 @@ impl App {
             s.chat.push(item);
         }
         s.thinking = true;
+        // A new turn of the coding agent (session/prompt): its archive searches start again.
+        s.begin_agent_turn();
         s.acp_open_msg = false;
         if let Some(c) = s.acp.as_ref() {
             c.prompt(prompt, media);

@@ -1412,7 +1412,7 @@ pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
             "supportedVersions": [MCP_PROTOCOL_VERSION],
             "capabilities": {"tools": {}},
             "instructions": if offer.cross && !offer.cred {
-                "TermAI's thread tools: list_threads shows the person's other threads in TermAI (other servers and shells, some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them all."
+                "TermAI's thread tools: list_threads shows the person's other threads in TermAI (other servers and shells, some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them (archived threads only as a last resort)."
             } else if full {
                 "Tools that act on the server the person is connected to over SSH, as their SSH user: run_command (any shell command, including grep/find/rg), read_file, edit_file, write_file. Paths are POSIX paths on the server. When a command waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret): TermAI asks the person securely and types it in; never ask for secrets in chat."
             } else {

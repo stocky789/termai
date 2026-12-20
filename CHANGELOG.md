@@ -29,6 +29,18 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Miscellaneous
 
+## [1.2.4] - 2026-12-20
+
+### Minor Feature
+
+- Closing a live thread with the X (or a middle-click) in the left sidebar now moves it to the Archive instead of leaving it in the thread list. To keep it in the list, use **Close and pause** in the thread's right-click menu or press Ctrl+Shift+W.
+- When an AI agent searches your other threads, it no longer looks through archived threads by default. It searches the archive only as a last resort, when nothing else turned up, and at most twice per request, so searches stay quick and cheap. Agents can read an archived thread but can't reopen it or take it out of the Archive.
+
+### Bug Fixes
+
+- Questions to the AI and its replies no longer disappear in the Blocks view when they're asked in a new tab or right after clearing the screen. They used to show only in the Terminal view.
+- In the Terminal view, a question asked in a new tab or right after clearing the screen now shows above the prompt line instead of below it.
+
 ## [1.2.3] - 2026-12-20
 
 ### Bug Fixes
