@@ -742,7 +742,7 @@ impl Live {
 }
 
 /// "2026-12-19 14:05:09 UTC" (empty when unknown).
-fn stamp(ms: u64) -> String {
+pub(crate) fn stamp(ms: u64) -> String {
     if ms == 0 {
         return String::new();
     }
@@ -1005,6 +1005,7 @@ fn transcript_file_name(host: &str) -> String {
 // ---------------------------------------------------------------------
 
 /// The saved threads (their list in memory, each body on disk).
+#[derive(Clone)]
 pub struct Store {
     /// None: nothing is read or written (demos, screenshots, --agent-test).
     dir: Option<PathBuf>,

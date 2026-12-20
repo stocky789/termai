@@ -21,6 +21,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.3.1] - 2026-12-20
+
+### Major Feature
+
+- **History > Agent activity** lets you search saved actions across hosts, including commands and copy paths, and open the original thread. Deleting threads removes their activity from the list.
+- **History > Backups** keeps the latest 100 encrypted backups on this computer. TermAI backs up existing local and SSH files before edits and overwrites through its file tools, including requests from coding agents over ACP. **Restore** checks for newer edits and backs up the current contents first.
+
+### Bug Fixes
+
+- You can recover the original file after an interrupted write. Backup cleanup now leaves work in progress alone.
+- On Unix, trying to edit a named pipe no longer blocks other file operations.
+- A command shown as an example in a finished agent reply no longer prompts the agent to run it.
+- **Explain** ignores late replies from the agent it stopped. Local commands such as `/help` and `/model` leave pending approvals intact.
+- If a coding agent rejects a prompt, TermAI includes the intervening **Chat** messages again on the next attempt.
+
 ## [1.3.0] - 2026-12-20
 
 ### Major Feature
@@ -37,6 +52,9 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In **Auto-run safe**, a coding agent can no longer bypass command checks by labelling a shell command as a web search. Searching for a command like `rm -rf /` no longer triggers a warning about running it.
 - The built-in agent now reports a failed search if the provider returns an answer without evidence that it searched the web.
 - If you stop a search and start another, a late reply from the first search can no longer replace the new results.
+- After switching a conversation from **Chat** to **Agent**, the built-in agent no longer hands you commands to run yourself. It runs them, and if it does try to hand one back, TermAI tells it to carry on.
+- Sending a **Chat** message while the built-in agent is still working now stops the agent cleanly. Previously the chat answer could end the agent's run as if it were the agent's final reply.
+- When you switch from **Agent** to **Chat** and back while a coding agent such as Claude Code or Codex is running, the agent now receives the Chat messages you sent in between.
 
 ### Miscellaneous
 

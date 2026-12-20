@@ -106,7 +106,7 @@ pub enum AcpEvent {
     /// the window does it across its sessions, then answers `reply` (crosstalk.rs).
     Cross(CrossCall),
     TurnDone(String),
-    Error(String),
+    Error { message: String, retry_gap: Option<usize> },
     Exited(String),
 }
 
@@ -653,7 +653,7 @@ impl AcpClient {
         let meta = self.start_meta.lock().unwrap().clone();
         std::thread::spawn(move || {
             if let Err(e) = ensure_session(&sh, &slot, &meta) {
-                sh.emit(AcpEvent::Error(e));
+                sh.emit(AcpEvent::Error { message: e, retry_gap: None });
             }
         });
     }
@@ -662,7 +662,8 @@ impl AcpClient {
     /// Runs in the background; progress arrives as events.
     /// `media`: the pictures and files attached to it (attach.rs), sent as image blocks
     /// when the agent takes images, else as links to the stored files.
-    pub fn prompt(&self, text: String, media: Vec<crate::attach::Media>) {
+    /// Return the Chat history offset on failure so the next prompt can resend it.
+    pub fn prompt(&self, text: String, media: Vec<crate::attach::Media>, retry_gap: Option<usize>) {
         let sh = self.shared.clone();
         let slot = self.session.clone();
         let meta = self.start_meta.lock().unwrap().clone();
@@ -670,7 +671,7 @@ impl AcpClient {
             let session = match ensure_session(&sh, &slot, &meta) {
                 Ok(s) => s,
                 Err(e) => {
-                    sh.emit(AcpEvent::Error(e));
+                    sh.emit(AcpEvent::Error { message: e, retry_gap });
                     return;
                 }
             };
@@ -679,7 +680,7 @@ impl AcpClient {
             let params = json!({"sessionId": session, "prompt": blocks});
             match sh.request("session/prompt", params, Duration::from_secs(60 * 60)) {
                 Ok(v) => sh.emit(AcpEvent::TurnDone(v["stopReason"].as_str().unwrap_or("end_turn").to_string())),
-                Err(e) => sh.emit(AcpEvent::Error(e)),
+                Err(e) => sh.emit(AcpEvent::Error { message: e, retry_gap }),
             }
         });
     }
@@ -693,13 +694,13 @@ impl AcpClient {
             let session = match ensure_session(&sh, &slot, &meta) {
                 Ok(s) => s,
                 Err(e) => {
-                    sh.emit(AcpEvent::Error(e));
+                    sh.emit(AcpEvent::Error { message: e, retry_gap: None });
                     return;
                 }
             };
             match sh.request(method, params(session), Duration::from_secs(60)) {
                 Ok(v) => done(&sh, v),
-                Err(e) => sh.emit(AcpEvent::Error(format!("Couldn't change {what}: {e}"))),
+                Err(e) => sh.emit(AcpEvent::Error { message: format!("Couldn't change {what}: {e}"), retry_gap: None }),
             }
         });
     }
@@ -1071,8 +1072,15 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
             let sh2 = sh.clone();
             runtime().spawn(async move {
                 let path = params["path"].as_str().unwrap_or("").to_string();
-                let content = params["content"].as_str().unwrap_or("").to_string();
-                match write_file(&sh2, &path, &content).await {
+                let Some(content) = params["content"].as_str() else {
+                    sh2.respond_err(&id, -32602, "Expected text content.");
+                    return;
+                };
+                let host = match &sh2.target {
+                    Target::Ssh(ssh) => crate::agent_files::Host::Ssh(ssh.clone()),
+                    Target::Local => crate::agent_files::Host::Local,
+                };
+                match crate::agent_files::write_text(&host, &path, content).await {
                     Ok(()) => sh2.respond(&id, json!({})),
                     Err(e) => sh2.respond_err(&id, -32603, &format!("Could not write {path}: {e}")),
                 }
@@ -1968,22 +1976,6 @@ async fn read_file(sh: &Arc<Shared>, path: &str) -> anyhow::Result<String> {
     }
 }
 
-async fn write_file(sh: &Arc<Shared>, path: &str, content: &str) -> anyhow::Result<()> {
-    match &sh.target {
-        Target::Ssh(ssh) => {
-            let s = sftp(sh, ssh).await?;
-            s.write(path, content.as_bytes()).await?;
-            Ok(())
-        }
-        Target::Local => {
-            if let Some(dir) = std::path::Path::new(path).parent() {
-                let _ = tokio::fs::create_dir_all(dir).await;
-            }
-            Ok(tokio::fs::write(path, content).await?)
-        }
-    }
-}
-
 /// Splits a command line into words, honouring "double" and 'single' quotes.
 pub fn split_command(s: &str) -> Vec<String> {
     let mut out = vec![];
@@ -2197,6 +2189,55 @@ mod tests {
         assert!(context_preamble(&p, "").contains("(it sees their local files)"));
     }
 
+    #[test]
+    fn rejected_prompt_resends_chat_and_acp_write_can_be_restored() {
+        use crate::app::{dead_handle, ChatItem, Session};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut agent, _) = listener.accept().unwrap();
+        agent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(agent.try_clone().unwrap());
+        let mut read = || {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let input = BufReader::new(socket.try_clone().unwrap());
+        let client = AcpClient::from_io(Box::new(input), Box::new(socket), Target::Local, egui::Context::default(), String::new());
+        *client.session.0.lock().unwrap() = SessState::Ready("s1".into());
+        let mut s = Session::new(1, "box".into(), None, String::new(), true, dead_handle(), 1000);
+        s.chat.push(ChatItem::user("old request".into()));
+        s.acp_gap = Some(s.chat.len());
+        s.chat.push(ChatItem::assistant("The server uses port 9000".into()));
+        for attempt in 0..2 {
+            let (context, gap) = s.take_acp_gap(false, s.chat.len());
+            client.prompt(format!("{context}Check the server"), vec![], gap);
+            let prompt = read();
+            let text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
+            assert!(text.contains("port 9000") && !text.contains("old request"));
+            if attempt == 0 {
+                writeln!(agent, "{}", json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32602,"message":"rejected"}})).unwrap();
+                let AcpEvent::Error { retry_gap, .. } = client.events.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("expected rejection") };
+                s.restore_acp_gap(retry_gap);
+            } else {
+                writeln!(agent, "{}", json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}})).unwrap();
+                assert!(matches!(client.events.recv_timeout(Duration::from_secs(10)), Ok(AcpEvent::TurnDone(_))));
+                assert!(s.acp_gap.is_none());
+            }
+        }
+        let name = uuid::Uuid::new_v4().to_string();
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, "original\r\n").unwrap();
+        writeln!(agent, "{}", json!({"jsonrpc":"2.0","id":50,"method":"fs/write_text_file","params":{"sessionId":"s1","path":path,"content":"new\n"}})).unwrap();
+        let response = read();
+        assert_eq!(response["result"], json!({}), "{response}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+        let backup = crate::agent_files::recovery::list().unwrap().0.into_iter().find(|b| b.path.ends_with(&name)).unwrap();
+        runtime().block_on(backup.restore(crate::agent_files::Host::Local)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original\r\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A fake agent over a local socket: TermAI initializes, opens a session, sends a
     /// prompt; the agent streams text, asks permission, runs a command through TermAI's
     /// terminal, reads its output and finishes the turn.
@@ -2257,7 +2298,7 @@ mod tests {
         let s = std::net::TcpStream::connect(addr).unwrap();
         let reader = BufReader::new(s.try_clone().unwrap());
         let c = AcpClient::from_io(Box::new(reader), Box::new(s), Target::Local, egui::Context::default(), "/home/me".into());
-        c.prompt("check disk".into(), vec![]);
+        c.prompt("check disk".into(), vec![], None);
         let mut got_chunk = false;
         let mut got_cmd = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -2277,7 +2318,7 @@ mod tests {
                     assert_eq!(r, "end_turn");
                     break;
                 }
-                AcpEvent::Error(e) => panic!("{e}"),
+                AcpEvent::Error { message, .. } => panic!("{message}"),
                 _ => {}
             }
         }
@@ -2338,7 +2379,7 @@ mod tests {
             match next() {
                 AcpEvent::Controls(x) => controls = Some(x),
                 AcpEvent::Commands(x) => commands = Some(x),
-                AcpEvent::Error(e) => panic!("{e}"),
+                AcpEvent::Error { message, .. } => panic!("{message}"),
                 _ => {}
             }
         }
@@ -2516,7 +2557,7 @@ mod tests {
                     assert_eq!(file.as_ref().map(|f| f.id.as_str()), Some("tu5"));
                     c.answer_permission(&request, Some("deny"));
                 }
-                Ok(AcpEvent::Error(e)) => panic!("{e}"),
+                Ok(AcpEvent::Error { message, .. }) => panic!("{message}"),
                 _ => {}
             }
         }

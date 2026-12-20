@@ -2,6 +2,8 @@
 //! known hosts, history and settings, with their editors (a side sheet).
 //! The sidebar itself lives in chrome.rs.
 
+pub(crate) mod activity;
+
 use std::collections::HashMap;
 
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, UiBuilder};
@@ -222,7 +224,7 @@ impl App {
             Confirm::ForgetKnownHost(_, t) => (format!("Forget {t}?"), "You'll be asked to check the server's fingerprint again on the next connection.", "Forget"),
             Confirm::DeleteThreads(ids, t) if ids.len() == 1 => (format!("Delete {t}?"), "Its conversation and saved terminal output are removed from this computer.", "Delete thread"),
             Confirm::DeleteThreads(_, t) => (format!("Delete {t}?"), "Their conversations and saved terminal output are removed from this computer.", "Delete threads"),
-            Confirm::ClearHistory => ("Clear history?".to_string(), "Every thread (AI conversations and saved terminal output) and your list of recent connections are removed from this computer.", "Clear history"),
+            Confirm::ClearHistory => ("Clear history?".to_string(), "Every thread (AI conversations and saved terminal output) and your list of recent connections are removed from this computer. Encrypted file backups are kept separately.", "Clear history"),
         };
         let mut answer = None;
         let m = egui::Modal::new(tid("confirm_modal")).frame(style::dialog_frame()).backdrop_color(style::BG_BACKDROP).show(ctx, |ui| {
@@ -306,8 +308,14 @@ impl App {
                     self.vault.known_hosts.remove(i);
                 }
             }
-            Confirm::DeleteThreads(ids, _) => self.delete_threads(&ids),
-            Confirm::ClearHistory => self.clear_threads(),
+            Confirm::DeleteThreads(ids, _) => {
+                self.delete_threads(&ids);
+                activity::invalidate(ctx);
+            }
+            Confirm::ClearHistory => {
+                self.clear_threads();
+                activity::invalidate(ctx);
+            }
         }
         self.mark_dirty(ctx);
     }
@@ -1541,7 +1549,7 @@ impl App {
         page_heading(
             ui,
             "History",
-            "Every session you used is saved as a thread: the AI conversation, the terminal's last output and your commands. Resume one to reconnect and carry on where you left off.",
+            "Resume a saved thread, review agent activity or restore a file from a backup.",
             |ui| {
                 if has {
                     clear = btn(Kind::Ghost, "Clear history").icon(Icon::Trash).ui(ui).clicked();
@@ -1550,6 +1558,14 @@ impl App {
         );
         if clear {
             set_tmp(&ctx, "confirm", Some(Confirm::ClearHistory));
+        }
+        let mut tab = tmp(&ctx, "history_tab").unwrap_or(0);
+        let changed = style::segmented(ui, &mut tab, &[(0, None, "Threads"), (1, None, "Agent activity"), (2, None, "Backups")]);
+        set_tmp(&ctx, "history_tab", Some(tab));
+        ui.add_space(style::SP_12);
+        if tab != 0 {
+            activity::show(self, ui, tab, changed);
+            return;
         }
         if self.threads.list.is_empty() {
             empty_page(ui, Icon::Clock, "No threads yet", "Run a command or ask the AI in a session and it is kept here, ready to resume after you close the tab or TermAI.", None);
