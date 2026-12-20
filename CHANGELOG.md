@@ -21,6 +21,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.3.0] - 2026-12-20
+
 ### Major Feature
 
 - The built-in agent can search the web for current documentation, release notes and troubleshooting advice with supported providers, including xAI Grok. You can see the query, results and available source links in the chat. Searches work even when the server you're connected to over SSH has no internet access.
