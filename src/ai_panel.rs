@@ -24,6 +24,8 @@ pub struct PanelInfo<'a> {
     /// The Agent-mode harness by name ("TermAI", "Claude Code"…).
     pub engine_name: &'a str,
     pub ai: &'a crate::vault::AiSettings,
+    /// What the AI input's @ list offers (empty until an "@" is typed; mentions.rs).
+    pub mentions: &'a [crate::mentions::Cand],
 }
 
 /// TermAI's own slash commands (shown when the input starts with "/").

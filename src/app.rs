@@ -66,6 +66,8 @@ pub struct ChatItem {
     pub via: Option<crate::crosstalk::Peer>,
     /// On a prompt: the images and files attached to it (attach.rs).
     pub files: Vec<crate::attach::Attachment>,
+    /// On a prompt: the other threads it @-mentions, with what the AI is told about them.
+    pub refs: Vec<crate::mentions::ThreadRef>,
 }
 
 /// What the AI card of one turn shows in its header.
@@ -187,18 +189,18 @@ pub fn key_bytes(k: &str) -> Option<&'static [u8]> {
 
 impl ChatItem {
     pub fn user(text: String) -> Self {
-        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
+        Self { role: Role::User, text, commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![], refs: vec![] }
     }
     pub fn assistant(text: String) -> Self {
         let commands = ai::extract_commands(&text);
         let ran = vec![false; commands.len()];
-        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
+        Self { role: Role::Assistant, text, commands, is_output: false, ran, kind: ItemKind::Message, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![], refs: vec![] }
     }
     pub fn notice(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
+        Self { role: Role::Assistant, text: text.into(), commands: vec![], is_output: false, ran: vec![], kind: ItemKind::Notice, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![], refs: vec![] }
     }
     pub fn of(kind: ItemKind) -> Self {
-        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![] }
+        Self { role: Role::Assistant, text: String::new(), commands: vec![], is_output: false, ran: vec![], kind, anchor: None, block: None, at: Some(std::time::SystemTime::now()), turn: None, via: None, files: vec![], refs: vec![] }
     }
     pub fn is_message(&self) -> bool {
         matches!(self.kind, ItemKind::Message)
@@ -323,6 +325,11 @@ pub struct Session {
     pub chat_input: String,
     /// Images and files waiting to go with the next message (attach.rs).
     pub chat_attach: Vec<crate::attach::Attachment>,
+    /// Threads picked from the @ list for the next message (mentions.rs).
+    pub chat_mentions: Vec<crate::mentions::Pick>,
+    /// Threads the next message names, already looked up: a message sent while the
+    /// thread was paused waits for the connection with them.
+    pub chat_refs: Vec<crate::mentions::ThreadRef>,
     /// Attachments (by id) the running coding agent holds in its own conversation: when
     /// it can't read one, they are taken out and it restarts without them.
     pub acp_media: Vec<String>,
@@ -623,6 +630,8 @@ impl App {
             updater: crate::update::Updater::new(&cc.egui_ctx, !demo),
         };
         app.after_update(&cc.egui_ctx);
+        // What was typed on the New thread screen before TermAI last closed.
+        app.restore_new_draft();
         // Demos show the vault's pages unless they open something else.
         if opts.demo.is_some() {
             app.active = Active::Vault;
@@ -1221,6 +1230,7 @@ impl App {
 
     pub fn close_session(&mut self, id: u64) {
         self.save_thread_if_changed(id);
+        self.keep_session_draft(id);
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let s = self.sessions.remove(pos);
             let _ = s.handle.cmd.send(SessionCmd::Close);
@@ -1453,6 +1463,8 @@ impl App {
             match &c.kind {
                 ItemKind::Message | ItemKind::Nudge => {
                     let (text, media) = crate::attach::compose(&c.text, &c.files, local);
+                    // The other threads it mentions: what the model is told about them.
+                    let text = crate::mentions::compose(&text, &c.refs);
                     // From another thread's agent: the model is told who is speaking.
                     let text = match &c.via {
                         Some(p) => format!("{}{text}", p.preamble()),
@@ -1483,12 +1495,17 @@ impl App {
     /// prompt, and the AI is told who is speaking; crosstalk.rs).
     pub(crate) fn send_chat_via(&mut self, sid: u64, text: String, via: Option<crate::crosstalk::Peer>, ctx: &egui::Context) {
         let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
+        // The threads it @-mentions (the person's messages only), looked up now.
+        let refs = if via.is_none() { self.take_mention_refs(sid, &text) } else { vec![] };
         let Some(s) = self.session_mut(sid) else { return };
         if (text.trim().is_empty() && s.chat_attach.is_empty()) || s.thinking {
+            // Not sent: the mentions wait for the next try.
+            s.chat_refs = refs;
             return;
         }
         // A paused thread: reconnect, then send it.
         if s.paused.is_some() {
+            s.chat_refs = refs;
             let then = match via {
                 Some(p) => crate::threads::Queued::From(p, text),
                 None => crate::threads::Queued::Prompt(text),
@@ -1521,7 +1538,7 @@ impl App {
         // What was attached goes with this message.
         let files = std::mem::take(&mut s.chat_attach);
         if acp_engine {
-            self.send_acp(sid, text, engine, via, files, None, ctx);
+            self.send_acp(sid, text, engine, via, files, refs, None, ctx);
             return;
         }
         let plan = self.vault.settings.ai.autonomy == "plan";
@@ -1530,6 +1547,7 @@ impl App {
         let mut item = ChatItem::user(text);
         item.via = via;
         item.files = files;
+        item.refs = refs;
         s.chat.push(item);
         s.thinking = true;
         // A new turn of the built-in agent: its archive searches start again.
@@ -1696,7 +1714,7 @@ impl App {
         }
         if agent_fast {
             // The agent has its own /fast toggle.
-            self.send_acp(sid, "/fast".into(), engine, None, vec![], None, ctx);
+            self.send_acp(sid, "/fast".into(), engine, None, vec![], vec![], None, ctx);
             return;
         }
         if let Some(s) = self.session_mut(sid) {
@@ -3560,6 +3578,8 @@ impl Session {
             acp_shell_blocks: HashMap::new(),
             chat_input: String::new(),
             chat_attach: vec![],
+            chat_mentions: vec![],
+            chat_refs: vec![],
             acp_media: vec![],
             acp_errors: 0,
             agent_mode: false,
@@ -3666,6 +3686,7 @@ impl eframe::App for App {
         for id in self.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
             self.save_thread_if_changed(id);
         }
+        self.flush_drafts();
         if !self.demo && self.dirty_at.is_some() {
             let _ = self.vault.save();
         }
@@ -4123,7 +4144,7 @@ impl App {
     /// Agent mode with an ACP agent: start it for this session if needed, then send the goal.
     /// `files`: what the person attached to it. `again`: the prompt (a chat item) is
     /// sent a second time, to an agent restarted without attachments it couldn't read.
-    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, files: Vec<crate::attach::Attachment>, again: Option<usize>, ctx: &egui::Context) {
+    pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, files: Vec<crate::attach::Attachment>, refs: Vec<crate::mentions::ThreadRef>, again: Option<usize>, ctx: &egui::Context) {
         let Some(agent) = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).cloned() else {
             if let Some(s) = self.session_mut(sid) {
                 s.chat.push(ChatItem::notice("That agent isn't set up any more. Pick one in Settings → Agents."));
@@ -4145,6 +4166,7 @@ impl App {
                     let mut item = ChatItem::user(text);
                     item.via = via;
                     item.files = files;
+                    item.refs = refs;
                     s.chat.push(item);
                 }
                 s.chat.push(ChatItem::notice(e));
@@ -4168,7 +4190,13 @@ impl App {
             Some(i) => s.chat.get(i).map(|c| c.files.clone()).unwrap_or_default(),
             None => files,
         };
+        let refs = match again {
+            Some(i) => s.chat.get(i).map(|c| c.refs.clone()).unwrap_or_default(),
+            None => refs,
+        };
         let (text, media) = crate::attach::compose(&text, &files, s.is_local);
+        // The other threads it @-mentions: what the agent is told about them.
+        let text = crate::mentions::compose(&text, &refs);
         let about_files = if files.is_empty() { String::new() } else { format!("<context>\n{}\n</context>\n\n", crate::attach::RULES) };
         s.acp_media.extend(media.iter().map(|m| m.id.clone()));
         // From another thread's agent: the agent is told who is speaking.
@@ -4211,6 +4239,7 @@ impl App {
             let mut item = ChatItem::user(shown);
             item.via = via;
             item.files = files;
+            item.refs = refs;
             s.chat.push(item);
         }
         s.thinking = true;
@@ -4229,7 +4258,7 @@ impl App {
         let Some(idx) = s.chat.iter().rposition(|c| c.role == Role::User && c.is_message() && !c.is_output) else { return };
         let (text, via, engine) = (s.chat[idx].text.clone(), s.chat[idx].via.clone(), s.acp_engine.clone());
         if !engine.is_empty() {
-            self.send_acp(sid, text, engine, via, vec![], Some(idx), ctx);
+            self.send_acp(sid, text, engine, via, vec![], vec![], Some(idx), ctx);
         }
     }
 
