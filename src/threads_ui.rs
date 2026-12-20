@@ -817,6 +817,8 @@ impl App {
                         // The composer. An image pasted or files dropped go with the first message.
                         let keep = self.threads.enabled();
                         attach_errors.extend(crate::attach::add(&mut self.draft.files, crate::attach::intake(ui.ctx()), keep));
+                        // The @ list: hosts to run on, and threads to mention (mentions.rs).
+                        let mention_cands = if self.draft.text.contains('@') { self.mention_cands(None, true) } else { vec![] };
                         let d = &mut self.draft;
                         egui::Frame::new()
                             .fill(style::bg_elevated())
@@ -830,6 +832,13 @@ impl App {
                                     DraftMode::Agent => "Describe the goal; the agent works on it, running commands",
                                     DraftMode::Chat => "Ask anything; it answers and suggests commands",
                                 };
+                                if !mention_cands.is_empty() {
+                                    if let Some(p) = crate::mentions::popup(ui, &mut d.text, composer_id(), &mention_cands, &mut d.mentions) {
+                                        if let crate::mentions::Target::Host(h) = p.target {
+                                            d.host = Some(h);
+                                        }
+                                    }
+                                }
                                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                                 if d.mode != DraftMode::Shell {
                                     crate::attach::strip(ui, &mut d.files);
@@ -873,7 +882,7 @@ impl App {
                                             }
                                             // The same controls as the thread's AI input, before it starts.
                                             let agent = d.mode == DraftMode::Agent;
-                                            let info = crate::ai_panel::PanelInfo { id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai };
+                                            let info = crate::ai_panel::PanelInfo { id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai, mentions: &[] };
                                             let v = crate::ai_panel::AgentView::idle(agent, &no_controls);
                                             egui::ScrollArea::horizontal().id_salt("new_thread_ai_controls").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                                                 ui.horizontal(|ui| {
