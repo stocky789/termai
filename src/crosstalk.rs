@@ -626,7 +626,7 @@ impl App {
     }
 
     /// One line about an open thread, for list_threads and read_thread.
-    fn cross_describe(&self, s: &Session) -> String {
+    pub(crate) fn cross_describe(&self, s: &Session) -> String {
         let t = &s.term;
         let name = threads::auto_title(s).map(|n| format!(" “{}”", threads::headline(&n, 80))).unwrap_or_default();
         let place = if s.is_local { format!("{} (this computer)", s.title) } else { format!("{} (SSH)", self.cross_host(s)) };
@@ -843,7 +843,7 @@ impl App {
             };
             name = h.title();
             let meta = threads::Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: crate::vault::now_secs(), ..Default::default() };
-            let t = threads::Saved { meta, body: threads::Body { agent_mode: true, os_hint: h.os_hint.clone(), ..Default::default() }, then, files: vec![] };
+            let t = threads::Saved { meta, body: threads::Body { agent_mode: true, os_hint: h.os_hint.clone(), ..Default::default() }, then, files: vec![], refs: vec![] };
             self.connect_host_with(h, Some(Box::new(t)), ctx);
         }
         // The person stays where they are: the new thread shows in the sidebar.

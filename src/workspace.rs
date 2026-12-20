@@ -164,6 +164,8 @@ impl App {
             route_panes(&ctx, s, overlay, demo_pane)
         };
         let mut tenv = crate::termview::TermEnv::from_app(self, id, &theme, &snippets, now);
+        // The @ list's threads, once an "@" is typed in the AI input (mentions.rs).
+        let mention_cands = if self.sessions.iter().any(|s| s.id == id && s.chat_input.contains('@')) { self.mention_cands(Some(id), false) } else { vec![] };
         tenv.keys = keys_to_term;
         let mut tacts: Vec<crate::termview::TAct> = vec![];
         let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
@@ -186,7 +188,7 @@ impl App {
             });
         } else {
             // The terminal timeline (blocks and AI cards) and the bottom bar (src/termview.rs).
-            let info = crate::ai_panel::PanelInfo { id, engine: &engine, engine_name: &engine_name, ai: &ai_settings };
+            let info = crate::ai_panel::PanelInfo { id, engine: &engine, engine_name: &engine_name, ai: &ai_settings, mentions: &mention_cands };
             egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme.fill())).show(ui, |ui| {
                 crate::termview::terminal_area(ui, s, &tenv, &info, &mut tacts, &mut acts);
             });
@@ -664,7 +666,7 @@ mod tests {
 
         let theme = term::theme_by_name(term::DEFAULT_THEME);
         let ai_settings = crate::vault::AiSettings::default();
-        let info = crate::ai_panel::PanelInfo { id: 1, engine: "builtin", engine_name: "TermAI", ai: &ai_settings };
+        let info = crate::ai_panel::PanelInfo { id: 1, engine: "builtin", engine_name: "TermAI", ai: &ai_settings, mentions: &[] };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
 
         let step = |s: &mut Session, events: Vec<egui::Event>, t: f64| {

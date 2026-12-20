@@ -21,6 +21,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+### Minor Feature
+
+- Type **@** in the AI input to mention another thread. A list of your threads shows up, most recently used first, and you can pick one with the arrow keys and Enter. The AI gets a short summary of that thread and can read the whole thing if it needs more. On the New thread screen the same list also shows your hosts.
+
+### Bug Fixes
+
+- What you type in a thread's AI input or shell editor (and on the New thread screen) is no longer lost when you switch to another thread, close the tab or restart TermAI. Anything that looks like a password or token is never saved to disk.
+
 ## [1.3.1] - 2026-12-20
 
 ### Major Feature

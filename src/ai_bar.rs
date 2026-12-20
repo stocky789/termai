@@ -244,6 +244,10 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
     let use_acp = s.agent_mode && info.engine != "builtin";
     let waiting = s.agent.as_ref().is_some_and(|a| a.waiting_approval) || ap::pending_permission(s).is_some();
     let focused = ctx.memory(|m| m.has_focus(cid));
+    // The @ list of threads to mention (it takes ↑ ↓ Enter Tab Esc while open).
+    if !info.mentions.is_empty() {
+        crate::mentions::popup(ui, &mut s.chat_input, cid, info.mentions, &mut s.chat_mentions);
+    }
     // Esc (before the text field sees it): close the slash list, then back to the shell.
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         if s.chat_input.starts_with('/') && !s.chat_input.contains(char::is_whitespace) {

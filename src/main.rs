@@ -30,6 +30,7 @@ mod glass;
 mod handoff;
 mod host_icons;
 mod launch;
+mod mentions;
 mod pages;
 mod policy;
 mod session;

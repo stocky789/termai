@@ -9,6 +9,10 @@
 //! (what the History page lists), rebuilt from the thread files when it is missing.
 //! Written a few seconds after the conversation changes (sooner than terminal-only
 //! changes), when a tab closes, on New chat and when TermAI quits.
+//!
+//! What the person has typed but not sent (the AI input and the shell editor of each
+//! thread, and the New thread screen) is kept in `threads/drafts.json`, so it is
+//! still there after leaving a thread, closing its tab or restarting TermAI.
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -37,6 +41,35 @@ const CHAT_DELAY: f64 = 3.0;
 const TERM_DELAY: f64 = 20.0;
 /// The earlier conversation given to a coding agent that starts without it.
 pub const RECAP_CHARS: usize = 16_000;
+/// Unsent drafts are written this long after they last changed.
+const DRAFT_DELAY: f64 = 1.0;
+/// The drafts file's key for the New thread screen.
+pub const NEW_DRAFT: &str = "new";
+/// The longest draft kept on disk (per input).
+const DRAFT_CHARS: usize = 100_000;
+
+/// What was typed in a thread and not sent yet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Drafted {
+    /// The AI input.
+    pub chat: String,
+    /// The pinned shell editor.
+    pub shell: String,
+}
+
+impl Drafted {
+    fn is_empty(&self) -> bool {
+        self.chat.trim().is_empty() && self.shell.trim().is_empty()
+    }
+
+    /// Kept in memory only: it looks like a password or token (those are asked for in
+    /// a secure field, and never written in plain text).
+    fn secret(&self) -> bool {
+        let looks = |t: &str| crate::credentials::looks_like_secret_input(t) || crate::credentials::redact_typed(t).is_some();
+        looks(&self.chat) || looks(&self.shell)
+    }
+}
 
 // ---------------------------------------------------------------------
 // On disk
@@ -100,6 +133,9 @@ pub struct Saved {
     /// Attachments waiting to go with the next message (with `then`; not saved).
     #[serde(skip)]
     pub files: Vec<crate::attach::Attachment>,
+    /// Threads the next message @-mentions (with `then`; not saved).
+    #[serde(skip)]
+    pub refs: Vec<crate::mentions::ThreadRef>,
 }
 
 /// Sent once a thread's session is connected: what the person typed while it was
@@ -123,6 +159,8 @@ pub struct Draft {
     pub host: Option<String>,
     /// Images and files to go with the first message (attach.rs).
     pub files: Vec<crate::attach::Attachment>,
+    /// Threads picked from the @ list (mentions.rs).
+    pub mentions: Vec<crate::mentions::Pick>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -166,6 +204,9 @@ pub struct Item {
     /// A prompt's attachments (their bytes are in the attachments folder; attach.rs).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
+    /// The other threads a prompt @-mentions, with what the AI was told (mentions.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<crate::mentions::ThreadRef>,
 }
 
 /// An attachment on a saved prompt.
@@ -351,6 +392,7 @@ fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
         kind,
         via: c.via.as_ref().map(|p| (p.thread.clone(), p.agent.clone())),
         files: c.files.iter().map(|a| FileRef { id: a.id.clone(), name: a.name.clone(), mime: a.mime.clone(), kind: a.kind.word().into(), size: a.size, file: a.file.clone(), dropped: a.dropped.clone() }).collect(),
+        refs: c.refs.clone(),
     }
 }
 
@@ -424,6 +466,7 @@ pub(crate) fn item_in(it: Item) -> ChatItem {
     c.via = it.via.map(|(thread, agent)| crate::crosstalk::Peer { sid: 0, thread, agent });
     c.turn = it.turn.map(|t| TurnInfo { model: t.model, started: None, secs: t.secs, tokens: t.tokens });
     c.files = it.files.into_iter().map(|f| crate::attach::Attachment::stored(f.id, f.name, f.mime, crate::attach::Kind::from_word(&f.kind), f.size, f.file, f.dropped)).collect();
+    c.refs = it.refs;
     c
 }
 
@@ -537,7 +580,7 @@ pub fn snapshot(s: &Session, id: &str, created: u64) -> Saved {
         blocks: s.term.integration || s.thread.blocks,
         classic: s.term.view.classic,
     };
-    Saved { meta, body, then: None, files: vec![] }
+    Saved { meta, body, then: None, files: vec![], refs: vec![] }
 }
 
 /// A cheap summary of the conversation that changes whenever something worth saving
@@ -1012,6 +1055,10 @@ pub struct Store {
     /// Newest first.
     pub list: Vec<Meta>,
     error: Option<String>,
+    /// Unsent drafts by thread id ([`NEW_DRAFT`]: the New thread screen).
+    drafts: std::collections::HashMap<String, Drafted>,
+    /// App time the drafts first changed since they were last written.
+    drafts_dirty: Option<f64>,
 }
 
 /// Thread ids are UUIDs: anything else in the index is not used as a file name.
@@ -1021,7 +1068,7 @@ fn valid_id(id: &str) -> bool {
 
 impl Store {
     pub fn off() -> Self {
-        Self { dir: None, list: vec![], error: None }
+        Self { dir: None, list: vec![], error: None, drafts: Default::default(), drafts_dirty: None }
     }
 
     pub fn open() -> Self {
@@ -1034,17 +1081,77 @@ impl Store {
             Some(l) => l,
             None => Self::scan(&dir),
         };
-        let mut s = Self { dir: Some(dir), list, error: None };
+        let drafts = std::fs::read(dir.join("drafts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut s = Self { dir: Some(dir), list, error: None, drafts, drafts_dirty: None };
         s.list.retain(|m| valid_id(&m.id));
         s.list.sort_by_key(|m| std::cmp::Reverse(m.updated));
+        // Drafts of threads that are gone go with them.
+        let known: std::collections::HashSet<&str> = s.list.iter().map(|m| m.id.as_str()).collect();
+        let before = s.drafts.len();
+        s.drafts.retain(|k, d| (k == NEW_DRAFT || known.contains(k.as_str())) && !d.is_empty());
+        if s.drafts.len() != before {
+            s.write_drafts();
+        }
         s
+    }
+
+    /// What was typed and not sent in this thread (or [`NEW_DRAFT`]).
+    pub fn draft(&self, key: &str) -> Option<&Drafted> {
+        self.drafts.get(key)
+    }
+
+    /// Keeps what is typed in a thread now; written to disk soon after (`now`: app time).
+    pub fn set_draft(&mut self, key: &str, chat: &str, shell: &str, now: f64) {
+        let empty = chat.trim().is_empty() && shell.trim().is_empty();
+        let same = match self.drafts.get(key) {
+            Some(d) => d.chat == chat && d.shell == shell,
+            None => empty,
+        };
+        if same {
+            return;
+        }
+        if empty {
+            self.drafts.remove(key);
+        } else {
+            self.drafts.insert(key.to_string(), Drafted { chat: chat.to_string(), shell: shell.to_string() });
+        }
+        self.drafts_dirty.get_or_insert(now);
+    }
+
+    /// Seconds until the drafts are due to be written (None: nothing to write).
+    fn drafts_due_in(&self, now: f64) -> Option<f64> {
+        self.drafts_dirty.map(|t| t + DRAFT_DELAY - now)
+    }
+
+    /// Writes the drafts now (those that look like secrets stay in memory only).
+    pub fn write_drafts(&mut self) {
+        self.drafts_dirty = None;
+        let Some(dir) = self.dir.clone() else { return };
+        let keep: std::collections::BTreeMap<&String, Drafted> = self
+            .drafts
+            .iter()
+            .filter(|(_, d)| !d.is_empty() && !d.secret())
+            .map(|(k, d)| (k, Drafted { chat: crate::app::clip_middle(&d.chat, DRAFT_CHARS), shell: crate::app::clip_middle(&d.shell, DRAFT_CHARS) }))
+            .collect();
+        let path = dir.join("drafts.json");
+        let r = if keep.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            serde_json::to_vec(&keep).map_err(std::io::Error::other).and_then(|b| Self::write(&path, &b))
+        };
+        if let Err(e) = r {
+            self.error = Some(format!("Could not save what you typed: {e}"));
+        }
     }
 
     /// The list rebuilt from the thread files (no index yet, or it was damaged).
     fn scan(dir: &std::path::Path) -> Vec<Meta> {
         let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
         rd.flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json") && e.file_name() != "index.json")
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json") && e.file_name() != "index.json" && e.file_name() != "drafts.json")
             .filter_map(|e| std::fs::read(e.path()).ok())
             .filter_map(|b| serde_json::from_slice::<Saved>(&b).ok())
             .map(|t| t.meta)
@@ -1142,6 +1249,9 @@ impl Store {
         }
         self.list.retain(|m| !ids.contains(&m.id));
         self.write_index();
+        if ids.iter().any(|id| self.drafts.remove(id).is_some()) {
+            self.write_drafts();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -1153,6 +1263,8 @@ impl Store {
         }
         self.list.clear();
         self.write_index();
+        self.drafts.retain(|k, _| k == NEW_DRAFT);
+        self.write_drafts();
     }
 }
 
@@ -1168,6 +1280,12 @@ impl App {
             return;
         }
         let now = ctx.input(|i| i.time);
+        self.sync_drafts(now);
+        match self.threads.drafts_due_in(now) {
+            Some(t) if t <= 0.0 => self.threads.write_drafts(),
+            Some(t) => ctx.request_repaint_after(Duration::from_secs_f64(t.max(0.05))),
+            None => {}
+        }
         let mut due = vec![];
         let mut wake = f64::INFINITY;
         for s in &mut self.sessions {
@@ -1305,6 +1423,7 @@ impl App {
         let s = self.sessions.remove(pos);
         let Some(mut t) = s.paused else { return };
         t.files = s.chat_attach;
+        t.refs = s.chat_refs;
         // What changed while it was paused: the mode, its name.
         t.body.agent_mode = s.agent_mode;
         if let Some(name) = s.thread.title {
@@ -1318,7 +1437,45 @@ impl App {
         }
     }
 
-    /// Paused threads nobody is looking at any more are dropped (they are on disk).
+    /// Keeps what is typed in every thread's inputs (and on the New thread screen), so
+    /// it is still there when the thread is shown again, reopened or TermAI restarts.
+    pub(crate) fn sync_drafts(&mut self, now: f64) {
+        for s in &self.sessions {
+            if let Some(id) = s.thread.id.as_deref().filter(|_| !s.thread.off) {
+                self.threads.set_draft(id, &s.chat_input, &s.term.view.input, now);
+            }
+        }
+        self.threads.set_draft(NEW_DRAFT, &self.draft.text, "", now);
+    }
+
+    /// A tab closing: what it had typed is kept with its thread right away.
+    pub(crate) fn keep_session_draft(&mut self, sid: u64) {
+        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else { return };
+        if let Some(id) = s.thread.id.as_deref().filter(|_| !s.thread.off) {
+            self.threads.set_draft(id, &s.chat_input, &s.term.view.input, 0.0);
+            self.threads.write_drafts();
+        }
+    }
+
+    /// TermAI quitting: every draft written now.
+    pub(crate) fn flush_drafts(&mut self) {
+        if self.threads.enabled() {
+            self.sync_drafts(0.0);
+            self.threads.write_drafts();
+        }
+    }
+
+    /// The New thread screen's text as it was left (also before a restart).
+    pub(crate) fn restore_new_draft(&mut self) {
+        if self.draft.text.is_empty() {
+            if let Some(d) = self.threads.draft(NEW_DRAFT) {
+                self.draft.text = d.chat.clone();
+            }
+        }
+    }
+
+    /// Paused threads nobody is looking at any more are dropped (they are on disk;
+    /// what was typed in them was kept by sync_drafts, which runs just before).
     pub(crate) fn drop_hidden_paused(&mut self) {
         let active = self.active;
         self.sessions.retain(|s| s.paused.is_none() || active == crate::app::Active::Session(s.id));
@@ -1393,7 +1550,10 @@ impl App {
     /// The New thread screen's Start: a local shell (or a connection to the chosen
     /// host) with the first message sent once it is ready.
     pub fn start_thread(&mut self, ctx: &egui::Context) {
+        // The threads the first message @-mentions (not for a shell command).
+        let refs = if self.draft.mode == DraftMode::Shell { vec![] } else { self.mention_refs(None, &self.draft.text, &self.draft.mentions) };
         let d = &mut self.draft;
+        d.mentions.clear();
         let text = std::mem::take(&mut d.text).trim().to_string();
         let mode = d.mode;
         // Attachments go to the AI; a shell command has none.
@@ -1412,11 +1572,12 @@ impl App {
                     s.agent_mode = agent;
                     s.queued = then;
                     s.chat_attach = files;
+                    s.chat_refs = refs;
                 }
             }
             Some(h) => {
                 let meta = Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: vault::now_secs(), ..Default::default() };
-                let t = Saved { meta, body: Body { agent_mode: agent, os_hint: h.os_hint.clone(), ..Default::default() }, then, files };
+                let t = Saved { meta, body: Body { agent_mode: agent, os_hint: h.os_hint.clone(), ..Default::default() }, then, files, refs };
                 self.connect_host_with(h, Some(Box::new(t)), ctx);
             }
         }
@@ -1442,9 +1603,19 @@ impl App {
     pub(crate) fn restore_thread(&mut self, sid: u64, t: Saved, live: bool, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let keep = (!live).then(|| Box::new(t.clone()));
+        // What was typed in it and not sent, unless that is what is being sent now.
+        let drafted = self.threads.draft(&t.meta.id).cloned().unwrap_or_default();
+        let sending_chat = matches!(t.then, Some(Queued::Prompt(_) | Queued::From(..)));
+        let sending_shell = matches!(t.then, Some(Queued::Command(_)));
         let Some(s) = self.session_mut(sid) else { return };
+        if s.chat_input.is_empty() && !sending_chat {
+            s.chat_input = drafted.chat;
+        }
+        if s.term.view.input.is_empty() && !sending_shell {
+            s.term.view.input = drafted.shell;
+        }
         let when = crate::pages::ago(vault::now_secs().saturating_sub(t.meta.updated));
-        let Saved { meta, body, then, files } = t;
+        let Saved { meta, body, then, files, refs } = t;
         // A new thread (nothing in it yet) gets its id once it is used, like any session.
         let restored = !body.terminal.trim().is_empty() || !body.items.is_empty();
         s.thread = Link {
@@ -1459,6 +1630,7 @@ impl App {
         s.agent_mode = body.agent_mode;
         s.queued = then;
         s.chat_attach = files;
+        s.chat_refs = refs;
         s.paused = keep;
         s.term.view.classic = body.classic;
         if !live {
@@ -1685,6 +1857,51 @@ mod tests {
     }
 
     #[test]
+    fn drafts_survive_a_restart_but_secrets_and_deleted_threads_do_not() {
+        let dir = tmp_dir("drafts");
+        let mut s = Store::open_at(dir.clone());
+        let meta = |id: &str| Meta { id: id.into(), title: id.into(), updated: 5, ..Default::default() };
+        s.save(meta("aaaaaaaa-1"), &Body::default());
+        s.save(meta("bbbbbbbb-2"), &Body::default());
+        s.set_draft("aaaaaaaa-1", "why does nginx 502", "ls -la", 1.0);
+        s.set_draft("bbbbbbbb-2", "Hunter2!x", "", 1.0);
+        s.set_draft(NEW_DRAFT, "a new goal", "", 1.0);
+        assert_eq!(s.drafts_due_in(1.5), Some(0.5));
+        s.write_drafts();
+        assert_eq!(s.drafts_due_in(5.0), None);
+        let back = Store::open_at(dir.clone());
+        assert_eq!(back.draft("aaaaaaaa-1"), Some(&Drafted { chat: "why does nginx 502".into(), shell: "ls -la".into() }));
+        assert!(back.draft("bbbbbbbb-2").is_none(), "what looks like a password is never written");
+        assert_eq!(back.draft(NEW_DRAFT).map(|d| d.chat.as_str()), Some("a new goal"));
+        // Emptied: forgotten. Deleted thread: its draft goes too.
+        let mut s = back;
+        s.set_draft(NEW_DRAFT, "", "", 2.0);
+        s.delete(&["aaaaaaaa-1".to_string()]);
+        s.write_drafts();
+        let back = Store::open_at(dir.clone());
+        assert!(back.draft("aaaaaaaa-1").is_none() && back.draft(NEW_DRAFT).is_none());
+        assert!(!dir.join("drafts.json").exists(), "no file when nothing is left");
+        // The drafts file is not taken for a thread when the index is rebuilt.
+        let _ = std::fs::write(dir.join("drafts.json"), br#"{"x":{"chat":"hi"}}"#);
+        let _ = std::fs::remove_file(dir.join("index.json"));
+        assert!(Store::open_at(dir.clone()).list.iter().all(|m| !m.id.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mentions_on_a_prompt_round_trip_and_reach_the_model() {
+        let mut prompt = ChatItem::user("compare with @Fix nginx".into());
+        prompt.refs = vec![crate::mentions::ThreadRef { thread: "s-1234".into(), title: "Fix nginx".into(), note: "About Fix nginx.".into() }];
+        let json = serde_json::to_string(&item_out(&prompt, None)).unwrap();
+        let back = item_in(serde_json::from_str(&json).unwrap());
+        assert_eq!(back.refs, prompt.refs);
+        let hist = crate::app::App::chat_history_items(&[back], true);
+        assert!(hist[0].text.starts_with("<context>\nAbout Fix nginx.\n</context>") && hist[0].text.ends_with("compare with @Fix nginx"));
+        // Prompts without mentions are saved as before.
+        assert!(!serde_json::to_string(&item_out(&ChatItem::user("hi".into()), None)).unwrap().contains("refs"));
+    }
+
+    #[test]
     fn store_saves_lists_loads_and_rebuilds_its_index() {
         let dir = tmp_dir("store");
         let mut s = Store::open_at(dir.clone());
@@ -1774,7 +1991,7 @@ mod tests {
         out.kind = ItemKind::Step(Box::new(Step { output: "a ``` b".into(), state: StepState::Failed, ..Step::new(ai::ToolCall { id: "c3".into(), name: "run_command".into(), args: serde_json::json!({"command": "cat log"}) }) }));
         chat.push(out);
         let body = Body { terminal: "$ df -h\n/dev/sda1 30%".into(), items: chat.iter().map(|c| item_out(c, None)).collect(), ..Default::default() };
-        let t = transcript(&Saved { meta: Meta { title: "Disk".into(), host: "web-01".into(), ..Default::default() }, body, then: None, files: vec![] }, None);
+        let t = transcript(&Saved { meta: Meta { title: "Disk".into(), host: "web-01".into(), ..Default::default() }, body, then: None, files: vec![], refs: vec![] }, None);
         // Errors, thinking, tool arguments and results, and the terminal are all in it.
         assert!(t.contains("### Notice") && t.contains("429: rate limited"));
         assert!(t.contains("> Maybe the disk is full"));
