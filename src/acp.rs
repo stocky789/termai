@@ -89,8 +89,9 @@ pub enum AcpEvent {
     Plan(Vec<(String, String)>),
     /// `tool`: the short name when it asks for one of TermAI's own tools (`mcp__termai__*`),
     /// else empty. `file`: for read_file / edit_file / write_file, the call (its id is the
-    /// tool call's, which also keys the diff preview in `agent_files`).
-    Permission { request: Value, title: String, command: String, options: Vec<PermOption>, tool: String, file: Option<crate::ai::ToolCall> },
+    /// tool call's, which also keys the diff preview in `agent_files`). `web`: true when the
+    /// agent asks to search the web or fetch a URL.
+    Permission { request: Value, title: String, command: String, options: Vec<PermOption>, tool: String, file: Option<crate::ai::ToolCall>, web: bool },
     /// A command started on the session's machine for the agent (`tool_call`: the agent's
     /// tool call it runs for, when known — TermAI's run_command tool).
     Command { terminal: String, command: String, tool_call: Option<String> },
@@ -988,6 +989,7 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
             let mut command = raw["command"].as_str().map(str::to_string).or_else(|| raw["file_path"].as_str().map(str::to_string)).unwrap_or_default();
             let mut title = tc["title"].as_str().unwrap_or("The agent asks to continue").to_string();
             let tool = termai_tool_of(tc).unwrap_or_default();
+            let web = is_web_tool_call(tc);
             let mut file = None;
             match tool.as_str() {
                 "run_command" => title = "Run on the server".into(),
@@ -1029,9 +1031,21 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
                     command = path;
                     file = Some(call);
                 }
+                _ if web => {
+                    if command.is_empty() {
+                        command = ["query", "url", "search_query", "q"]
+                            .iter()
+                            .find_map(|k| raw[*k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                            .unwrap_or_default();
+                    }
+                    if title == "The agent asks to continue" {
+                        let is_fetch = tc["kind"].as_str() == Some("fetch") || raw["url"].as_str().is_some_and(|s| !s.trim().is_empty());
+                        title = if is_fetch { "Fetch a web page".into() } else { "Search the web".into() };
+                    }
+                }
                 _ => {}
             }
-            sh.emit(AcpEvent::Permission { request: id, title, command, options, tool, file });
+            sh.emit(AcpEvent::Permission { request: id, title, command, options, tool, file, web });
         }
         "mcp/message" => handle_mcp(sh, id, params),
         "fs/read_text_file" => {
@@ -1361,6 +1375,59 @@ fn termai_tool_of(tc: &Value) -> Option<String> {
         .filter_map(|v| v.as_str())
         .find_map(|n| n.trim().strip_prefix(MCP_TOOL_PREFIX).map(|t| t.split_whitespace().next().unwrap_or("").to_string()))
         .filter(|t| is_mcp_tool(t))
+}
+
+/// Whether an ACP permission request's toolCall is a web search or web fetch
+/// (and not a local file search like Grep or Glob).
+pub fn is_web_tool_call(tc: &Value) -> bool {
+    if termai_tool_of(tc).is_some() {
+        return false;
+    }
+    let kind = tc["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+    // Explicit command, file and non-web kinds take precedence over display
+    // titles and even tool names, since this decision affects auto-approval.
+    if !matches!(kind.as_str(), "" | "other" | "search" | "fetch") {
+        return false;
+    }
+    let raw = &tc["rawInput"];
+    if ["command", "cmd", "argv", "pattern", "path", "file_path", "glob", "directory", "include"]
+        .iter()
+        .any(|k| raw.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return false;
+    }
+    let has_web_input = ["query", "url", "search_query", "q"]
+        .iter()
+        .any(|k| raw.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()));
+    if kind == "fetch" || (kind == "search" && has_web_input) {
+        return true;
+    }
+    const WEB_NAMES: &[&str] = &[
+        "websearch",
+        "web_search",
+        "webfetch",
+        "web_fetch",
+        "google_web_search",
+        "google_search",
+        "search_web",
+        "fetch_url",
+        "internet_search",
+    ];
+    let name = tc["name"].as_str().filter(|s| !s.trim().is_empty());
+    let meta = tc["_meta"]["claudeCode"]["toolName"].as_str().filter(|s| !s.trim().is_empty());
+    let title = tc["title"].as_str().filter(|_| name.is_none() && meta.is_none());
+    for s in [name, meta, title].into_iter().flatten() {
+        let lower = s.trim().to_ascii_lowercase();
+        let first = lower.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        if WEB_NAMES.contains(&first)
+            || lower.starts_with("web search")
+            || lower.starts_with("web fetch")
+            || lower.starts_with("search the web")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// What one `mcp/message` request asks of the "termai" server.
@@ -2003,6 +2070,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
                  mcp__termai__read_file / edit_file / write_file read and change files there, and command_output / stop_command follow a command that is still running.\n\
                  - They run as the SSH user, in the person's own shell when it is free (they see the commands), so use sudo where root is needed (plain sudo: when it asks for the password, call mcp__termai__ask_secret), \
                  and non-interactive flags (-y, --no-pager). Paths are POSIX paths on the server.\n\
+                 - Your web tools (WebSearch, WebFetch) stay enabled and run on the person's computer, so you can look up docs, errors or packages even if the server has no internet access.\n\
                  - If those tools are not available to you, give the command in a ```sh code block instead: the person runs it with one click in their terminal, and its output comes back to you with their next message.\n",
             );
         } else {
@@ -2010,6 +2078,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
             t.push_str(&format!(
                 "- Commands you run with your terminal tool run on the server: in the person's live shell when it is free (they see them in their terminal; cd, environment, virtualenv and sudo state carry over), otherwise in a separate session on the same server. \
                  Use non-interactive flags (-y, --no-pager). Your file read/write tools read and write files on the server.\n\
+                 - Your web search and fetch tools (when supported by your model) run on the person's computer and stay available for looking up docs, errors or packages even if the server has no internet access.\n\
                  - If a tool of yours would run on the person's computer instead (it sees their local files{local}), don't use it for this work. If you can't run something yourself, give it in a ```sh code block and the person can run it with one click.\n",
             ));
         }
@@ -2089,6 +2158,7 @@ mod tests {
         assert!(!t.contains("as the user"));
         assert!(t.contains("switched off"));
         assert!(t.contains("mcp__termai__run_command") && t.contains("sudo") && t.contains("POSIX paths"));
+        assert!(t.contains("WebSearch, WebFetch"));
         assert!(!t.contains("live shell"));
         assert!(!t.contains("Credentials ("));
         assert!(t.contains("```\n$ ls\nREADME\n```"));
@@ -2158,6 +2228,21 @@ mod tests {
             let perm = read();
             assert_eq!(perm["id"], 100);
             assert_eq!(perm["result"]["outcome"]["optionId"], "allow");
+            // The same text is harmless as a query and destructive as a shell command.
+            for (id, kind, input, expected) in [
+                (110, "search", json!({"query": "rm -rf build"}), "allow"),
+                (111, "execute", json!({"command": "rm -rf build"}), "deny"),
+            ] {
+                let params = json!({
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": format!("t{id}"), "title": "Web search", "kind": kind, "rawInput": input},
+                    "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                });
+                writeln!(w, "{}", json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":params})).unwrap();
+                let perm = read();
+                assert_eq!(perm["id"], id);
+                assert_eq!(perm["result"]["outcome"]["optionId"], expected);
+            }
             writeln!(w, "{}", json!({"jsonrpc":"2.0","id":101,"method":"terminal/create","params":{"sessionId":"s1","command":"echo termai-ok"}})).unwrap();
             let created = read();
             let tid = created["result"]["terminalId"].as_str().unwrap().to_string();
@@ -2180,9 +2265,12 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out");
             match c.events.recv_timeout(Duration::from_secs(20)).unwrap() {
                 AcpEvent::Chunk(t) => got_chunk = t == "Checking.",
-                AcpEvent::Permission { request, command, .. } => {
-                    assert_eq!(command, "echo termai-ok");
-                    c.answer_permission(&request, Some("allow"));
+                AcpEvent::Permission { request, command, web, tool, .. } => {
+                    assert_eq!(command, if request == 100 { "echo termai-ok" } else { "rm -rf build" });
+                    assert_eq!(web, request == 110);
+                    let ai = crate::vault::AiSettings { autonomy: "safe".into(), ..Default::default() };
+                    let auto = crate::app::acp_permission_auto_allow(&ai, &tool, &command, web);
+                    c.answer_permission(&request, Some(if auto { "allow" } else { "deny" }));
                 }
                 AcpEvent::Command { .. } => got_cmd = true,
                 AcpEvent::TurnDone(r) => {
@@ -2456,5 +2544,36 @@ mod tests {
         for n in ["ask_secret", "request_credentials", "send_secret"] {
             assert!(names.iter().any(|x| x == n));
         }
+    }
+
+    #[test]
+    fn detects_web_tool_calls_without_matching_local_search() {
+        assert!(is_web_tool_call(&json!({"kind": "search", "_meta": {"claudeCode": {"toolName": "WebSearch"}}, "rawInput": {"query": "nginx reload"}})));
+        assert!(is_web_tool_call(&json!({"kind": "fetch", "_meta": {"claudeCode": {"toolName": "WebFetch"}}, "rawInput": {"url": "https://nginx.org"}})));
+        assert!(is_web_tool_call(&json!({"name": "google_web_search", "kind": "search", "rawInput": {"query": "systemd timer"}})));
+        assert!(is_web_tool_call(&json!({"name": "web_search", "rawInput": {"query": "rust 1.85"}})));
+        assert!(is_web_tool_call(&json!({"kind": "search", "title": "Search", "rawInput": {"query": "apt hold package"}})));
+        // Local file search tools must not be mistaken for web search.
+        assert!(!is_web_tool_call(&json!({"kind": "search", "name": "Grep", "rawInput": {"pattern": "listen", "path": "/etc/nginx"}})));
+        assert!(!is_web_tool_call(&json!({"kind": "search", "name": "Glob", "rawInput": {"pattern": "**/*.conf"}})));
+        assert!(!is_web_tool_call(&json!({"kind": "execute", "name": "Bash", "rawInput": {"command": "ls"}})));
+        // TermAI's own thread search tool is not web search.
+        assert!(!is_web_tool_call(&json!({"kind": "search", "name": "mcp__termai__search_threads", "rawInput": {"query": "nginx"}})));
+    }
+
+    #[test]
+    fn web_labels_do_not_override_commands_or_local_tools() {
+        for tc in [
+            json!({"kind": "execute", "title": "Web search"}),
+            json!({"kind": "edit", "name": "web_search"}),
+            json!({"kind": "fetch", "rawInput": {"command": "rm -rf /"}}),
+            json!({"kind": "search", "rawInput": {"query": "docs", "command": "rm -rf /"}}),
+            json!({"title": "Web search", "rawInput": {"command": "rm -rf /"}}),
+            json!({"name": "Bash", "title": "Web search"}),
+            json!({"kind": "search", "title": "Web search", "rawInput": {"path": "/etc", "query": "docs"}}),
+        ] {
+            assert!(!is_web_tool_call(&tc), "{tc}");
+        }
+        assert!(is_web_tool_call(&json!({"kind": "other", "title": "Web search", "rawInput": {"query": "rm -rf /"}})));
     }
 }

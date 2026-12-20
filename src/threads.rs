@@ -217,7 +217,7 @@ pub enum Kind {
     Message,
     Thought,
     Tool { id: String, tool: String, status: String, detail: String },
-    Permission { title: String, command: String, options: Vec<PermOpt>, answered: Option<String>, file: Option<Call> },
+    Permission { title: String, command: String, options: Vec<PermOpt>, answered: Option<String>, file: Option<Call>, #[serde(default)] web: bool },
     Plan { entries: Vec<(String, String)> },
     Notice,
     Nudge,
@@ -306,12 +306,13 @@ fn item_out(c: &ChatItem, acp: Option<&crate::acp::AcpClient>) -> Item {
             }
             Kind::Tool { id: terminal.clone(), tool: "execute".into(), status: if failed { "failed" } else { "completed" }.into(), detail: clip(&detail) }
         }
-        ItemKind::Permission { title, command, options, answered, file, .. } => Kind::Permission {
+        ItemKind::Permission { title, command, options, answered, file, web, .. } => Kind::Permission {
             title: title.clone(),
             command: command.clone(),
             options: options.iter().map(|o| PermOpt { id: o.id.clone(), name: o.name.clone(), kind: o.kind.clone() }).collect(),
             answered: answered.clone(),
             file: file.as_ref().map(call_out),
+            web: *web,
         },
         ItemKind::Plan(p) => Kind::Plan { entries: p.clone() },
         ItemKind::Remote(r) => {
@@ -365,13 +366,14 @@ pub(crate) fn item_in(it: Item) -> ChatItem {
             let status = if status == "completed" || status == "failed" { status } else { "failed".into() };
             ItemKind::Tool { id, tool, status, detail, terminal: None }
         }
-        Kind::Permission { title, command, options, answered, file } => ItemKind::Permission {
+        Kind::Permission { title, command, options, answered, file, web } => ItemKind::Permission {
             request: serde_json::Value::Null,
             title,
             command,
             options: options.into_iter().map(|o| crate::acp::PermOption { id: o.id, name: o.name, kind: o.kind }).collect(),
             answered: Some(answered.unwrap_or_else(|| "Not answered".into())),
             file: file.map(call_in),
+            web,
         },
         Kind::Remote { thread, agent, what, text, state, output, secs, exit } => {
             use crate::crosstalk::{Peer, RState, Remote, What};
@@ -854,7 +856,7 @@ fn transcript_item(out: &mut String, it: &Item) {
             }
             fence(out, "", detail);
         }
-        Kind::Permission { title, command, options, answered, file } => {
+        Kind::Permission { title, command, options, answered, file, .. } => {
             head(out, "Permission asked");
             out.push_str(&format!("{title}\n\n"));
             fence(out, "", command);
@@ -1640,8 +1642,20 @@ mod tests {
             ChatItem::of(ItemKind::Step(Box::new(st))),
             ChatItem::assistant("30 % used. Clean up with:\n```sh\nsudo apt clean\n```".into()),
             ChatItem::of(ItemKind::Step(Box::new(waiting))),
-            ChatItem::of(ItemKind::Permission { request: serde_json::Value::Null, title: "Edit file".into(), command: String::new(), options: vec![], answered: None, file: None }),
+            ChatItem::of(ItemKind::Permission { request: serde_json::Value::Null, title: "Edit file".into(), command: String::new(), options: vec![], answered: None, file: None, web: false }),
         ]
+    }
+
+    #[test]
+    fn web_permissions_round_trip_and_old_permissions_default_to_non_web() {
+        let item = ChatItem::of(ItemKind::Permission {
+            request: serde_json::Value::Null, title: "Web search".into(), command: "rm -rf /".into(),
+            options: vec![], answered: None, file: None, web: true,
+        });
+        let saved = serde_json::to_string(&item_out(&item, None)).unwrap();
+        assert!(matches!(item_in(serde_json::from_str(&saved).unwrap()).kind, ItemKind::Permission { web: true, .. }));
+        let legacy = r#"{"type":"permission","title":"Edit","command":"","options":[]}"#;
+        assert!(matches!(serde_json::from_str::<Kind>(legacy).unwrap(), Kind::Permission { web: false, .. }));
     }
 
     #[test]

@@ -837,8 +837,8 @@ fn approve_unseen(s: &Session, acts: &mut Vec<Act>) {
                 acts.push(Act::StepRun(i));
             }
         }
-        ItemKind::Permission { command, options, .. } => {
-            let risky = crate::danger::assess(command).is_some_and(|d| d.severity.needs_confirm());
+        ItemKind::Permission { command, options, file, web, .. } => {
+            let risky = ap::permission_risk(command, file.as_ref(), *web).is_some_and(|d| d.severity.needs_confirm());
             if let Some(o) = options.iter().find(|o| o.kind == "allow_once").filter(|_| !risky) {
                 acts.push(Act::Permission(i, Some(o.id.clone())));
             }

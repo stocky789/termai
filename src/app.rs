@@ -88,7 +88,7 @@ pub enum ItemKind {
     Command { terminal: String, command: String },
     /// `file`: the call when it asks for TermAI's own read_file / edit_file / write_file
     /// (the card shows the path and the diff instead of a command).
-    Permission { request: serde_json::Value, title: String, command: String, options: Vec<crate::acp::PermOption>, answered: Option<String>, file: Option<ai::ToolCall> },
+    Permission { request: serde_json::Value, title: String, command: String, options: Vec<crate::acp::PermOption>, answered: Option<String>, file: Option<ai::ToolCall>, web: bool },
     Plan(Vec<(String, String)>),
     Notice,
     /// A note to the model that isn't shown (e.g. "carry on").
@@ -143,6 +143,7 @@ impl Step {
             "send_input" => c.str("text"),
             "ask_user" => c.str("question"),
             "read_file" | "edit_file" | "write_file" => c.str("path"),
+            "web_search" => c.str("query"),
             "ask_secret" | "request_credentials" => c.str("label"),
             "send_secret" => "a collected secret".to_string(),
             t if crate::crosstalk::is_tool(t) => crate::crosstalk::brief(t, &c.args, true).text,
@@ -236,6 +237,8 @@ pub struct AgentRun {
     /// Commands run for this goal (watching and typing don't count).
     pub steps: usize,
     pub capturing: Option<Capture>,
+    /// Chat item and private reply channel for this turn's pending search.
+    pub web_search: Option<(usize, std::sync::mpsc::Receiver<ai::WebSearchDone>)>,
     pub waiting_approval: bool,
     pub running: Option<Running>,
     /// Times the model was told to carry on after an in-between message.
@@ -256,7 +259,30 @@ pub struct AgentRun {
 
 impl AgentRun {
     pub fn new(screen: String) -> Self {
-        AgentRun { steps: 0, capturing: None, waiting_approval: false, running: None, nudges: 0, screen, cred_notes: vec![], resume_after_cred: None, cred_closed_at: -1.0, cred_result: None }
+        AgentRun { steps: 0, capturing: None, web_search: None, waiting_approval: false, running: None, nudges: 0, screen, cred_notes: vec![], resume_after_cred: None, cred_closed_at: -1.0, cred_result: None }
+    }
+
+    /// Returns true once when the agent should resume with a search result.
+    fn poll_web_search(&mut self, chat: &mut [ChatItem]) -> bool {
+        let Some((idx, rx)) = &self.web_search else { return false };
+        let result = match rx.try_recv() {
+            Ok(d) => d,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => ai::WebSearchDone {
+                ok: false, result: "Web search ended without a result.".into(), secs: 0.0,
+            },
+        };
+        let item = chat.get_mut(*idx);
+        self.web_search = None;
+        let Some(ChatItem { kind: ItemKind::Step(st), .. }) = item else { return false };
+        if st.state != StepState::Working || st.call.name != "web_search" {
+            return false;
+        }
+        st.state = if result.ok { StepState::Done } else { StepState::Failed };
+        st.secs = result.secs;
+        st.output = result.result.clone();
+        st.result = Some(result.result);
+        true
     }
 }
 
@@ -1137,6 +1163,7 @@ impl App {
             ],
             answered: None,
             file: None,
+            web: false,
         }));
         s.agent_mode = true;
         s.acp_name = "Claude Code".into();
@@ -1801,9 +1828,20 @@ impl App {
                     Next::Approve
                 }
             }
+            "web_search" => {
+                if call.str("query").trim().is_empty() {
+                    Next::Now(StepState::Failed, "No search query was given.".into())
+                } else if max > 0 && steps >= max {
+                    Next::Limit(max)
+                } else if ai::web_search_may_auto_run(&st) {
+                    Next::Start
+                } else {
+                    Next::Approve
+                }
+            }
             other => Next::Now(
                 StepState::Failed,
-                format!("There is no tool called {other}. Use run_command, wait, send_input, ask_secret, request_credentials, send_secret, ask_user, read_file, edit_file, write_file or the thread tools."),
+                format!("There is no tool called {other}. Use run_command, wait, send_input, ask_secret, request_credentials, send_secret, ask_user, read_file, edit_file, write_file, web_search or the thread tools."),
             ),
         };
         if matches!(next, Next::Approve) && crate::agent_files::changes_files(&call.name) {
@@ -1875,6 +1913,7 @@ impl App {
     /// Starts a step: types the command or input into the terminal and begins watching.
     pub fn start_step(&mut self, sid: u64, idx: usize, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let ai_settings = self.vault.settings.ai.clone();
         let Some(s) = self.session_mut(sid) else { return };
         let mark = s.term.mark();
         let exits = s.term.exits;
@@ -1905,6 +1944,12 @@ impl App {
         if crate::crosstalk::is_tool(&call.name) {
             // Answered by crosstalk.rs, at once or when the other thread is done.
             self.cross_call(sid, &call.name, &call.args, crate::crosstalk::Reply::Step(call.id.clone()), ctx);
+            ctx.request_repaint();
+            return;
+        }
+        if call.name == "web_search" {
+            agent.steps += 1;
+            agent.web_search = Some((idx, ai::start_web_search(call.str("query"), ai_settings, ctx.clone())));
             ctx.request_repaint();
             return;
         }
@@ -2016,6 +2061,9 @@ impl App {
             (Some(c), None) => format!("waiting · {} of {}", secs_label(now - c.began), secs_label(c.until - c.began)),
             _ if s.thinking => "thinking…".into(),
             _ => match s.chat.last().map(|i| &i.kind) {
+                Some(ItemKind::Step(st)) if st.state == StepState::Working && st.call.name == "web_search" => {
+                    format!("searching {}", one_line(&st.call.str("query"), 48))
+                }
                 Some(ItemKind::Step(st)) if st.state == StepState::Working && crate::agent_files::is_file_tool(&st.call.name) => {
                     let verb = match st.call.name.as_str() {
                         "read_file" => "reading",
@@ -2156,7 +2204,7 @@ impl App {
         for s in &mut self.sessions {
             for d in crate::agent_files::take_done(s.id) {
                 let step = s.chat.iter_mut().rev().find_map(|c| match &mut c.kind {
-                    ItemKind::Step(st) if st.call.id == d.call_id && st.state == StepState::Working => Some(st),
+                    ItemKind::Step(st) if st.call.id == d.call_id && st.state == StepState::Working && crate::agent_files::is_file_tool(&st.call.name) => Some(st),
                     _ => None,
                 });
                 // A step that was stopped meanwhile keeps its "stopped" answer.
@@ -2168,6 +2216,9 @@ impl App {
                 if s.agent.is_some() && !report.contains(&s.id) {
                     report.push(s.id);
                 }
+            }
+            if s.agent.as_mut().is_some_and(|agent| agent.poll_web_search(&mut s.chat)) && !report.contains(&s.id) {
+                report.push(s.id);
             }
         }
         for s in &mut self.sessions {
@@ -3309,6 +3360,39 @@ pub fn parse_quick(s: &str) -> Option<Host> {
 #[cfg(test)]
 mod quick_tests {
     #[test]
+    fn stopped_web_search_cannot_answer_a_reused_call_id() {
+        use super::{ai, AgentRun, ChatItem, ItemKind, Step, StepState};
+        let search = |query: &str| Step::new(ai::ToolCall {
+            id: "call-web_search".into(),
+            name: "web_search".into(),
+            args: serde_json::json!({"query": query}),
+        });
+        let reply = |text: &str| ai::WebSearchDone { ok: true, result: text.into(), secs: 1.0 };
+        let (late, rx) = std::sync::mpsc::channel();
+        let mut old = AgentRun::new(String::new());
+        old.web_search = Some((0, rx));
+        let mut stopped = search("first");
+        stopped.state = StepState::Skipped;
+        drop(old);
+
+        let mut chat = [
+            ChatItem::of(ItemKind::Step(Box::new(stopped))),
+            ChatItem::of(ItemKind::Step(Box::new(search("second")))),
+        ];
+        let (current, rx) = std::sync::mpsc::channel();
+        let mut agent = AgentRun::new(String::new());
+        agent.web_search = Some((1, rx));
+        assert!(late.send(reply("stale")).is_err());
+        assert!(!agent.poll_web_search(&mut chat));
+        assert!(current.send(reply("fresh")).is_ok());
+        assert!(agent.poll_web_search(&mut chat));
+        assert!(!agent.poll_web_search(&mut chat));
+        let ItemKind::Step(step) = &chat[1].kind else { panic!() };
+        assert_eq!(step.state, StepState::Done);
+        assert_eq!(step.result.as_deref(), Some("fresh"));
+    }
+
+    #[test]
     fn agent_reads_the_screen() {
         use super::{is_shell_prompt, looks_like_prompt};
         assert!(is_shell_prompt("PS C:\\Users\\matt>"));
@@ -3528,6 +3612,55 @@ pub fn is_claude_agent(agent_id: &str, command: &str) -> bool {
     agent_id == "claude-code" || command.contains("claude-code-acp") || command.contains("claude-agent-acp")
 }
 
+/// Codex through its ACP adapter.
+pub fn is_codex_agent(agent_id: &str, command: &str) -> bool {
+    agent_id == "codex" || command.contains("codex-acp")
+}
+
+/// Builds a `CODEX_CONFIG` JSON override enabling live web search for Codex in Full auto
+/// and Auto-run safe modes (merging into any existing JSON object without overwriting an
+/// explicit `web_search` choice).
+pub fn codex_web_search_config(autonomy: &str, existing: Option<&str>) -> Option<String> {
+    if !matches!(autonomy, "full" | "safe") {
+        return None;
+    }
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(r#"{"web_search":"live"}"#.into()),
+        Some(raw) => {
+            let mut v: serde_json::Value = serde_json::from_str(raw).ok()?;
+            let obj = v.as_object_mut()?;
+            if obj.contains_key("web_search") {
+                return None;
+            }
+            obj.insert("web_search".into(), serde_json::Value::from("live"));
+            serde_json::to_string(&v).ok()
+        }
+    }
+}
+
+/// Whether an ACP permission request should be approved automatically for the current
+/// Permissions setting.
+pub fn acp_permission_auto_allow(ai: &vault::AiSettings, tool: &str, command: &str, web: bool) -> bool {
+    match (tool, ai.autonomy.as_str()) {
+        // Following or stopping a command it was already allowed to start.
+        ("command_output" | "stop_command", _) => true,
+        // Asking the person for a password in TermAI's own secure card.
+        (t, _) if crate::acp::is_cred_tool(t) => true,
+        // Looking at the other threads changes nothing.
+        (t, _) if crate::crosstalk::only_reads(t) => true,
+        // Closing a thread it opened itself; a copy writes a file, as write_file does.
+        ("close_thread", _) => true,
+        ("copy_between_threads", _) => ai::file_tool_may_auto_run(ai, "write_file"),
+        // TermAI's file tools: as for the built-in agent (reads count as read-only commands).
+        (t, _) if crate::agent_files::is_file_tool(t) => ai::file_tool_may_auto_run(ai, t),
+        // Web search / fetch: automatic in Full auto and Auto-run safe; asks otherwise.
+        (_, a) if web => matches!(a, "full" | "safe"),
+        (_, "full") => true,
+        (_, "safe") => command.is_empty() || !ai::is_dangerous(command),
+        _ => !command.is_empty() && ai.may_auto_run(command),
+    }
+}
+
 #[cfg(test)]
 mod acp_start_meta_tests {
     use super::*;
@@ -3552,6 +3685,36 @@ mod acp_start_meta_tests {
         assert!(m["claudeCode"]["options"]["disallowedTools"].is_array());
         // Other agents get nothing.
         assert!(acp_start_meta("codex", "npx @zed-industries/codex-acp", &ai, true).is_null());
+    }
+
+    #[test]
+    fn codex_web_search_env_config() {
+        assert!(is_codex_agent("codex", ""));
+        assert!(is_codex_agent("custom", "npx -y @agentclientprotocol/codex-acp"));
+        assert!(!is_codex_agent("claude-code", ""));
+        assert_eq!(codex_web_search_config("full", None).as_deref(), Some(r#"{"web_search":"live"}"#));
+        assert_eq!(codex_web_search_config("safe", None).as_deref(), Some(r#"{"web_search":"live"}"#));
+        assert_eq!(codex_web_search_config("ask", None), None);
+        assert_eq!(codex_web_search_config("read_only", None), None);
+        assert_eq!(codex_web_search_config("plan", None), None);
+        // Merges into existing JSON without clobbering an explicit web_search setting.
+        let merged = codex_web_search_config("safe", Some(r#"{"service_tier":"fast"}"#)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["service_tier"], "fast");
+        assert_eq!(v["web_search"], "live");
+        assert_eq!(codex_web_search_config("full", Some(r#"{"web_search":"disabled"}"#)), None);
+        assert_eq!(codex_web_search_config("full", Some("not json")), None);
+    }
+
+    #[test]
+    fn acp_web_permission_rules() {
+        let mut ai = vault::AiSettings::default();
+        for (mode, want) in [("full", true), ("safe", true), ("read_only", false), ("ask", false), ("plan", false)] {
+            ai.autonomy = mode.into();
+            // Even a query containing "rm -rf" auto-runs in safe/full, and a query starting with "ls" still asks in read_only.
+            assert_eq!(acp_permission_auto_allow(&ai, "", "how to recover from rm -rf", true), want, "{mode}");
+            assert_eq!(acp_permission_auto_allow(&ai, "", "ls -la flags linux", true), want, "{mode}");
+        }
     }
 }
 
@@ -3754,6 +3917,7 @@ impl App {
         }
         let pass_keys = self.vault.settings.ai.acp_pass_keys && !self.demo;
         let cross = self.vault.settings.ai.cross_threads;
+        let autonomy = self.vault.settings.ai.autonomy.clone();
         let remote = self.sessions.iter().find(|s| s.id == sid).map(|s| !s.is_local).unwrap_or(false);
         let meta = acp_start_meta(&agent.id, &agent.command, &self.vault.settings.ai, remote);
         let Some(s) = self.session_mut(sid) else { return Err("No session.".into()) };
@@ -3778,6 +3942,12 @@ impl App {
         if pass_keys {
             if let Some(k) = ai::api_key() {
                 env.push(("OPENAI_API_KEY".to_string(), k));
+            }
+        }
+        if is_codex_agent(&agent.id, &agent.command) {
+            let existing = std::env::var("CODEX_CONFIG").ok();
+            if let Some(cfg) = codex_web_search_config(&autonomy, existing.as_deref()) {
+                env.push(("CODEX_CONFIG".to_string(), cfg));
             }
         }
         let launch = crate::agent_detect::resolve(agent)?;
@@ -4124,7 +4294,7 @@ impl App {
                         }
                         s.acp_open_msg = false;
                     }
-                    E::Permission { request, title, command, options, tool, file } => {
+                    E::Permission { request, title, command, options, tool, file, web } => {
                         let full = ai_settings.autonomy == "full";
                         // Full auto takes whatever allows it (preferring "always", so the agent stops asking);
                         // the other settings allow just this once.
@@ -4136,31 +4306,20 @@ impl App {
                                 .or_else(|| options.iter().find(|o| o.kind.starts_with("allow") || o.name.to_lowercase().starts_with("allow") || o.name.to_lowercase().starts_with("yes")))
                                 .map(|o| o.id.clone())
                         } else {
-                            options.iter().find(|o| o.kind == "allow_once").map(|o| o.id.clone())
+                            options
+                                .iter()
+                                .find(|o| o.kind == "allow_once")
+                                .or_else(|| options.iter().find(|o| o.kind != "allow_always" && (o.kind.starts_with("allow") || o.name.to_lowercase().starts_with("allow"))))
+                                .map(|o| o.id.clone())
                         };
-                        let ok = match (tool.as_str(), ai_settings.autonomy.as_str()) {
-                            // Following or stopping a command it was already allowed to start.
-                            ("command_output" | "stop_command", _) => true,
-                            // Asking the person for a password in TermAI's own secure card.
-                            (t, _) if crate::acp::is_cred_tool(t) => true,
-                            // Looking at the other threads changes nothing.
-                            (t, _) if crate::crosstalk::only_reads(t) => true,
-                            // Closing a thread it opened itself; a copy writes a file, as write_file does.
-                            ("close_thread", _) => true,
-                            ("copy_between_threads", _) => ai::file_tool_may_auto_run(&ai_settings, "write_file"),
-                            // TermAI's file tools: as for the built-in agent (reads count as read-only commands).
-                            (t, _) if crate::agent_files::is_file_tool(t) => ai::file_tool_may_auto_run(&ai_settings, t),
-                            (_, "full") => true,
-                            (_, "safe") => command.is_empty() || !ai::is_dangerous(&command),
-                            _ => !command.is_empty() && ai_settings.may_auto_run(&command),
-                        };
+                        let ok = acp_permission_auto_allow(&ai_settings, &tool, &command, web);
                         if ok && allow.is_some() {
                             if let Some(c) = s.acp.as_ref() {
                                 c.answer_permission(&request, allow.as_deref());
                             }
                             continue;
                         }
-                        s.chat.push(ChatItem::of(ItemKind::Permission { request, title, command, options, answered: None, file }));
+                        s.chat.push(ChatItem::of(ItemKind::Permission { request, title, command, options, answered: None, file, web }));
                         s.acp_open_msg = false;
                     }
                     E::Command { terminal, command, tool_call } => {
