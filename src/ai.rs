@@ -165,7 +165,7 @@ const STYLE: &str = "Write like a senior engineer messaging a colleague: short, 
 - Don't explain what a command does unless asked. Put commands in ```sh blocks.
 - Name exact values (versions, paths, sizes, ports) instead of describing them.";
 
-fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool, attachments: bool) -> String {
+fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool, attachments: bool, web_search: bool) -> String {
     let place = format!(
         "You are TermAI, an assistant built into a terminal app. The person is working in {} on \"{}\"{}.",
         ctx.shell,
@@ -196,9 +196,14 @@ fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool, attachments: boo
         format!("\n\nRecent terminal output (most recent last):\n```\n{}\n```", ctx.screen.trim_end())
     };
     let full = if ctx.autonomy == "full" && matches!(mode, Mode::Agent | Mode::Chat) { format!("\n\n{FULL_AUTO_RULES}") } else { String::new() };
+    let web = if mode == Mode::Agent && tools && web_search {
+        "\n\nWeb search: when you need current documentation, error messages, package versions, release notes or troubleshooting info, call web_search. It runs on the person's computer (so it works even during SSH sessions to isolated servers)."
+    } else {
+        ""
+    };
     let threads = if mode == Mode::Agent && tools && ctx.threads { format!("\n\n{}", crate::crosstalk::rules("")) } else { String::new() };
     let attached = if attachments && mode != Mode::Command { format!("\n\n{}", crate::attach::RULES) } else { String::new() };
-    format!("{place}\n\n{rules}{permissions}{threads}{attached}{full}{screen}")
+    format!("{place}\n\n{rules}{permissions}{web}{threads}{attached}{full}{screen}")
 }
 
 /// The agent's tools, in OpenAI function-calling form.
@@ -297,9 +302,30 @@ pub fn agent_tools() -> Value {
     ])
 }
 
-/// [`agent_tools`], with the thread tools (crosstalk.rs) when they are on.
-pub fn agent_tools_with(threads: bool) -> Value {
+/// The `web_search` tool definition, offered when the configured model/provider supports native web search.
+pub fn web_search_tool() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web using the model's built-in web search and return a concise answer with source URLs. Runs on the person's computer (works even during SSH sessions to servers without internet access). Use for up-to-date docs, error messages, CVEs, package versions and troubleshooting.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to search the web for."}
+                },
+                "required": ["query"]
+            }
+        }
+    })
+}
+
+/// [`agent_tools`], with the thread tools (crosstalk.rs) and web search when available.
+pub fn agent_tools_with(threads: bool, web_search: bool) -> Value {
     let mut list = agent_tools().as_array().cloned().unwrap_or_default();
+    if web_search {
+        list.push(web_search_tool());
+    }
     if threads {
         list.extend(crate::crosstalk::builtin_tools());
     }
@@ -511,6 +537,7 @@ pub fn compact_history(h: &mut Vec<Msg>, budget: usize) -> Compaction {
                 .map(|call| match call.name.as_str() {
                     "run_command" => format!("ran `{}`", call.str("command").lines().next().unwrap_or("")),
                     "read_file" | "edit_file" | "write_file" => format!("{} {}", call.name, call.str("path")),
+                    "web_search" => format!("searched web: {}", call.str("query")),
                     other => other.to_string(),
                 })
                 .unwrap_or_default();
@@ -574,12 +601,15 @@ fn call_as_text(c: &ToolCall) -> String {
         "ask_secret" => format!("(ask_secret: {})", c.str("label")),
         "request_credentials" => format!("(request_credentials: {})", c.str("label")),
         "send_secret" => "(send_secret)".to_string(),
+        "web_search" => format!("(web_search: {})", c.str("query")),
         _ => String::new(),
     }
 }
 
 /// Services (base URL + model) that refused tool calling during this run of the app.
 static NO_TOOLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Services (base URL + model) that refused native web search during this run of the app.
+static NO_WEB_SEARCH: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub struct Reply {
     pub ticket: u64,
@@ -725,7 +755,7 @@ fn user_content(m: &Msg, cut: bool) -> Value {
 }
 
 /// The JSON body for an OpenAI-compatible /chat/completions call.
-fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra], cut: MediaCut) -> Value {
+fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra], cut: MediaCut, web_search: bool) -> Value {
     let tools = extras.contains(&Extra::Tools);
     let mut messages = vec![json!({"role": "system", "content": system})];
     for (i, m) in history.iter().enumerate() {
@@ -760,7 +790,7 @@ fn openai_body(s: &AiSettings, system: &str, history: &[Msg], extras: &[Extra], 
     }
     let mut body = json!({"model": s.openai_model, "messages": messages});
     if tools {
-        body["tools"] = agent_tools_with(s.cross_threads);
+        body["tools"] = agent_tools_with(s.cross_threads, web_search);
         body["parallel_tool_calls"] = json!(false);
     }
     let effort = if extras.contains(&Extra::Effort) { effort_for_openai(&s.effort) } else { None };
@@ -851,8 +881,9 @@ fn call(s: &AiSettings, mode: Mode, ctx: &SessionContext, history: &[Msg]) -> Re
     let (mut cut_blind, mut restored) = (false, false);
     loop {
         let tools = extras.contains(&Extra::Tools);
-        let system = system_prompt(mode, ctx, tools, attachments);
-        let body = openai_body(s, &system, history, &extras, cut);
+        let web_search = mode == Mode::Agent && tools && web_search_available(s);
+        let system = system_prompt(mode, ctx, tools, attachments, web_search);
+        let body = openai_body(s, &system, history, &extras, cut, web_search);
         let mut req = agent().post(format!("{base}/chat/completions")).header("Content-Type", "application/json");
         if let Some(k) = &key {
             req = req.header("Authorization", format!("Bearer {k}"));
@@ -1098,6 +1129,377 @@ pub fn file_tool_may_auto_run(s: &AiSettings, tool: &str) -> bool {
     }
 }
 
+/// Whether web search may run without asking the person first: automatic in Full auto
+/// and Auto-run safe; asks for permission under all other modes.
+pub fn web_search_may_auto_run(s: &AiSettings) -> bool {
+    matches!(s.autonomy.as_str(), "full" | "safe")
+}
+
+// ---------- model-native web search for the built-in agent ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebSearchKind {
+    OpenAiResponses,
+    OpenRouter,
+    Xai,
+    Gemini,
+    Perplexity,
+    Generic,
+    Unsupported,
+}
+
+fn web_search_kind(base_url: &str, _model: &str) -> WebSearchKind {
+    let b = base_url.trim().to_ascii_lowercase();
+    if b.is_empty()
+        || b.contains(":11434")
+        || b.contains(":1234")
+        || b.contains("api.groq.com")
+        || b.contains("api.deepseek.com")
+        || b.contains("api.mistral.ai")
+    {
+        return WebSearchKind::Unsupported;
+    }
+    if b.contains("api.openai.com") {
+        WebSearchKind::OpenAiResponses
+    } else if b.contains("openrouter.ai") {
+        WebSearchKind::OpenRouter
+    } else if b.contains("api.x.ai") || b.contains("api.grok.com") {
+        WebSearchKind::Xai
+    } else if b.contains("generativelanguage.googleapis.com") {
+        WebSearchKind::Gemini
+    } else if b.contains("api.perplexity.ai") {
+        WebSearchKind::Perplexity
+    } else {
+        WebSearchKind::Generic
+    }
+}
+
+/// Whether the configured provider and model can use model-native web search.
+pub fn web_search_available(s: &AiSettings) -> bool {
+    let base = s.base_url();
+    if web_search_kind(base, &s.openai_model) == WebSearchKind::Unsupported {
+        return false;
+    }
+    let service = format!("{base} {}", s.openai_model);
+    !NO_WEB_SEARCH.lock().map(|l| l.contains(&service)).unwrap_or(false)
+}
+
+fn mark_web_search_unsupported(base: &str, model: &str) {
+    let service = format!("{base} {model}");
+    if let Ok(mut l) = NO_WEB_SEARCH.lock() {
+        if !l.contains(&service) {
+            l.push(service);
+        }
+    }
+}
+
+fn web_search_prompt(query: &str) -> String {
+    format!(
+        "Search the web for the following query and give a concise, factual answer with exact versions, commands, dates or details relevant to the query. Include the source URLs.\n\nQuery: {query}"
+    )
+}
+
+fn format_search_answer(text: &str, sources: Vec<(String, String)>) -> String {
+    let mut out = text.trim().to_string();
+    let mut seen = Vec::new();
+    let mut unique = Vec::new();
+    for (title, url) in sources {
+        let u = url.trim().to_string();
+        if u.is_empty() || seen.contains(&u) {
+            continue;
+        }
+        seen.push(u.clone());
+        unique.push((title.trim().to_string(), u));
+        if unique.len() >= 10 {
+            break;
+        }
+    }
+    if !unique.is_empty() {
+        let missing: Vec<(String, String)> = unique.into_iter().filter(|(_, u)| !out.contains(u.as_str())).collect();
+        if !missing.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("Sources:\n");
+            for (title, url) in missing {
+                if title.is_empty() || title == url {
+                    out.push_str(&format!("- {url}\n"));
+                } else {
+                    out.push_str(&format!("- {title} — {url}\n"));
+                }
+            }
+        }
+    }
+    crate::app::clip_middle(out.trim(), 24_000)
+}
+
+/// A plain completion (even one with links in the prose) can come from a
+/// compatible service that silently ignored the requested search tool.
+fn verified_search_answer(text: &str, mut sources: Vec<(String, String)>, searched: bool) -> Result<String, String> {
+    sources.retain(|(_, url)| {
+        url.trim().parse::<ureq::http::Uri>().is_ok_and(|u| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some())
+    });
+    if sources.is_empty() {
+        if text.trim().is_empty() {
+            return Err("Web search returned no results.".into());
+        }
+        if !searched {
+            return Err("The service returned an answer without evidence of web search. Treat the search as unsuccessful.".into());
+        }
+    }
+    Ok(format_search_answer(text, sources))
+}
+
+fn search_annotations(message: &Value, sources: &mut Vec<(String, String)>) {
+    let Some(annotations) = message["annotations"].as_array() else { return };
+    for a in annotations {
+        if a["type"].as_str().is_some_and(|t| t != "url_citation") {
+            continue;
+        }
+        // Chat Completions nests the citation, Responses puts its fields on the annotation.
+        let citation = a.get("url_citation").unwrap_or(a);
+        if let Some(url) = citation["url"].as_str() {
+            sources.push((citation["title"].as_str().unwrap_or("").to_string(), url.to_string()));
+        }
+    }
+}
+
+fn search_citations(v: &Value, sources: &mut Vec<(String, String)>) {
+    if let Some(cits) = v["citations"].as_array() {
+        for c in cits {
+            if let Some(url) = c.as_str() {
+                sources.push((String::new(), url.to_string()));
+            } else if let Some(url) = c["url"].as_str() {
+                sources.push((c["title"].as_str().unwrap_or("").to_string(), url.to_string()));
+            }
+        }
+    }
+}
+
+fn read_responses_search(v: &Value) -> Result<String, String> {
+    let mut parts = Vec::new();
+    let mut sources = Vec::new();
+    let mut searched = false;
+    if let Some(items) = v["output"].as_array() {
+        for item in items {
+            if item["type"] == "web_search_call" && item["status"] == "completed" {
+                searched = true;
+            }
+            if item["type"].as_str() != Some("message") {
+                continue;
+            }
+            if let Some(content) = item["content"].as_array() {
+                for c in content {
+                    if let Some(t) = c["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                        parts.push(t.trim().to_string());
+                    }
+                    search_annotations(c, &mut sources);
+                }
+            }
+        }
+    }
+    let text = if !parts.is_empty() {
+        parts.join("\n\n")
+    } else {
+        v["output_text"].as_str().unwrap_or("").trim().to_string()
+    };
+    search_citations(v, &mut sources);
+    verified_search_answer(&text, sources, searched)
+}
+
+fn read_chat_search(v: &Value) -> Result<String, String> {
+    let msg = &v["choices"][0]["message"];
+    let text = msg["content"].as_str().unwrap_or("").trim().to_string();
+    let mut sources = Vec::new();
+    search_annotations(msg, &mut sources);
+    search_citations(v, &mut sources);
+    verified_search_answer(&text, sources, false)
+}
+
+fn read_gemini_search(v: &Value) -> Result<String, String> {
+    let cand = &v["candidates"][0];
+    let mut parts = Vec::new();
+    if let Some(arr) = cand["content"]["parts"].as_array() {
+        for p in arr {
+            if let Some(t) = p["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                parts.push(t.trim().to_string());
+            }
+        }
+    }
+    let mut sources = Vec::new();
+    if let Some(chunks) = cand["groundingMetadata"]["groundingChunks"].as_array() {
+        for ch in chunks {
+            if let Some(uri) = ch["web"]["uri"].as_str() {
+                let title = ch["web"]["title"].as_str().unwrap_or("");
+                sources.push((title.to_string(), uri.to_string()));
+            }
+        }
+    }
+    let searched = cand["groundingMetadata"]["webSearchQueries"].as_array()
+        .is_some_and(|queries| queries.iter().any(|q| q.as_str().is_some_and(|s| !s.trim().is_empty())));
+    verified_search_answer(&parts.join("\n\n"), sources, searched)
+}
+
+fn post_json(url: &str, key: Option<&str>, goog_key: bool, body: &Value) -> Result<(u16, Value), String> {
+    let mut req = agent().post(url).header("Content-Type", "application/json");
+    if let Some(k) = key {
+        if goog_key {
+            req = req.header("x-goog-api-key", k);
+        } else {
+            req = req.header("Authorization", format!("Bearer {k}"));
+        }
+    }
+    let mut resp = req.send_json(body).map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    Ok((status, v))
+}
+
+fn is_unsupported_status(status: u16) -> bool {
+    matches!(status, 400 | 404 | 405 | 422 | 501)
+}
+
+/// Runs one model-native web search against the person's configured provider & model.
+pub fn run_web_search(settings: &AiSettings, query: &str) -> Result<String, String> {
+    let s = enforce(settings.clone())?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("No search query was given.".into());
+    }
+    let base = s.base_url();
+    let kind = web_search_kind(base, &s.openai_model);
+    if kind == WebSearchKind::Unsupported || !web_search_available(&s) {
+        return Err("Web search is not supported by this model or service. Continue without web search.".into());
+    }
+    let key = api_key();
+    if key.is_none() && !is_local_url(base) {
+        return Err(NO_KEY.into());
+    }
+    let prompt = web_search_prompt(query);
+    let unsupported_msg = "Web search is not supported by this model or service. Continue without web search.";
+
+    match kind {
+        WebSearchKind::Gemini => {
+            let root = base.strip_suffix("/openai").unwrap_or(base);
+            let model = s.openai_model.strip_prefix("models/").unwrap_or(&s.openai_model);
+            let url = format!("{root}/models/{model}:generateContent");
+            let body = json!({
+                "contents": [{"parts": [{"text": prompt}]}],
+                "tools": [{"google_search": {}}]
+            });
+            let (status, v) = post_json(&url, key.as_deref(), true, &body)?;
+            if (200..300).contains(&status) {
+                return read_gemini_search(&v);
+            }
+            if is_unsupported_status(status) {
+                mark_web_search_unsupported(base, &s.openai_model);
+                return Err(unsupported_msg.into());
+            }
+            Err(error_text(status, &v))
+        }
+        WebSearchKind::OpenRouter => {
+            let url = format!("{base}/chat/completions");
+            let body = json!({
+                "model": s.openai_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "plugins": [{"id": "web"}]
+            });
+            let (status, v) = post_json(&url, key.as_deref(), false, &body)?;
+            if (200..300).contains(&status) {
+                return read_chat_search(&v);
+            }
+            if is_unsupported_status(status) {
+                mark_web_search_unsupported(base, &s.openai_model);
+                return Err(unsupported_msg.into());
+            }
+            Err(error_text(status, &v))
+        }
+        WebSearchKind::Perplexity => {
+            let url = format!("{base}/chat/completions");
+            let body = json!({
+                "model": s.openai_model,
+                "messages": [{"role": "user", "content": prompt}]
+            });
+            let (status, v) = post_json(&url, key.as_deref(), false, &body)?;
+            if (200..300).contains(&status) {
+                return read_chat_search(&v);
+            }
+            if is_unsupported_status(status) {
+                mark_web_search_unsupported(base, &s.openai_model);
+                return Err(unsupported_msg.into());
+            }
+            Err(error_text(status, &v))
+        }
+        WebSearchKind::OpenAiResponses | WebSearchKind::Generic | WebSearchKind::Xai => {
+            let resp_url = format!("{base}/responses");
+            for tool_type in ["web_search", "web_search_preview"] {
+                let body = json!({
+                    "model": s.openai_model,
+                    "tools": [{"type": tool_type}],
+                    "input": prompt
+                });
+                let (status, v) = post_json(&resp_url, key.as_deref(), false, &body)?;
+                if (200..300).contains(&status) {
+                    return read_responses_search(&v);
+                }
+                if !is_unsupported_status(status) {
+                    return Err(error_text(status, &v));
+                }
+                // xAI only supports the Responses web_search tool, with no legacy fallback.
+                if kind == WebSearchKind::Xai {
+                    mark_web_search_unsupported(base, &s.openai_model);
+                    return Err(unsupported_msg.into());
+                }
+                // Only retry with web_search_preview if the endpoint exists and complained about the tool type.
+                if status == 404 || status == 405 || status == 501 {
+                    break;
+                }
+            }
+            // Fallback for OpenAI search-preview models & OpenAI-compatible proxies using chat/completions.
+            let chat_url = format!("{base}/chat/completions");
+            let body = json!({
+                "model": s.openai_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "web_search_options": {}
+            });
+            let (status, v) = post_json(&chat_url, key.as_deref(), false, &body)?;
+            if (200..300).contains(&status) {
+                return read_chat_search(&v);
+            }
+            if is_unsupported_status(status) {
+                mark_web_search_unsupported(base, &s.openai_model);
+                return Err(unsupported_msg.into());
+            }
+            Err(error_text(status, &v))
+        }
+        WebSearchKind::Unsupported => Err(unsupported_msg.into()),
+    }
+}
+
+/// What a finished built-in web_search step reports.
+pub struct WebSearchDone {
+    pub ok: bool,
+    pub result: String,
+    pub secs: f64,
+}
+
+/// Give each execution its own channel. Stopping the agent drops its receiver,
+/// so a late reply cannot reach another search with the same provider call ID.
+pub fn start_web_search(query: String, settings: AiSettings, ctx: egui::Context) -> std::sync::mpsc::Receiver<WebSearchDone> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let (ok, result) = match run_web_search(&settings, &query) {
+            Ok(text) => (true, text),
+            Err(e) => (false, e),
+        };
+        if tx.send(WebSearchDone { ok, result, secs: t.elapsed().as_secs_f64() }).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,6 +1594,10 @@ mod tests {
 
     /// Answers each request on `l` with the next of `replies`; returns the request bodies.
     fn fake_service(l: std::net::TcpListener, replies: Vec<(&'static str, &'static str)>) -> std::thread::JoinHandle<Vec<String>> {
+        fake_service_at(l, replies, None)
+    }
+
+    fn fake_service_at(l: std::net::TcpListener, replies: Vec<(&'static str, &'static str)>, path: Option<&'static str>) -> std::thread::JoinHandle<Vec<String>> {
         use std::io::{Read, Write};
         std::thread::spawn(move || {
             let mut seen = vec![];
@@ -1214,6 +1620,9 @@ mod tests {
                     }
                 }
                 let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(path) = path {
+                    assert_eq!(text.split_whitespace().nth(1), Some(path));
+                }
                 seen.push(text.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default());
                 write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
             }
@@ -1347,10 +1756,10 @@ mod tests {
     #[test]
     fn full_auto_tells_the_ai_not_to_ask() {
         let mut ctx = SessionContext { host: "h".into(), os_hint: String::new(), shell: "SSH".into(), screen: String::new(), autonomy: "full".into(), threads: false };
-        let p = system_prompt(Mode::Agent, &ctx, true, false);
+        let p = system_prompt(Mode::Agent, &ctx, true, false, false);
         assert!(p.contains("FULL AUTO") && !p.contains("Avoid destructive"), "{p}");
         ctx.autonomy = "ask".into();
-        let p = system_prompt(Mode::Agent, &ctx, true, false);
+        let p = system_prompt(Mode::Agent, &ctx, true, false, false);
         assert!(!p.contains("FULL AUTO") && p.contains("Avoid destructive"));
         let mut s = AiSettings::default();
         s.autonomy = "full".into();
@@ -1401,8 +1810,8 @@ mod tests {
         assert_eq!(a.calls[0].name, "wait");
         assert_eq!(a.calls[0].num("seconds"), Some(120.0));
         let body: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
-        // The ten of this session and the twelve that reach other threads.
-        assert_eq!(body["tools"].as_array().map(|t| t.len()), Some(22));
+        // The ten of this session, web_search, and the twelve that reach other threads.
+        assert_eq!(body["tools"].as_array().map(|t| t.len()), Some(23));
         let m = body["messages"].as_array().unwrap();
         assert_eq!(m[2]["tool_calls"][0]["function"]["name"], "run_command");
         assert_eq!(m[3]["role"], "tool");
@@ -1520,6 +1929,163 @@ mod tests {
             s.autonomy = mode.into();
             assert_eq!(rule(&s), want, "{mode}");
         }
+    }
+
+    #[test]
+    fn web_search_permissions() {
+        let mut s = AiSettings::default();
+        for (mode, want) in [("ask", false), ("read_only", false), ("plan", false), ("safe", true), ("full", true)] {
+            s.autonomy = mode.into();
+            assert_eq!(web_search_may_auto_run(&s), want, "{mode}");
+        }
+    }
+
+    #[test]
+    fn web_search_availability_by_provider() {
+        let check = |url: &str, model: &str| {
+            let mut s = AiSettings::default();
+            s.openai_base_url = url.into();
+            s.openai_model = model.into();
+            web_search_available(&s)
+        };
+        assert!(check("https://api.openai.com/v1", "gpt-5"));
+        assert!(check("https://openrouter.ai/api/v1", "openai/gpt-4o-mini"));
+        assert!(check("https://api.x.ai/v1", "grok-3"));
+        assert!(check("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"));
+        assert!(check("https://api.perplexity.ai", "sonar"));
+        assert!(check("http://127.0.0.1:8317/v1", "gpt-5"));
+        assert!(!check("http://localhost:11434/v1", "llama3.1"));
+        assert!(!check("http://localhost:1234/v1", "local-model"));
+        assert!(!check("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"));
+        assert!(!check("https://api.deepseek.com/v1", "deepseek-chat"));
+        assert!(!check("https://api.mistral.ai/v1", "mistral-large-latest"));
+    }
+
+    #[test]
+    fn web_search_responses_api_and_citations() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let reply = r#"{"output":[{"type":"web_search_call","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"Nginx 1.28 is the latest stable release.","annotations":[{"type":"url_citation","title":"nginx news","url":"https://nginx.org/en/"}]}]}]}"#;
+        let server = fake_service(l, vec![("200 OK", reply)]);
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        s.openai_model = "gpt-5".into();
+        let out = run_web_search(&s, "latest stable nginx version").unwrap();
+        let seen = server.join().unwrap();
+        let req: Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(req["tools"][0]["type"], "web_search");
+        assert!(req["input"].as_str().unwrap().contains("latest stable nginx version"));
+        assert!(out.contains("Nginx 1.28 is the latest stable release."));
+        assert!(out.contains("https://nginx.org/en/"));
+    }
+
+    #[test]
+    fn web_search_falls_back_and_caches_unsupported() {
+        // 404 on /responses -> falls back to /chat/completions with web_search_options.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let chat_ok = r#"{"choices":[{"message":{"content":"Answer from chat search.","annotations":[{"type":"url_citation","url_citation":{"title":"Docs","url":"https://example.com/docs"}}]}}]}"#;
+        let server = fake_service(l, vec![("404 Not Found", r#"{"error":{"message":"not found"}}"#), ("200 OK", chat_ok)]);
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/v1");
+        s.openai_model = "fallback-model".into();
+        let out = run_web_search(&s, "test query").unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second: Value = serde_json::from_str(&seen[1]).unwrap();
+        assert!(second.get("web_search_options").is_some());
+        assert!(out.contains("Answer from chat search.") && out.contains("https://example.com/docs"));
+
+        // Unsupported on both /responses and /chat/completions -> cached as unsupported.
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let server2 = fake_service(
+            l2,
+            vec![
+                ("404 Not Found", r#"{"error":{"message":"no responses"}}"#),
+                ("400 Bad Request", r#"{"error":{"message":"unknown field web_search_options"}}"#),
+            ],
+        );
+        let mut s2 = AiSettings::default();
+        s2.openai_base_url = format!("http://127.0.0.1:{port2}/v1");
+        s2.openai_model = "no-search-model".into();
+        assert!(web_search_available(&s2));
+        let err = run_web_search(&s2, "test query").unwrap_err();
+        let _ = server2.join().unwrap();
+        assert!(err.contains("not supported"), "{err}");
+        assert!(!web_search_available(&s2));
+    }
+
+    #[test]
+    fn web_search_xai_uses_responses_without_legacy_fallback() {
+        assert_eq!(web_search_kind("https://api.x.ai/v1", "grok-4"), WebSearchKind::Xai);
+        assert_eq!(web_search_kind("https://api.grok.com/v1", "grok-4"), WebSearchKind::Xai);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut s = AiSettings::default();
+        s.openai_base_url = format!("http://127.0.0.1:{port}/api.x.ai/v1");
+        s.openai_model = "grok-4".into();
+        let reply = r#"{"output":[{"type":"message","content":[{"text":"Search result"}]}],"citations":["https://example.com/docs"]}"#;
+        let server = fake_service_at(l, vec![("200 OK", reply), ("400 Bad Request", "{}")], Some("/api.x.ai/v1/responses"));
+        let answer = run_web_search(&s, "test query").unwrap();
+        assert!(answer.contains("Search result") && answer.contains("https://example.com/docs"));
+        assert!(run_web_search(&s, "another query").unwrap_err().contains("not supported"));
+        assert!(!web_search_available(&s));
+        for body in server.join().unwrap() {
+            let req: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(req["tools"], json!([{"type": "web_search"}]));
+            assert_eq!(req["model"], "grok-4");
+            assert!(req.get("search_parameters").is_none());
+        }
+    }
+
+    #[test]
+    fn web_search_rejects_ungrounded_answers() {
+        let text = "I think so. See https://example.com/docs";
+        let mut response = json!({"output_text": text});
+        assert!(read_responses_search(&response).is_err());
+        response["output"] = json!([{"type":"web_search_call","status":"failed"}]);
+        assert!(read_responses_search(&response).is_err());
+        response["output"][0]["status"] = json!("completed");
+        assert_eq!(read_responses_search(&response).unwrap(), text);
+        response["output_text"] = json!("");
+        assert!(read_responses_search(&response).is_err());
+
+        let mut chat = json!({"choices":[{"message":{"content":text}}]});
+        assert!(read_chat_search(&chat).is_err());
+        chat["citations"] = json!(["", "   ", "not a URL"]);
+        chat["choices"][0]["message"]["annotations"] = json!([{"type":"file_citation","url":"https://example.com/file"}]);
+        assert!(read_chat_search(&chat).is_err());
+
+        let mut gemini = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
+        assert!(read_gemini_search(&gemini).is_err());
+        gemini["candidates"][0]["groundingMetadata"] = json!({"webSearchQueries":["test query"]});
+        assert_eq!(read_gemini_search(&gemini).unwrap(), text);
+    }
+
+    #[test]
+    fn web_search_parses_gemini_and_citations() {
+        let g = json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "OpenSSH 9.9 fixed CVE-2024-xxxx."}]},
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {"web": {"uri": "https://openssh.com/releasenotes.html", "title": "OpenSSH Release Notes"}}
+                    ]
+                }
+            }]
+        });
+        let out = read_gemini_search(&g).unwrap();
+        assert!(out.contains("OpenSSH 9.9"));
+        assert!(out.contains("OpenSSH Release Notes — https://openssh.com/releasenotes.html"));
+
+        let c = json!({
+            "choices": [{"message": {"content": "Perplexity answer"}}],
+            "citations": ["https://example.org/a", "https://example.org/a"]
+        });
+        let out = read_chat_search(&c).unwrap();
+        assert!(out.contains("Perplexity answer"));
+        assert_eq!(out.matches("https://example.org/a").count(), 1);
     }
 
     #[test]
