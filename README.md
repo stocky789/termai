@@ -26,6 +26,17 @@ Use the AI when you want it: ask a question, have it explain a failed command, o
 - **Threads:** every session is saved with its conversation and can be resumed.
 - **Secrets:** passwords and API keys go in the operating system's credential store, and SSH private keys are encrypted on disk.
 
+## Agent history and recovery
+
+Open **History > Agent activity** to search tool calls and approvals across saved threads. Select **View thread** for the conversation and output. Clearing thread history removes these activity entries.
+
+**History > Backups** keeps the latest 100 file backups across hosts, encrypted locally with the vault key in the system keychain. Clearing threads leaves backups in place. Keep access to that key to recover files.
+
+- TermAI backs up existing files before its local or SSH file tools edit or overwrite them, including ACP `fs/write_text_file` requests. If it cannot read or back up the original, it cancels the write. File recovery supports files up to 10 MiB.
+- Click **Restore** to return to the contents immediately before a change. For SSH files, connect to the same account and server first. If the contents have changed again, TermAI stops. Undo multiple edits newest first. A restore creates its own backup.
+- If a write fails, Restore checks the partial file against the bytes TermAI could read back. If the connection dropped before verification, Restore also accepts an exact prefix of the planned contents, including an empty file. Avoid simultaneous in-place edits during restore, especially over SSH.
+- Recovery covers file contents only. New files, shell commands, cross-host copies and changes made by independent tools are outside its scope.
+
 ## Screenshots
 
 | Hosts | SFTP |

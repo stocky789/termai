@@ -95,6 +95,7 @@ pub struct ConnectParams {
 type RemoteForwards = Arc<Mutex<HashMap<u32, (String, u16)>>>;
 
 pub struct SshClient {
+    fingerprint: Arc<Mutex<String>>,
     host: String,
     port: u16,
     known: Vec<KnownHost>,
@@ -115,6 +116,7 @@ impl client::Handler for SshClient {
                 (cert.algorithm().to_string(), cert.public_key().fingerprint(HashAlg::Sha256).to_string())
             }
         };
+        *self.fingerprint.lock().unwrap() = fingerprint.clone();
         // SHA-256 fingerprint; a known, matching key continues silently, an unknown or changed one asks the person.
         let say = |m: String| {
             let _ = self.events.send(SessionEvent::Status(m));
@@ -171,7 +173,21 @@ impl client::Handler for SshClient {
     }
 }
 
-pub type SshHandle = Arc<client::Handle<SshClient>>;
+pub type SshHandle = Arc<Connected>;
+
+/// Bind recovery to the authenticated account and server, even after reconnecting.
+pub struct Connected {
+    handle: client::Handle<SshClient>,
+    pub account: String,
+    pub fingerprint: String,
+}
+
+impl std::ops::Deref for Connected {
+    type Target = client::Handle<SshClient>;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
 
 /// A running terminal session (SSH or local) seen from the window.
 pub struct SessionHandle {
@@ -255,12 +271,14 @@ async fn open_ssh(
     events: &std::sync::mpsc::Sender<SessionEvent>,
     ctx: &egui::Context,
     remote_forwards: RemoteForwards,
-) -> anyhow::Result<client::Handle<SshClient>> {
+) -> anyhow::Result<Connected> {
     let say = |s: String| {
         let _ = events.send(SessionEvent::Status(s));
         ctx.request_repaint();
     };
-    let make_client = |host: &str, port: u16| SshClient {
+    let fingerprint = Arc::new(Mutex::new(String::new()));
+    let make_client = |host: &str, port: u16, fingerprint| SshClient {
+        fingerprint,
         host: host.to_string(),
         port,
         known: p.known_hosts.clone(),
@@ -276,14 +294,14 @@ async fn open_ssh(
         say(format!("Connecting to jump host {}:{}…", j.host, j.port));
         let mut jh = tokio::time::timeout(
             Duration::from_secs(15),
-            client::connect(config(j.keepalive_secs), (j.host.as_str(), j.port), make_client(&j.host, j.port)),
+            client::connect(config(j.keepalive_secs), (j.host.as_str(), j.port), make_client(&j.host, j.port, Arc::default())),
         )
         .await
         .map_err(|_| anyhow::anyhow!("Timed out reaching the jump host"))??;
         authenticate(&mut jh, &j.auth, events, ctx).await?;
         say(format!("Opening a tunnel to {}:{}…", t.host, t.port));
         let ch = jh.channel_open_direct_tcpip(t.host.clone(), t.port as u32, "127.0.0.1", 0).await?;
-        let h = client::connect_stream(config(t.keepalive_secs), ch.into_stream(), make_client(&t.host, t.port)).await?;
+        let h = client::connect_stream(config(t.keepalive_secs), ch.into_stream(), make_client(&t.host, t.port, fingerprint.clone())).await?;
         // Keep the jump connection alive for as long as the inner one runs.
         std::mem::forget(jh);
         h
@@ -291,14 +309,15 @@ async fn open_ssh(
         say(format!("Connecting to {}:{}…", t.host, t.port));
         tokio::time::timeout(
             Duration::from_secs(15),
-            client::connect(config(t.keepalive_secs), (t.host.as_str(), t.port), make_client(&t.host, t.port)),
+            client::connect(config(t.keepalive_secs), (t.host.as_str(), t.port), make_client(&t.host, t.port, fingerprint.clone())),
         )
         .await
         .map_err(|_| anyhow::anyhow!("Timed out after 15 s"))??
     };
     say("Authenticating…".into());
     authenticate(&mut handle, &t.auth, events, ctx).await?;
-    Ok(handle)
+    let fingerprint = fingerprint.lock().unwrap().clone();
+    Ok(Connected { handle, account: format!("{}@{}:{}", t.auth.username, t.host, t.port), fingerprint })
 }
 
 pub fn start_ssh(p: ConnectParams, ctx: egui::Context) -> SessionHandle {

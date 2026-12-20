@@ -3,6 +3,8 @@
 //! connection); local sessions use the file system directly. The pure parts
 //! (path resolution, numbering, exact-match edits, unified diffs) are tested below.
 
+pub mod recovery;
+
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -292,6 +294,7 @@ fn looks_binary(b: &[u8]) -> bool {
 
 // ---------- file access ----------
 
+#[derive(Debug)]
 enum FileErr {
     NotFound,
     Denied,
@@ -324,7 +327,7 @@ fn sftp_err(e: russh_sftp::client::error::Error) -> FileErr {
 }
 
 /// One SFTP session per SSH connection, opened on first use (keyed by the handle's address).
-static SFTP: Mutex<Vec<(usize, std::sync::Weak<russh::client::Handle<crate::session::SshClient>>, Arc<russh_sftp::client::SftpSession>)>> = Mutex::new(Vec::new());
+static SFTP: Mutex<Vec<(usize, std::sync::Weak<crate::session::Connected>, Arc<russh_sftp::client::SftpSession>)>> = Mutex::new(Vec::new());
 
 fn forget_sftp() {
     if let Ok(mut l) = SFTP.lock() {
@@ -370,19 +373,34 @@ async fn read_bytes(host: &Host, path: &str) -> Result<Vec<u8>, FileErr> {
     match host {
         Host::Local => {
             let md = tokio::fs::metadata(path).await.map_err(io_err)?;
-            if md.is_dir() {
-                return Err(FileErr::Other("it is a folder, not a file".into()));
+            if !md.is_file() {
+                return Err(FileErr::Other("expected a regular file".into()));
             }
             if md.len() > FILE_MAX_BYTES {
                 return Err(FileErr::TooBig(md.len()));
             }
-            tokio::fs::read(path).await.map_err(io_err)
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true);
+            // A FIFO could replace the file between stat and open.
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NONBLOCK);
+            let f = opts.open(path).await.map_err(io_err)?;
+            if !f.metadata().await.map_err(io_err)?.is_file() {
+                return Err(FileErr::Other("expected a regular file".into()));
+            }
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            f.take(FILE_MAX_BYTES + 1).read_to_end(&mut bytes).await.map_err(io_err)?;
+            if bytes.len() as u64 > FILE_MAX_BYTES {
+                return Err(FileErr::TooBig(bytes.len() as u64));
+            }
+            Ok(bytes)
         }
         Host::Ssh(ssh) => {
             let s = sftp(ssh).await?;
             let md = s.metadata(path).await.map_err(sftp_err)?;
-            if md.is_dir() {
-                return Err(FileErr::Other("it is a folder, not a file".into()));
+            if md.permissions.is_some() && !md.is_regular() {
+                return Err(FileErr::Other("expected a regular file".into()));
             }
             if md.len() > FILE_MAX_BYTES {
                 return Err(FileErr::TooBig(md.len()));
@@ -392,26 +410,27 @@ async fn read_bytes(host: &Host, path: &str) -> Result<Vec<u8>, FileErr> {
     }
 }
 
-/// Writes in place: an existing file is opened and truncated (so it keeps its
-/// owner and permissions); a new one is created, with any missing folders.
-async fn write_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileErr> {
+/// Exclusive creation prevents a racing save from being overwritten without a backup.
+async fn create_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileErr> {
     match host {
         Host::Local => {
             if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
             }
-            tokio::fs::write(path, data).await.map_err(io_err)
+            use tokio::io::AsyncWriteExt;
+            let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(io_err)?;
+            f.write_all(data).await.map_err(io_err)?;
+            f.flush().await.map_err(io_err)
         }
         Host::Ssh(ssh) => {
             use russh_sftp::protocol::OpenFlags;
             use tokio::io::AsyncWriteExt;
             let s = sftp(ssh).await?;
-            let exists = s.try_exists(path).await.map_err(sftp_err)?;
-            let flags = if exists { OpenFlags::WRITE | OpenFlags::TRUNCATE } else { OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE };
+            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
             let mut f = match s.open_with_flags(path, flags).await {
                 Ok(f) => f,
                 Err(e) => match sftp_err(e) {
-                    FileErr::NotFound if !exists => {
+                    FileErr::NotFound => {
                         // Create the missing folders, then try again.
                         make_folders(&s, path).await?;
                         s.open_with_flags(path, flags).await.map_err(sftp_err)?
@@ -480,12 +499,29 @@ pub fn start(sid: u64, call: ToolCall, host: Host, path: String, ctx: egui::Cont
     });
 }
 
+/// ACP fs/write_text_file supplies exact contents, including line endings.
+pub async fn write_text(host: &Host, path: &str, content: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("No path was given.".into());
+    }
+    let _guard = recovery::writes(host).lock().await;
+    let path = absolute(host, path).await;
+    let data = content.as_bytes();
+    match read_bytes(host, &path).await {
+        Ok(old) if old == data => Ok(()),
+        Ok(old) => recovery::replace(host, &path, &old, data, "Overwrite").await,
+        Err(FileErr::NotFound) => create_bytes(host, &path, data).await.map_err(|e| describe(e, &path, host, true)),
+        Err(e) => Err(format!("Cannot back up {path} ({e:?}). Write cancelled.")),
+    }
+}
+
 /// Runs one file tool now: (ok, text for the model, numbered text or diff for display).
 /// Also used for the same tools offered to ACP agents (acp.rs, `mcp__termai__*`).
 pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, String) {
     if path.trim().is_empty() {
         return (false, "No path was given.".into(), String::new());
     }
+    let _guard = if changes_files(&call.name) { Some(recovery::writes(host).lock().await) } else { None };
     let path = absolute(host, path).await;
     let path = path.as_str();
     match call.name.as_str() {
@@ -518,8 +554,8 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
             if updated == content {
                 return (true, format!("{path} already had that text; nothing changed."), String::new());
             }
-            if let Err(e) = write_bytes(host, path, updated.as_bytes()).await {
-                return (false, describe(e, path, host, true), String::new());
+            if let Err(e) = recovery::replace(host, path, content.as_bytes(), updated.as_bytes(), "Edit").await {
+                return (false, e, String::new());
             }
             let diff = unified_diff(&content, &updated, DIFF_CONTEXT);
             let (add, del) = diff_stat(&diff);
@@ -531,16 +567,23 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
             }
             let content = call.str("content");
             let old = match read_bytes(host, path).await {
-                Ok(b) => Some(String::from_utf8_lossy(&b).to_string()),
+                Ok(b) => Some(b),
                 Err(FileErr::NotFound) => None,
-                // Too big or unreadable: still write, just without a diff.
-                Err(_) => None,
+                Err(e) => return (false, format!("Cannot back up {path} ({e:?}). Write cancelled."), String::new()),
             };
-            let content = match_line_endings(old.as_deref(), &content);
-            if let Err(e) = write_bytes(host, path, content.as_bytes()).await {
+            let text = old.as_deref().map(String::from_utf8_lossy);
+            let content = match_line_endings(text.as_deref(), &content);
+            if let Some(bytes) = &old {
+                if bytes == content.as_bytes() {
+                    return (true, format!("{path} already had that content."), String::new());
+                }
+                if let Err(e) = recovery::replace(host, path, bytes, content.as_bytes(), "Overwrite").await {
+                    return (false, e, String::new());
+                }
+            } else if let Err(e) = create_bytes(host, path, content.as_bytes()).await {
                 return (false, describe(e, path, host, true), String::new());
             }
-            let diff = unified_diff(old.as_deref().unwrap_or(""), &content, DIFF_CONTEXT);
+            let diff = unified_diff(text.as_deref().unwrap_or(""), &content, DIFF_CONTEXT);
             let lines = content.lines().count();
             let what = if old.is_some() { "Replaced" } else { "Created" };
             (true, format!("{what} {path} ({lines} lines, {} bytes).", content.len()), diff)

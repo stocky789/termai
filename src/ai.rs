@@ -126,6 +126,7 @@ const AGENT_RULES: &str = "You are an autonomous agent working in the person's r
 
 How to work:
 - Keep working through as many steps as the goal needs. Do not stop after one check, and do not hand the work back early. After each result, decide the next step and call the next tool straight away.
+- Run every command yourself. Never hand a command to the person to run or paste back, even if earlier replies in this conversation did (those were Chat mode; you are now the agent with tools).
 - Do not chat while working. Between tool calls write nothing at all. No greetings, no plans, no progress reports, no \"let me…\" messages.
 - Long-running commands (installs, upgrades, builds, downloads, restarts, log waits): run_command reports back after wait_seconds even if the command has not finished. If it is still running, call wait to keep watching, again and again if needed. Patience is normal: big jobs take many minutes. Only stop a command (send_input with key ctrl_c) when it is clearly stuck or wrong.
 - If a command is waiting for input (a [Y/n] prompt, a pager, a menu), answer it with send_input. Prefer commands that never ask: -y, --yes, --no-pager, DEBIAN_FRONTEND=noninteractive, SYSTEMD_PAGER=cat, and no editors.
@@ -383,6 +384,20 @@ pub fn looks_unfinished(text: &str) -> bool {
         || last.ends_with("...")
         || last.ends_with('…')
         || ["let me ", "i'll now", "i will now", "next, i", "now i'll", "now let", "i'm going to ", "i am going to "].iter().any(|p| tail.contains(p))
+}
+
+/// The agent ended by giving the person a command to run themselves ("run this and
+/// paste the output") instead of running it with its tools.
+pub fn hands_back_command(text: &str) -> bool {
+    if text.trim_start().starts_with("DONE:") || !text.contains("```") {
+        return false;
+    }
+    let t = text.to_lowercase();
+    [
+        "run this", "run these", "run the following", "try running", "you can run", "please run", "can you run", "could you run", "you'll need to run", "you need to run", "execute this", "paste the output", "paste its output", "share the output", "send me the output",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
 }
 
 // ---------- keeping long agent runs within context ----------
@@ -1831,6 +1846,16 @@ mod tests {
         assert_eq!(call_as_text(&r[0]), "READ: /etc/nginx/nginx.conf");
         assert!(looks_unfinished("Let me check the logs next:"));
         assert!(!looks_unfinished("nginx was failing because port 80 was taken by apache. I stopped apache and nginx is running."));
+    }
+
+    #[test]
+    fn hand_back_is_caught() {
+        assert!(hands_back_command("I don't have the VM metrics yet—run this to pull the recent per-vCPU usage:\n```sh\nxo-cli vm.stats\n```"));
+        assert!(hands_back_command("Please run the following and paste the output:\n```\ntop -bn1\n```"));
+        // A finished summary that shows a command for reference is not a hand-back.
+        assert!(!hands_back_command("matcha is at 12% CPU across 4 vCPUs. It was read with:\n```sh\nxo-cli vm.stats\n```"));
+        assert!(!hands_back_command("You can run this whenever you like, it's fine."));
+        assert!(!hands_back_command("  DONE: You can run this later\n```sh\ntop -bn1\n```"));
     }
 
     /// A goal, then `n` steps of run_command each with `lines` lines of output.

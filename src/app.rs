@@ -357,6 +357,9 @@ pub struct Session {
     pub acp_usage: Option<(u64, u64, Option<String>)>,
     /// The first prompt (with the session preamble) has gone to the agent.
     pub acp_prompted: bool,
+    /// Where Chat-mode turns with the built-in AI began while the coding agent's session
+    /// stayed open: they go to the agent with its next prompt.
+    pub acp_gap: Option<usize>,
     /// Tokens and time of the built-in AI's last answer.
     pub last_usage: Option<(ai::Usage, f32)>,
     /// Highlighted entry in the slash-command list.
@@ -1494,9 +1497,9 @@ impl App {
             return;
         }
         let acp_engine = s.agent_mode && engine != "builtin";
-        // What is sent shows in the timeline (even if the AI cards were hidden).
+        // Local commands show in the timeline but don't turn a paused run into Chat.
         s.ai_hidden = false;
-        // TermAI's own slash commands (agents' own commands go to the agent).
+        let stop_for_chat = !s.agent_mode && s.agent.is_some();
         if let Some(rest) = text.trim().strip_prefix('/').filter(|_| via.is_none()) {
             let (name, arg) = rest.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((rest, ""));
             let agent_has = acp_engine && s.acp_commands.iter().any(|c| c.name == name);
@@ -1504,8 +1507,19 @@ impl App {
                 return;
             }
         }
+        // Switched to Chat while the built-in agent was still on a goal: that run ends
+        // here, or the chat answer would be taken as its final summary.
+        if stop_for_chat {
+            self.stop_agent(sid);
+        }
+        let Some(s) = self.session_mut(sid) else { return };
+        // Chat with the built-in AI while a coding agent's session is open: the agent
+        // gets these turns with its next prompt (send_acp).
+        if !acp_engine && s.acp.is_some() && s.acp_prompted && s.acp_gap.is_none() {
+            s.acp_gap = Some(s.chat.len());
+        }
         // What was attached goes with this message.
-        let files = self.session_mut(sid).map(|s| std::mem::take(&mut s.chat_attach)).unwrap_or_default();
+        let files = std::mem::take(&mut s.chat_attach);
         if acp_engine {
             self.send_acp(sid, text, engine, via, files, None, ctx);
             return;
@@ -1701,8 +1715,15 @@ impl App {
     }
 
     pub fn explain(&mut self, sid: u64, text: String, ctx: &egui::Context) {
+        // A built-in agent run would take this answer as its final summary: it ends here.
+        if self.sessions.iter().any(|s| s.id == sid && s.agent.is_some()) {
+            self.stop_agent(sid);
+        }
         let Some(s) = self.session_mut(sid) else { return };
         crate::ai_bar::open_conversation(s);
+        if s.acp.is_some() && s.acp_prompted && s.acp_gap.is_none() {
+            s.acp_gap = Some(s.chat.len());
+        }
         s.agent_mode = false;
         s.chat.push(ChatItem::user(format!("Explain this:\n```\n{}\n```", text.trim())));
         s.thinking = true;
@@ -2177,6 +2198,17 @@ impl App {
                             let mut n = ChatItem::of(ItemKind::Nudge);
                             n.role = Role::User;
                             n.text = "Carry on: call the next tool now. Reply without a tool only when the whole goal is finished, with the final summary.".into();
+                            s.chat.push(n);
+                            self.agent_continue(sid, ctx);
+                            return;
+                        }
+                        if ai::hands_back_command(&a.text) && agent.nudges < AGENT_NUDGES {
+                            // It gave the person a command to run (as Chat mode does): it runs it.
+                            agent.nudges += 1;
+                            s.chat.push(ChatItem::assistant(a.text));
+                            let mut n = ChatItem::of(ItemKind::Nudge);
+                            n.role = Role::User;
+                            n.text = "You are the agent: don't ask me to run commands. Run that yourself with run_command now and carry on until the goal is done.".into();
                             s.chat.push(n);
                             self.agent_continue(sid, ctx);
                             return;
@@ -3358,6 +3390,59 @@ pub fn parse_quick(s: &str) -> Option<Host> {
 }
 
 #[cfg(test)]
+mod agent_transition_tests {
+    use super::*;
+
+    fn session_with_agent() -> (App, u64, egui::Context) {
+        let ctx = egui::Context::default();
+        let opts = crate::Options { demo: Some("test".into()), ..Default::default() };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), opts);
+        app.vault.settings.ai.openai_base_url = "http://127.0.0.1:0/v1".into();
+        let sid = app.new_id();
+        let mut s = Session::new(sid, "box".into(), None, String::new(), false, dead_handle(), 1000);
+        s.agent_mode = false;
+        s.agent = Some(AgentRun::new(String::new()));
+        app.sessions.push(s);
+        (app, sid, ctx)
+    }
+
+    #[test]
+    fn local_commands_preserve_approval_after_switch_to_chat() {
+        let (mut app, sid, ctx) = session_with_agent();
+        let s = app.session_mut(sid).unwrap();
+        s.agent.as_mut().unwrap().waiting_approval = true;
+        let mut step = Step::new(ai::ToolCall { id: "1".into(), name: "run_command".into(), args: serde_json::json!({"command":"ls"}) });
+        step.state = StepState::Approval;
+        s.chat.push(ChatItem::of(ItemKind::Step(Box::new(step))));
+        for command in ["/help", "/model"] {
+            app.send_chat(sid, command.into(), &ctx);
+            let s = app.session_mut(sid).unwrap();
+            assert!(s.agent.as_ref().unwrap().waiting_approval);
+            assert!(matches!(&s.chat[0].kind, ItemKind::Step(st) if st.state == StepState::Approval));
+            assert!(matches!(s.chat.last().unwrap().kind, ItemKind::Notice));
+        }
+    }
+
+    #[test]
+    fn explain_ignores_the_stopped_agents_reply() {
+        let (mut app, sid, ctx) = session_with_agent();
+        app.session_mut(sid).unwrap().thinking = true;
+        app.ai_jobs.insert(99, (sid, AiPurpose::Chat));
+        app.ai_jobs.insert(100, (sid, AiPurpose::Bar));
+        app.ai_jobs.insert(101, (sid + 1, AiPurpose::Chat));
+        app.explain(sid, "output".into(), &ctx);
+        let reply = ai::Reply { ticket: 99, result: Ok(ai::Answer { text: "stale".into(), ..Default::default() }) };
+        app.handle_ai_reply(reply, &ctx);
+        assert!(app.ai_jobs.contains_key(&100) && app.ai_jobs.contains_key(&101));
+        assert!(app.ai_jobs.values().any(|job| *job == (sid, AiPurpose::Chat)));
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.thinking && s.agent.is_none());
+        assert_eq!(s.chat.len(), 1);
+        assert!(s.chat[0].text.contains("output"));
+    }
+}
+
+#[cfg(test)]
 mod quick_tests {
     #[test]
     fn stopped_web_search_cannot_answer_a_reused_call_id() {
@@ -3431,6 +3516,26 @@ pub(crate) fn dead_handle() -> SessionHandle {
 }
 
 impl Session {
+    /// The first prompt already contains a full recap. Later prompts only need
+    /// the Chat turns since the previous delivery.
+    pub(crate) fn take_acp_gap(&mut self, first: bool, end: usize) -> (String, Option<usize>) {
+        let start = self.acp_gap.take();
+        let Some(i) = start.filter(|_| !first) else { return (String::new(), start) };
+        let gap = crate::threads::story(&self.chat[i.min(end)..end], "TermAI's chat assistant", crate::threads::RECAP_CHARS);
+        let context = if gap.is_empty() {
+            String::new()
+        } else {
+            format!("<context>\nSince your last message the person talked to TermAI's chat assistant (not you), oldest first:\n\n{gap}\n</context>\n\n")
+        };
+        (context, start)
+    }
+
+    pub(crate) fn restore_acp_gap(&mut self, retry_gap: Option<usize>) {
+        if let Some(start) = retry_gap {
+            self.acp_gap = Some(self.acp_gap.map_or(start, |i| i.min(start)));
+        }
+    }
+
     /// The person (or another thread) starts a new agent turn: what is budgeted per turn
     /// starts again. Called for the built-in agent (send_chat_via) and coding agents
     /// (send_acp, each session/prompt).
@@ -3479,6 +3584,7 @@ impl Session {
             acp_commands: vec![],
             acp_usage: None,
             acp_prompted: false,
+            acp_gap: None,
             thread: Default::default(),
             paused: None,
             queued: None,
@@ -3512,6 +3618,7 @@ impl eframe::App for App {
         self.apply_glass(&ctx);
         crate::glass::paint_tint(ui.painter(), ctx.content_rect());
         self.poll(&ctx);
+        crate::pages::activity::poll(self, &ctx);
         self.update_tick(&ctx);
         self.host_icon_tick(&ctx);
         self.shortcuts(&ctx);
@@ -4072,7 +4179,9 @@ impl App {
         // An agent that starts without the conversation so far (resumed thread, restart).
         let before = &s.chat[..again.unwrap_or(s.chat.len()).min(s.chat.len())];
         let recap = if first { crate::threads::recap(before, crate::threads::RECAP_CHARS) } else { String::new() };
-        let text = format!("{about_files}{text}");
+        // Chat-mode turns since its last prompt (the person switched Chat ↔ Agent).
+        let (gap, retry_gap) = s.take_acp_gap(first, before.len());
+        let text = format!("{gap}{about_files}{text}");
         let text_sent = if moved { format!("<context>\nThe person's shell on the server is now in `{}`.\n</context>\n\n{text}", cwd.as_deref().unwrap_or("")) } else { text };
         let text = &text_sent;
         let prompt = if first {
@@ -4109,7 +4218,7 @@ impl App {
         s.begin_agent_turn();
         s.acp_open_msg = false;
         if let Some(c) = s.acp.as_ref() {
-            c.prompt(prompt, media);
+            c.prompt(prompt, media, retry_gap);
         }
     }
 
@@ -4368,7 +4477,8 @@ impl App {
                             other => s.chat.push(ChatItem::notice(format!("Turn ended ({other})."))),
                         }
                     }
-                    E::Error(e) => {
+                    E::Error { message: e, retry_gap } => {
+                        s.restore_acp_gap(retry_gap);
                         // A turn that failed while the agent holds attachments: when the
                         // error points at them (or it is the second failure in a row), they
                         // go, so the conversation can't get stuck on one it can't read.
@@ -4430,6 +4540,8 @@ impl App {
     }
 
     pub fn stop_agent(&mut self, sid: u64) {
+        // Ignore late replies before a new request (e.g. Explain) takes over.
+        self.ai_jobs.retain(|_, job| *job != (sid, AiPurpose::Chat));
         let ctx = self.ctx.clone();
         // What it has going on in other threads stops with it.
         self.cross_cancel_from(sid);
