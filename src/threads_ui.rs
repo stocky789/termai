@@ -225,7 +225,8 @@ fn thread_row(ui: &mut egui::Ui, r: &Row, closable: bool, reserve: f32, now: f64
             p.rect_filled(cr_rect, CornerRadius::same(style::R_XS), style::BG_ACTIVE);
         }
         style::paint_icon(p, cr_rect.shrink(4.0), Icon::Close, if cresp.hovered() { style::TEXT_PRIMARY } else { style::TEXT_SECONDARY });
-        closed = cresp.on_hover_text("Close and pause this thread (Ctrl+Shift+W)").clicked();
+        // The SFTP "Files" sub-row closes just the browser; a thread row closes and archives.
+        closed = cresp.on_hover_text(if r.title == "Files" { "Close file browser" } else { "Close and archive this thread" }).clicked();
     }
     style::focus_ring(ui, &resp, rect, style::R_SM);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Link, true, r.selected, &r.title));
@@ -448,7 +449,7 @@ impl App {
             Key::Live(sid) => {
                 let sid = *sid;
                 if closed || resp.middle_clicked() {
-                    *nav = Some(Nav::Close(sid));
+                    *nav = Some(Nav::ArchiveLive(sid));
                 } else if resp.clicked() {
                     *nav = Some(Nav::Show(Active::Session(sid)));
                 }

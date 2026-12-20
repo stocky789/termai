@@ -4,7 +4,8 @@
 //! answer), or open a new thread on another host. On top of those: wait for a thread
 //! to finish or print something, run one command in several threads at once, copy a
 //! file from one thread's host to another's, stop another thread's agent, close a
-//! thread it opened, and search every thread, saved ones too.
+//! thread it opened, and search every open and saved thread (the archive only when
+//! asked, as a last resort: capped per turn and in what it reads and returns).
 //!
 //! How it fits together:
 //! - The tools (`defs`) are offered to the built-in agent (ai.rs) and to coding agents
@@ -54,6 +55,19 @@ const FAN_MAX: usize = 12;
 const SEARCH_SAVED: usize = 150;
 const SEARCH_THREADS: usize = 10;
 const SEARCH_LINES: usize = 3;
+/// search_threads with include_archived (a last resort; the archive can hold thousands):
+/// the newest archived threads read, searches allowed per agent turn, and how long the
+/// reply may get.
+const SEARCH_ARCHIVED: usize = 500;
+const ARCHIVE_SEARCHES_PER_TURN: u8 = 2;
+const ARCHIVE_REPLY_CHARS: usize = 4_000;
+/// read_thread on an archived thread: kept cheap unless the agent asks for more lines.
+const ARCHIVED_READ_LINES: usize = 60;
+const ARCHIVED_STORY_CHARS: usize = 3_000;
+/// Words too common to search the archive by on their own.
+const VAGUE_WORDS: &[&str] = &[
+    "the", "and", "for", "with", "not", "was", "are", "you", "this", "that", "what", "why", "how", "fix", "error", "errors", "file", "files", "log", "logs", "server", "thread", "command", "run", "issue", "problem",
+];
 
 pub fn is_tool(name: &str) -> bool {
     matches!(
@@ -177,9 +191,10 @@ fn defs() -> Vec<(&'static str, &'static str, &'static str, Value)> {
         (
             "search_threads",
             "Search all threads",
-            "Searches the conversations and terminal output of every thread, open and saved (archived ones too), for some words: how something was fixed before, where a file or error was last seen. Returns the threads that mention them with the matching lines; read_thread reads one in full.",
+            "Searches the conversations and terminal output of the open and saved threads for some words: how something was fixed before, where a file or error was last seen. Returns the threads that mention them with the matching lines; read_thread reads one in full. Archived threads are not searched unless include_archived is set: set it only when a normal search found nothing relevant and the answer is likely in an old conversation. Searching the archive is slow and costly (at most twice per turn); use specific words and never sweep the archive with many different queries.",
             json!({"type": "object", "properties": {
-                "query": {"type": "string", "description": "Words to look for: a line matches when it has all of them (upper and lower case alike)."}
+                "query": {"type": "string", "description": "Words to look for: a line matches when it has all of them (upper and lower case alike)."},
+                "include_archived": {"type": "boolean", "description": "Search only the archived threads instead (default false). A last resort, after a normal search found nothing."}
             }, "required": ["query"]}),
         ),
     ]
@@ -204,7 +219,8 @@ pub fn rules(prefix: &str) -> String {
          {prefix}send_to_thread types into what runs there, {prefix}message_thread asks or tells its agent something and returns the answer, and {prefix}open_thread opens a thread on another host. \
          {prefix}wait_for_thread waits until one is idle or prints something (don't poll with read_thread), {prefix}run_in_threads runs one command in several at once, \
          {prefix}copy_between_threads moves a file between their hosts, {prefix}stop_thread stops another thread's agent, {prefix}close_thread closes one you opened, \
-         and {prefix}search_threads searches all of them, saved ones too. \
+         and {prefix}search_threads searches open and saved threads. Only if that finds nothing and the answer is likely in an old conversation, search once more with include_archived \
+         (archived threads: slow and costly, at most twice per turn; use specific words, don't sweep the archive). \
          Use them when the goal reaches past this session (another server, something another agent already found); your normal tools stay for this session."
     )
 }
@@ -335,6 +351,7 @@ pub fn brief(tool: &str, args: &Value, done: bool) -> Brief {
         "stop_thread" if !str("reason").is_empty() => Brief { verb: if done { "Stopped" } else { "Stopping" }, text: format!("its agent: {}", threads::headline(&str("reason"), 160)), mono: false },
         "stop_thread" => Brief { verb: if done { "Stopped" } else { "Stopping" }, text: "its agent".into(), mono: false },
         "close_thread" => Brief { verb: if done { "Closed" } else { "Closing" }, text: "the thread".into(), mono: false },
+        "search_threads" if args["include_archived"].as_bool() == Some(true) => Brief { verb: if done { "Searched the archive for" } else { "Searching the archive for" }, text: format!("“{}”", threads::headline(&str("query"), 80)), mono: false },
         "search_threads" => Brief { verb: if done { "Searched for" } else { "Searching for" }, text: format!("“{}”", threads::headline(&str("query"), 80)), mono: false },
         _ => Brief { verb: if done { "Looked at" } else { "Looking at" }, text: "the open threads".into(), mono: false },
     }
@@ -725,13 +742,18 @@ impl App {
         let saved: Vec<&threads::Meta> = self.threads.list.iter().filter(|m| !m.archived && (m.title.to_lowercase().contains(&low) || m.host.to_lowercase() == low)).collect();
         match saved[..] {
             [m] => Ok(of_saved(&m.id)),
+            // The archive is a last resort: never found by name, only pointed at.
+            [] if self.threads.list.iter().any(|m| m.archived && (m.title.to_lowercase().contains(&low) || m.host.to_lowercase() == low)) => {
+                Err("No open or saved thread is called that; search_threads with include_archived can look in the archive.".into())
+            }
             [] => Err(format!("There is no thread “{a}”. list_threads shows the threads.")),
             _ => Err(format!("“{a}” fits several saved threads. Use the id from list_threads (s-…).")),
         }
     }
 
     fn cross_read(&mut self, from: u64, args: &Value) -> Result<String, String> {
-        let lines = args["lines"].as_u64().unwrap_or(READ_LINES as u64).clamp(1, 400) as usize;
+        let asked = args["lines"].as_u64();
+        let lines = asked.unwrap_or(READ_LINES as u64).clamp(1, 400) as usize;
         match self.cross_resolve(from, args["thread"].as_str().unwrap_or(""))? {
             Target::Live(sid) => {
                 let peer = self.sessions.iter().find(|s| s.id == from).map(Peer::of).unwrap_or_default();
@@ -747,12 +769,17 @@ impl App {
                 Ok(read_text(&head, &story, &term))
             }
             Target::Saved(id) => {
+                // Read only: an archived thread stays archived and keeps its time.
                 let t = self.threads.load(&id).ok_or("That thread could not be read from disk.")?;
+                let archived = t.meta.archived;
+                let (lines, story_chars) = if archived { (asked.map_or(ARCHIVED_READ_LINES, |_| lines), ARCHIVED_STORY_CHARS) } else { (lines, STORY_CHARS) };
                 let details = self.vault.settings.ai.send_host_details || t.meta.local;
                 let host = if details { t.meta.host.clone() } else { "a remote server".into() };
-                let head = format!("s-{} “{}” · {host} · saved, not connected (last used {})", &id[..id.len().min(8)], t.meta.title, crate::pages::ago(crate::vault::now_secs().saturating_sub(t.meta.updated)));
+                let ago = crate::pages::ago(crate::vault::now_secs().saturating_sub(t.meta.updated));
+                let state = if archived { format!("archived, last used {ago}") } else { format!("saved, not connected (last used {ago})") };
+                let head = format!("s-{} “{}” · {host} · {state}", &id[..id.len().min(8)], t.meta.title);
                 let chat: Vec<ChatItem> = t.body.items.into_iter().map(threads::item_in).collect();
-                let story = threads::story(&chat, "Its agent", STORY_CHARS);
+                let story = threads::story(&chat, "Its agent", story_chars);
                 let tail: Vec<&str> = t.body.terminal.lines().rev().take(lines).collect();
                 let term = crate::credentials::redact(&tail.into_iter().rev().collect::<Vec<_>>().join("\n")).into_owned();
                 Ok(read_text(&head, &story, &term))
@@ -774,6 +801,11 @@ impl App {
             match self.cross_resolve(from, &thread)? {
                 Target::Live(sid) => return Ok(format!("That thread is already open as t{sid}.")),
                 Target::Saved(id) => {
+                    // Reconnecting saves the thread, which would take it out of the Archive:
+                    // that is the person's call, not an agent's.
+                    if self.threads.get(&id).is_some_and(|m| m.archived) {
+                        return Err("That thread is archived; read_thread reads it, the person can restore it.".into());
+                    }
                     let mut t = self.threads.load(&id).ok_or("That thread could not be read from disk.")?;
                     name = t.meta.host.clone();
                     t.then = then;
@@ -973,6 +1005,9 @@ impl App {
                 let to = match self.cross_resolve(from, args["thread"].as_str().unwrap_or("")) {
                     Ok(Target::Live(sid)) => sid,
                     Ok(Target::Saved(id)) => {
+                        if self.threads.get(&id).is_some_and(|m| m.archived) {
+                            return answer(self, reply, Err("That thread is archived and not connected; read_thread reads it, the person can restore it.".into()));
+                        }
                         return answer(self, reply, Err(format!("That thread is saved but not connected. open_thread with thread \"s-{}\" reconnects it first.", &id[..id.len().min(8)])));
                     }
                     Err(e) => return answer(self, reply, Err(e)),
@@ -1475,12 +1510,16 @@ impl App {
         Ok(format!("Closed t{to}. Its conversation is kept in the person's saved threads."))
     }
 
-    /// search_threads: the threads whose conversation or terminal has all the words.
-    fn cross_search(&self, from: u64, args: &Value) -> Result<String, String> {
+    /// search_threads: the threads whose conversation or terminal has all the words. The
+    /// open and saved ones, or with include_archived only the archived ones (capped).
+    fn cross_search(&mut self, from: u64, args: &Value) -> Result<String, String> {
         let query = args["query"].as_str().unwrap_or("").trim().to_string();
         let terms: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
         if terms.is_empty() {
             return Err("Give the words to look for.".into());
+        }
+        if args["include_archived"].as_bool() == Some(true) {
+            return self.cross_search_archive(from, &query, &terms);
         }
         let details = self.vault.settings.ai.send_host_details;
         let now = crate::vault::now_secs();
@@ -1493,7 +1532,7 @@ impl App {
                 hits.push((format!("t{} “{}” · {} · open", s.id, label(s), if s.is_local { s.title.clone() } else { self.cross_host(s) }), lines, n));
             }
         }
-        for m in self.threads.list.iter().filter(|m| self.thread_session(&m.id).is_none()).take(SEARCH_SAVED) {
+        for m in self.threads.list.iter().filter(|m| !m.archived && self.thread_session(&m.id).is_none()).take(SEARCH_SAVED) {
             if hits.len() >= SEARCH_THREADS * 3 {
                 break;
             }
@@ -1503,23 +1542,58 @@ impl App {
             let (n, lines) = matching_lines(&text, &terms, SEARCH_LINES);
             if n > 0 {
                 let host = if details || m.local { m.host.clone() } else { "a remote server".into() };
-                let state = if m.archived { "archived" } else { "saved" };
-                hits.push((format!("s-{} “{}” · {host} · {state}, last used {}", &m.id[..m.id.len().min(8)], threads::headline(&m.title, 80), crate::pages::ago(now.saturating_sub(m.updated))), lines, n));
+                hits.push((format!("s-{} “{}” · {host} · saved, last used {}", &m.id[..m.id.len().min(8)], threads::headline(&m.title, 80), crate::pages::ago(now.saturating_sub(m.updated))), lines, n));
             }
         }
         if hits.is_empty() {
-            return Ok(format!("No thread mentions “{query}”."));
+            let hint = if self.threads.list.iter().any(|m| m.archived) { " Archived threads were not searched; include_archived searches them, as a last resort." } else { "" };
+            return Ok(format!("No thread mentions “{query}”.{hint}"));
         }
-        let total = hits.len();
-        let mut out = format!("{total} thread{} mention{} “{query}”{}:", if total == 1 { "" } else { "s" }, if total == 1 { "s" } else { "" }, if total > SEARCH_THREADS { format!(" (the first {SEARCH_THREADS})") } else { String::new() });
-        for (head, lines, n) in hits.into_iter().take(SEARCH_THREADS) {
-            out.push_str(&format!("\n\n- {head} ({n} matching line{})", if n == 1 { "" } else { "s" }));
-            for l in lines {
-                out.push_str(&format!("\n    {}", crate::credentials::redact(&l)));
+        Ok(search_reply(&query, hits, "", usize::MAX))
+    }
+
+    /// search_threads with include_archived: only the archived threads, newest first, a
+    /// few times per turn, with a bounded scan and a bounded reply.
+    fn cross_search_archive(&mut self, from: u64, query: &str, terms: &[String]) -> Result<String, String> {
+        if !terms.iter().any(|t| t.chars().count() >= 3 && !VAGUE_WORDS.contains(&t.as_str())) {
+            return Err("Too vague to search the archive with: use more specific words (a host, an error message, a file or command name).".into());
+        }
+        let used = self.sessions.iter().find(|s| s.id == from).map_or(0, |s| s.archive_searches);
+        if used >= ARCHIVE_SEARCHES_PER_TURN {
+            return Err("The archive was already searched twice this turn; answer with what you have or ask the person.".into());
+        }
+        if let Some(s) = self.session_mut(from) {
+            s.archive_searches += 1;
+        }
+        let details = self.vault.settings.ai.send_host_details;
+        let now = crate::vault::now_secs();
+        let archived: Vec<&threads::Meta> = self.threads.list.iter().filter(|m| m.archived && self.thread_session(&m.id).is_none()).collect();
+        let all = archived.len();
+        if all == 0 {
+            return Ok("There are no archived threads.".into());
+        }
+        let mut hits: Vec<(String, Vec<String>, usize)> = vec![];
+        let mut scanned = 0;
+        // The list is newest first: the newest SEARCH_ARCHIVED, until there are enough hits.
+        for m in archived.into_iter().take(SEARCH_ARCHIVED) {
+            if hits.len() >= SEARCH_THREADS * 3 {
+                break;
+            }
+            scanned += 1;
+            let Some(t) = self.threads.load(&m.id) else { continue };
+            let chat: Vec<ChatItem> = t.body.items.into_iter().map(threads::item_in).collect();
+            let text = format!("{}\n{}\n{}", m.title, threads::story(&chat, "Its agent", usize::MAX), t.body.terminal);
+            let (n, lines) = matching_lines(&text, terms, SEARCH_LINES);
+            if n > 0 {
+                let host = if details || m.local { m.host.clone() } else { "a remote server".into() };
+                hits.push((format!("s-{} “{}” · {host} · archived, last used {}", &m.id[..m.id.len().min(8)], threads::headline(&m.title, 80), crate::pages::ago(now.saturating_sub(m.updated))), lines, n));
             }
         }
-        out.push_str("\n\nread_thread with a thread's id reads it in full.");
-        Ok(out)
+        let scope = if scanned < all { format!(" (searched the {scanned} newest of {all} archived threads)") } else { String::new() };
+        if hits.is_empty() {
+            return Ok(format!("No archived thread mentions “{query}”{scope}."));
+        }
+        Ok(search_reply(query, hits, &scope, ARCHIVE_REPLY_CHARS))
     }
 
     /// The person in thread `sid` stopped what another thread's agent does there.
@@ -1546,6 +1620,34 @@ impl App {
         }
         self.cross_call(sid, &call.tool, &call.args, Reply::Acp(call.reply), ctx);
     }
+}
+
+/// search_threads' reply: the first SEARCH_THREADS hits with their lines (redacted),
+/// as many as fit in `cap` characters (whole threads only).
+fn search_reply(query: &str, hits: Vec<(String, Vec<String>, usize)>, scope: &str, cap: usize) -> String {
+    let total = hits.len();
+    let first = if total > SEARCH_THREADS { format!(" (the first {SEARCH_THREADS})") } else { String::new() };
+    let mut out = format!("{total} thread{} mention{} “{query}”{first}{scope}:", if total == 1 { "" } else { "s" }, if total == 1 { "s" } else { "" });
+    let foot = "\n\nread_thread with a thread's id reads it in full.";
+    let mut shown = 0;
+    for (head, lines, n) in hits.into_iter().take(SEARCH_THREADS) {
+        let mut part = format!("\n\n- {head} ({n} matching line{})", if n == 1 { "" } else { "s" });
+        for l in lines {
+            part.push_str(&format!("\n    {}", crate::credentials::redact(&l)));
+        }
+        // Always at least one thread; the rest only while the reply stays under the cap.
+        if shown > 0 && out.len() + part.len() + foot.len() + 40 > cap {
+            break;
+        }
+        out.push_str(&part);
+        shown += 1;
+    }
+    let left = total.min(SEARCH_THREADS) - shown;
+    if left > 0 {
+        out.push_str(&format!("\n\n({left} more not shown to keep this short.)"));
+    }
+    out.push_str(foot);
+    out
 }
 
 fn read_text(head: &str, story: &str, term: &str) -> String {
@@ -1665,5 +1767,117 @@ mod tests {
         assert_eq!(answer_after(&s, 0).unwrap(), "(no answer: No AI is set up.)");
         s.chat.push(ChatItem::assistant("nginx is up, 3 workers.".into()));
         assert_eq!(answer_after(&s, 0).unwrap(), "nginx is up, 3 workers.");
+    }
+
+    /// An app (demo: nothing real is touched) with its threads in a temp folder, a saved
+    /// thread about nginx and an archived one about WireGuard, and the thread `sid` the
+    /// agent works in.
+    struct Archive {
+        app: App,
+        ctx: egui::Context,
+        sid: u64,
+        saved: String,
+        archived: String,
+        dir: std::path::PathBuf,
+    }
+
+    impl Archive {
+        fn new(name: &str) -> Self {
+            let ctx = egui::Context::default();
+            let opts = crate::Options { demo: Some("test".into()), ..Default::default() };
+            let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), opts);
+            let dir = std::env::temp_dir().join(format!("termai-cross-archive-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            app.threads = threads::Store::open_at(dir.clone());
+            let mut save = |title: &str, terminal: &str, updated: u64| {
+                let id = uuid::Uuid::new_v4().to_string();
+                let meta = threads::Meta { id: id.clone(), title: title.into(), host: "web-01".into(), updated, ..Default::default() };
+                app.threads.save(meta, &threads::Body { terminal: terminal.into(), ..Default::default() });
+                id
+            };
+            let saved = save("Fix nginx", "$ sudo nginx -t\nnginx: [emerg] unknown directive \"proxy_pas\"", 200);
+            let archived = save("Set up WireGuard", "$ sudo wg show\ninterface: wg0\nlatest handshake: 12 seconds ago", 100);
+            app.threads.set_archived(std::slice::from_ref(&archived), true);
+            let sid = app.new_id();
+            app.sessions.push(session(sid, "here"));
+            Archive { app, ctx, sid, saved, archived, dir }
+        }
+
+        fn search(&mut self, query: &str, archived: bool) -> Result<String, String> {
+            self.app.cross_search(self.sid, &json!({"query": query, "include_archived": archived}))
+        }
+    }
+
+    impl Drop for Archive {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn archived_threads_are_searched_only_when_asked() {
+        let mut a = Archive::new("search");
+        let (saved, archived) = (a.saved[..8].to_string(), a.archived[..8].to_string());
+        // By default: open and saved threads only, with a hint when nothing turned up.
+        let r = a.search("latest handshake", false).unwrap();
+        assert!(r.starts_with("No thread mentions") && r.contains("include_archived"), "{r}");
+        assert!(!r.contains(&archived));
+        let r = a.search("nginx emerg", false).unwrap();
+        assert!(r.contains(&saved) && !r.contains("include_archived"), "{r}");
+        // include_archived: only the archive.
+        let r = a.search("latest handshake", true).unwrap();
+        assert!(r.contains(&archived) && r.contains("archived, last used") && !r.contains(&saved), "{r}");
+        assert!(r.len() <= ARCHIVE_REPLY_CHARS);
+        let r = a.search("nginx emerg", true).unwrap();
+        assert!(r.starts_with("No archived thread mentions"), "{r}");
+    }
+
+    #[test]
+    fn the_archive_is_searched_at_most_twice_a_turn() {
+        let mut a = Archive::new("budget");
+        // Vague words are turned away, and don't use up the budget.
+        assert!(a.search("log", true).unwrap_err().contains("specific"));
+        assert!(a.search("wg", true).unwrap_err().contains("specific"));
+        assert!(a.search("wireguard", true).is_ok());
+        assert!(a.search("handshake", true).is_ok());
+        assert!(a.search("wg0", true).unwrap_err().contains("twice this turn"));
+        // Normal searches go on.
+        assert!(a.search("nginx", false).is_ok());
+        // The next turn may search it again.
+        let sid = a.sid;
+        a.app.session_mut(sid).unwrap().begin_agent_turn();
+        assert!(a.search("wg0", true).is_ok());
+    }
+
+    #[test]
+    fn reading_an_archived_thread_leaves_it_archived() {
+        let mut a = Archive::new("read");
+        let id = a.archived.clone();
+        let before = a.app.threads.get(&id).unwrap().clone();
+        let r = a.app.cross_read(a.sid, &json!({"thread": format!("s-{}", &id[..8])})).unwrap();
+        assert!(r.contains("archived, last used") && !r.contains("saved, not connected"), "{r}");
+        assert!(r.contains("latest handshake"));
+        let after = a.app.threads.get(&id).unwrap();
+        assert!(after.archived);
+        assert_eq!(after.updated, before.updated);
+        // On disk too.
+        let disk = threads::Store::open_at(a.dir.clone());
+        assert!(disk.get(&id).unwrap().archived);
+        assert_eq!(disk.get(&id).unwrap().updated, before.updated);
+    }
+
+    #[test]
+    fn an_archived_thread_is_not_found_by_name_and_not_reopened() {
+        let mut a = Archive::new("resolve");
+        let e = a.app.cross_resolve(a.sid, "WireGuard").err().expect("not found by name");
+        assert!(e.contains("include_archived"), "{e}");
+        assert!(matches!(a.app.cross_resolve(a.sid, "nginx"), Ok(Target::Saved(_))));
+        let id = a.archived.clone();
+        let ctx = a.ctx.clone();
+        let n = a.app.sessions.len();
+        let e = a.app.cross_open(a.sid, &json!({"thread": format!("s-{}", &id[..8])}), &ctx).unwrap_err();
+        assert!(e.contains("archived"), "{e}");
+        assert_eq!(a.app.sessions.len(), n);
+        assert!(a.app.threads.get(&id).unwrap().archived);
     }
 }

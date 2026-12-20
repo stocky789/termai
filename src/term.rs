@@ -1238,7 +1238,7 @@ impl Terminal {
         let cursor = self.cursor_abs();
         let live = (self.live_row(placed, cursor), None);
         // The view at the very top ends with the last of the first `rows` lines.
-        let top_last = lines_down(folds, placed, ev, ceil, rows as usize).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
+        let top_last = lines_from_top(folds, placed, ev, ceil, rows as usize).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
         let pos = if pos_key(placed, pos) <= pos_key(placed, top_last) { top_last } else { pos };
         if pos_key(placed, live) <= pos_key(placed, pos) {
             // At (or past) the live end, or the whole timeline fits in the view.
@@ -1329,7 +1329,11 @@ impl Terminal {
                 if (k != self.clears && r >= self.clear_floor) || r < ev - 1 {
                     return None;
                 }
-                Some(r.max(ev))
+                // `ev - 1` (or the row above a cleared screen) is "before the first row":
+                // a prompt on the history's first row has nothing above it, and moving
+                // the card after that row put it under the prompt, where the blocks view
+                // (which hides the live prompt) dropped it.
+                Some(r)
             }
         }
     }
@@ -1618,7 +1622,7 @@ impl Terminal {
             // "the first line is at the top row": a card after that row can be taller
             // than the view, and its rows must stay reachable one by one.)
             if scrolled && lines.len() < rows as usize {
-                lines = lines_down(&folds, &placed, ev, ceil, rows as usize);
+                lines = lines_from_top(&folds, &placed, ev, ceil, rows as usize);
                 top_mode = true;
                 // The view now ends on its last line (the rows it stood on may be gone).
                 if let Some(l) = lines.last() {
@@ -1674,7 +1678,9 @@ impl Terminal {
         let mut y = 0.0f32;
         for d in 0..nl {
             let (a, a1) = (lf(d), ll(d));
-            if live_prompt.map(|p| a >= p).unwrap_or(false) || self.hide_from.map(|h| a >= h.0).unwrap_or(false) {
+            // The hidden live prompt (and the hooks being typed in) take their rows out,
+            // never an AI card: a reply must not vanish with the row it follows.
+            if !is_card(d) && (live_prompt.map(|p| a >= p).unwrap_or(false) || self.hide_from.map(|h| a >= h.0).unwrap_or(false)) {
                 y_after[d] = y;
                 continue;
             }
@@ -2365,7 +2371,7 @@ impl Terminal {
         let wide = bar_resp.hovered() || bar_resp.dragged();
         if !alt && (scrolled || ui.rect_contains_pointer(clip) || wide) {
             let live = self.live_row(&placed, cursor_abs);
-            let (total, below) = (count_lines_before(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, cursor_abs));
+            let (total, below) = (count_from_top(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, cursor_abs));
             let range = total.saturating_sub(rows as usize);
             if range > 0 {
                 let tw = if wide { 10.0 } else { 6.0 };
@@ -2379,7 +2385,7 @@ impl Terminal {
                 }
                 // Failed blocks as ticks (a block mini-map), at their line in the timeline.
                 for b in self.blocks.iter().filter(|b| b.failed() && b.prompt_abs >= ev) {
-                    let above = count_lines_before(&folds, &placed, ev, live, b.prompt_abs);
+                    let above = count_from_top(&folds, &placed, ev, live, b.prompt_abs);
                     let f = (above as f32 / total as f32).clamp(0.0, 1.0);
                     let yy = tr.top() + f * tr.height();
                     painter.rect_filled(Rect::from_min_max(Pos2::new(tr.left() - 1.0, yy - 1.0), Pos2::new(tr.right() + 1.0, yy + 1.0)), 1.0, st::DANGER_FG.gamma_multiply(0.8));
@@ -2696,7 +2702,8 @@ fn lines_up(folds: &[Fold], placed: &[Placed], bottom: Pos, floor: i64, n: usize
     }
     let total = card_lines_after(placed, a);
     let mut k = bottom.1.map(|s| s.min(total)).unwrap_or(total);
-    if a < floor {
+    // Cards can follow `floor - 1`: they come before the first row.
+    if a < floor - 1 {
         k = 0;
     }
     while out.len() < n {
@@ -2720,7 +2727,7 @@ fn lines_up(folds: &[Fold], placed: &[Placed], bottom: Pos, floor: i64, n: usize
         if let Some(f) = fold_at(folds, a) {
             a = folds[f].to;
         }
-        k = if a >= floor { card_lines_after(placed, a) } else { 0 };
+        k = if a >= floor - 1 { card_lines_after(placed, a) } else { 0 };
     }
     out.reverse();
     out
@@ -2779,6 +2786,20 @@ fn lines_down(folds: &[Fold], placed: &[Placed], top: i64, ceil: i64, n: usize) 
         a = last + 1;
     }
     out
+}
+
+/// `lines_down` from the history's first row `ev`, led by the cards before it (after row `ev - 1`).
+fn lines_from_top(folds: &[Fold], placed: &[Placed], ev: i64, ceil: i64, n: usize) -> Vec<Line> {
+    let mut out: Vec<Line> = (0..card_lines_after(placed, ev - 1)).take(n).map(|k| card_line(placed, ev - 1, k)).collect();
+    let rest = n - out.len();
+    out.extend(lines_down(folds, placed, ev, ceil, rest));
+    out
+}
+
+/// `count_lines_before` from the history's first row `ev`, with the cards before it.
+fn count_from_top(folds: &[Fold], placed: &[Placed], ev: i64, ceil: i64, p: i64) -> usize {
+    let head = if p > ev - 1 { card_lines_after(placed, ev - 1) as usize } else { 0 };
+    head + count_lines_before(folds, placed, ev, ceil, p)
 }
 
 /// Moves the view's bottom by `n` lines (towards older rows when positive); a folded
@@ -3471,6 +3492,38 @@ mod tests {
     }
 
     #[test]
+    fn cards_before_a_prompt_on_the_first_row_come_before_it() {
+        // A new tab (or one just cleared): the live prompt is the history's first row.
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.0);
+        assert_eq!(t.anchor_now(), Anchor::Row(-1, 0));
+        t.cards = vec![card(&t, 1, 2), card(&t, 2, 3)];
+        let cursor = t.cursor_abs();
+        let placed = t.placed(&[], cursor);
+        assert!(placed.iter().all(|p| p.after == -1));
+        // Before the prompt row, so hiding the live prompt (blocks view) leaves them.
+        let c = |card, row| Line::Card { card, row };
+        let lines = lines_up(&[], &placed, (cursor, None), 0, 10);
+        assert_eq!(lines, vec![c(0, 0), c(0, 1), c(1, 0), c(1, 1), c(1, 2), Line::Row(0)]);
+        assert_eq!(lines_from_top(&[], &placed, 0, 9, 6), lines);
+        assert_eq!(count_from_top(&[], &placed, 0, 0, i64::MAX), 6);
+        assert_eq!(count_from_top(&[], &placed, 0, 0, 0), 5);
+        // Scrolling up from the prompt steps through them.
+        assert_eq!(step_pos(&[], &placed, (0, Some(0)), 1), (-1, None));
+        assert_eq!(lines_up(&[], &placed, (-1, Some(2)), 0, 10), vec![c(0, 0), c(0, 1)]);
+        // `cls` (CSI 2 J): the new prompt is the screen's first row, above it the old rows.
+        let mut t = Terminal::new(40, 10, 1000);
+        t.feed(b"$ ls\r\na b\r\n", 0.0);
+        t.feed(b"\x1b[H\x1b[2J\x1b]133;A\x07$ \x1b]133;B\x07", 0.5);
+        let floor = t.clear_floor;
+        assert_eq!(t.anchor_now(), Anchor::Row(floor - 1, 1));
+        t.cards = vec![card(&t, 1, 2)];
+        let cursor = t.cursor_abs();
+        let placed = t.placed(&[], cursor);
+        assert_eq!(lines_up(&[], &placed, (cursor, None), floor, 10), vec![c(0, 0), c(0, 1), Line::Row(floor)]);
+    }
+
+    #[test]
     fn scrolling_steps_through_card_rows() {
         let folds = vec![Fold { block: 0, from: 10, to: 50, hidden: false }];
         let placed = vec![Placed { card: 0, after: 50, rows: 3 }];
@@ -3625,8 +3678,8 @@ mod tests {
             assert!(seen.contains(&Line::Card { card: 0, row }), "card row {row} never showed");
         }
         let top = lines_up(&[], &placed, t.bottom_pos(&placed, cursor), 0, 10);
-        assert_eq!(top.first(), Some(&Line::Row(0)));
-        assert!(top.contains(&Line::Card { card: 0, row: 0 }));
+        // The card was asked above the prompt on the first row: it comes first.
+        assert_eq!(top.first(), Some(&Line::Card { card: 0, row: 0 }));
     }
 
     /// Draws the terminal headless for `frames` frames with `events` in the first,
