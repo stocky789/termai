@@ -28,6 +28,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Minor Feature
 
 - Web searches run automatically in **Full auto** and **Auto-run safe**. In other modes, TermAI asks first. These rules also apply when a coding agent asks TermAI for permission to search the web or fetch a page.
+- TermAI enables live web search when starting Codex in **Full auto** or **Auto-run safe**, unless you've already set a search preference in `CODEX_CONFIG`.
 
 ### Bug Fixes
 
