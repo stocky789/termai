@@ -13,6 +13,7 @@ mod ai_timeline;
 mod ai_panel;
 mod app;
 mod attach;
+mod blockfmt;
 mod chrome;
 mod cmdspec;
 mod complete;
