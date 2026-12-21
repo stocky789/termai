@@ -1147,6 +1147,13 @@ impl App {
         s.ever_connected = true;
         s.address = "10.0.1.11:22".into();
         crate::termview::demo_session(&mut s); // blocks, pinned editor (termview.rs)
+        if std::env::var("TERMAI_DEMO_TERM").is_ok_and(|v| v == "docker") {
+            // The terminal alone (table output, symbols, box drawing).
+            s.suggestion = None;
+            self.sessions.push(s);
+            self.active = Active::Session(id);
+            return;
+        }
         s.chat.push(ChatItem::user("Find out why nginx won't restart and fix it".into()));
         s.chat.push(ChatItem::notice("Claude Code is working in this session"));
         s.chat.push(ChatItem::of(ItemKind::Plan(vec![
@@ -3334,7 +3341,7 @@ pub fn one_line(t: &str, max: usize) -> String {
 /// i.e. the shell is back and no command is running any more.
 pub fn is_shell_prompt(line: &str) -> bool {
     let l = line.trim_end();
-    if l.starts_with("PS ") && l.ends_with('>') && !l.ends_with(">>") {
+    if crate::termview::windows_prompt(l) {
         return true;
     }
     let shellish = l.contains('@') || l.contains('~') || l.starts_with("bash-") || l.starts_with("sh-") || l.len() <= 2;
@@ -4635,7 +4642,7 @@ pub fn acp_shell_free(s: &Session, now: f64) -> bool {
         && t.running_block().is_none()
         && empty_line
         && now - t.last_input > 0.5
-        && !matches!(t.shell.as_deref(), Some("csh") | Some("tcsh") | Some("pwsh") | Some("powershell"))
+        && !matches!(t.shell.as_deref(), Some("csh") | Some("tcsh") | Some("pwsh") | Some("powershell") | Some("cmd"))
         && !s.os_hint.to_lowercase().contains("windows")
 }
 

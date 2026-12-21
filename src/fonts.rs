@@ -254,6 +254,66 @@ pub fn load(face: &Face, cache: &mut std::collections::HashMap<PathBuf, Arc<Vec<
 }
 
 // ---------------------------------------------------------------------
+// System symbol fonts: the last fallbacks for glyphs no picked or bundled font has
+// (✔ ✘ ★, braille spinners, dingbats) that CLI tools such as docker compose print.
+// ---------------------------------------------------------------------
+
+/// Symbol fonts that ship with the OS, most useful first.
+fn symbol_candidates() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        let win = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let f = win.join("Fonts");
+        v.push(f.join("seguisym.ttf"));
+        v.push(f.join("seguiemj.ttf"));
+    } else if cfg!(target_os = "macos") {
+        v.push("/System/Library/Fonts/Apple Symbols.ttf".into());
+        v.push("/System/Library/Fonts/Menlo.ttc".into());
+    } else {
+        for d in ["/usr/share/fonts", "/usr/local/share/fonts"] {
+            for rel in [
+                "truetype/dejavu/DejaVuSansMono.ttf",
+                "dejavu/DejaVuSansMono.ttf",
+                "TTF/DejaVuSansMono.ttf",
+                "truetype/dejavu/DejaVuSans.ttf",
+                "dejavu/DejaVuSans.ttf",
+                "TTF/DejaVuSans.ttf",
+                "truetype/noto/NotoSansSymbols2-Regular.ttf",
+                "noto/NotoSansSymbols2-Regular.ttf",
+                "google-noto/NotoSansSymbols2-Regular.ttf",
+                "truetype/ancient-scripts/Symbola_hint.ttf",
+            ] {
+                v.push(PathBuf::from(d).join(rel));
+            }
+        }
+    }
+    v
+}
+
+/// The installed symbol fonts as (font_data key, bytes), read once. Fonts over 16 MB
+/// or that don't parse are skipped.
+pub fn symbol_fallbacks() -> &'static [(String, Arc<Vec<u8>>)] {
+    static LIST: OnceLock<Vec<(String, Arc<Vec<u8>>)>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut out = Vec::new();
+        for p in symbol_candidates() {
+            let small = std::fs::metadata(&p).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false);
+            if !small {
+                continue;
+            }
+            let face = Face { path: p.clone(), index: 0, weight: 400, italic: false };
+            if let Some(b) = load(&face, &mut Default::default()) {
+                let name = format!("sys-symbols-{}", p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                if !out.iter().any(|(n, _)| *n == name) {
+                    out.push((name, b));
+                }
+            }
+        }
+        out
+    })
+}
+
+// ---------------------------------------------------------------------
 // Previews: each family in the picker is drawn in its own regular face.
 // ---------------------------------------------------------------------
 

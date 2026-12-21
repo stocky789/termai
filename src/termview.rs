@@ -239,27 +239,43 @@ pub fn blocks_shown(s: &Session) -> bool {
 }
 
 /// Blocks are the default on every SSH host: the hooks are typed in once the first
-/// prompt settles, unless the host is set not to use them, it is a Windows shell, or
-/// they were tried here and no markers came back. (Local shells start with them.)
+/// prompt settles, unless the host is set not to use them or they were tried here and
+/// no markers came back (an old Windows console that drops them, a shell that isn't
+/// bash, zsh, fish, PowerShell or cmd). Local shells start with them.
 /// The Terminal switch only changes the view; it doesn't take the hooks out.
 pub fn wants_blocks(s: &Session, host_blocks: Option<bool>) -> bool {
-    !s.is_local && host_blocks != Some(false) && !s.term.view.blocks_failed && !remote_windows(s)
+    !s.is_local && host_blocks != Some(false) && !s.term.view.blocks_failed
 }
 
-/// A remote Windows shell (no POSIX hooks): the host's OS, or a cmd / PowerShell prompt.
-fn remote_windows(s: &Session) -> bool {
-    if s.os_hint.to_lowercase().contains("windows") {
+/// The shell of a remote Windows host, from its prompt (or the host's OS): None for a
+/// POSIX shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinShell {
+    Cmd,
+    PowerShell,
+}
+
+fn remote_windows(s: &Session) -> Option<WinShell> {
+    let last = s.term.recent_text(2);
+    let line = last.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if windows_prompt(line) {
+        return Some(if line.starts_with("PS ") { WinShell::PowerShell } else { WinShell::Cmd });
+    }
+    // Windows' OpenSSH server starts cmd unless its DefaultShell says otherwise.
+    s.os_hint.to_lowercase().contains("windows").then_some(WinShell::Cmd)
+}
+
+/// A cmd or PowerShell prompt: "PS C:\x>", "C:\x>", or the "user@HOST C:\x>" that
+/// Windows' OpenSSH server gives cmd.
+pub(crate) fn windows_prompt(line: &str) -> bool {
+    let line = line.trim_end();
+    if !line.ends_with('>') || line.ends_with(">>") {
+        return false;
+    }
+    if line.starts_with("PS ") {
         return true;
     }
-    let last = s.term.recent_text(2);
-    windows_prompt(last.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(""))
-}
-
-/// A cmd or PowerShell prompt ("PS C:\x>", "C:\x>").
-fn windows_prompt(line: &str) -> bool {
-    let line = line.trim_end();
-    let b = line.as_bytes();
-    line.starts_with("PS ") && line.ends_with('>') || (b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && line.ends_with('>'))
+    line.as_bytes().windows(3).any(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && w[2] == b'\\')
 }
 
 /// Whether blocks are still being set up in this session (the hooks are due, or typed
@@ -1405,7 +1421,15 @@ impl App {
             return;
         }
         let (_, col) = s.term.parser.screen().cursor_position();
-        let line = if !nested && (s.term.shell.as_deref() == Some("pwsh") || (s.is_local && cfg!(windows))) {
+        let win = if nested || s.is_local { None } else { remote_windows(s) };
+        let lines: Vec<String> = if let Some(w) = win {
+            // A Windows host over SSH: its own shell's hooks, typed in (the hooks file is
+            // on this PC). cmd's take two lines.
+            match w {
+                WinShell::PowerShell => vec![crate::shell_integration::pwsh_bootstrap_line(col, s.term.cols)],
+                WinShell::Cmd => crate::shell_integration::cmd_bootstrap_lines(),
+            }
+        } else if !nested && (s.term.shell.as_deref() == Some("pwsh") || (s.is_local && cfg!(windows))) {
             // A local PowerShell started with its own arguments: load the hooks file,
             // then move up over the echoed line and clear it.
             let Some(dir) = crate::shell_integration::integration_dir() else { return };
@@ -1413,16 +1437,19 @@ impl App {
             if std::fs::write(&p, crate::shell_integration::PS_HOOKS).is_err() {
                 return;
             }
-            format!(" . '{}'; [Console]::Write(\"$([char]27)[1A`r$([char]27)[J\")", p.display())
+            vec![format!(" . '{}'; [Console]::Write(\"$([char]27)[1A`r$([char]27)[J\")", p.display())]
         } else {
-            crate::shell_integration::bootstrap_line(col, s.term.cols)
+            vec![crate::shell_integration::bootstrap_line(col, s.term.cols)]
         };
         s.term.view.bootstrap_sent = true;
         s.term.view.bootstrap_at = now;
         s.term.view.blocks_failed = false;
         s.term.hide_from = Some((s.term.cursor_abs(), now));
-        let mut b = line.into_bytes();
-        b.push(b'\r');
+        let mut b = Vec::new();
+        for line in lines {
+            b.extend_from_slice(line.as_bytes());
+            b.push(b'\r');
+        }
         let _ = s.handle.cmd.send(crate::session::SessionCmd::Data(b));
     }
 
@@ -1471,6 +1498,11 @@ impl App {
                 }
                 self.fix_with_agent(id, format!("This command failed:\n```\n{c}\n```"), ctx);
             }
+            BlockAction::ToggleRaw => {
+                if let Some(b) = s.term.blocks.iter_mut().find(|b| b.id == bid) {
+                    b.raw = !b.raw;
+                }
+            }
             BlockAction::Dismiss => {
                 s.error_hint = None;
                 if let Some(b) = s.term.blocks.iter_mut().find(|b| b.id == bid) {
@@ -1505,6 +1537,36 @@ pub fn demo_session(s: &mut Session) {
         t.feed(format!("{cmd}\r\n\x1b]133;C\x07").as_bytes(), t0 + 0.5);
         t.feed(format!("{out}\x1b]133;D;{code}\x07").as_bytes(), t0 + 0.5 + secs);
     };
+    if variant == "docker" {
+        // Table output, compose's symbols and a box-drawn table (blockfmt.rs, box drawing).
+        run(
+            t,
+            "sudo docker ps -a",
+            "CONTAINER ID   IMAGE                          COMMAND                  CREATED       STATUS                         PORTS                                                                          NAMES\r\n9f1c2ab3d4e5   gitlab/gitlab-ce:17.6.1-ce.0   \"/assets/wrapper\"        2 hours ago   Up 2 hours (healthy)           0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:2222->22/tcp, [::]:2222->22/tcp   gitlab\r\n4b7e0c1d2f3a   jellyfin/jellyfin:latest       \"/jellyfin/jellyfin\"     3 days ago    Up 3 days (health: starting)   0.0.0.0:8096->8096/tcp                                                         jellyfin\r\n0f9e8d7c6b5a   postgres:16                    \"docker-entrypoint.s…\"   5 days ago    Exited (1) 5 days ago                                                                                         db\r\n",
+            0,
+            1.0,
+            0.21,
+        );
+        run(
+            t,
+            "sudo docker compose up -d",
+            "[+] Running 3/3\r\n \x1b[32m✔\x1b[0m Network gitlab_default  \x1b[32mCreated\x1b[0m   0.1s\r\n \x1b[32m✔\x1b[0m Container gitlab        \x1b[32mStarted\x1b[0m   1.4s\r\n ⠿ Container runner        Starting  0.9s\r\n",
+            0,
+            3.0,
+            1.6,
+        );
+        run(
+            t,
+            "duf --only local",
+            "╭──────────────────────────────────────────────────────╮\r\n│ 1 local device                                       │\r\n├────────────┬────────┬───────┬───────┬────────────────┤\r\n│ MOUNTED ON │   SIZE │  USED │ AVAIL │ USE%           │\r\n├────────────┼────────┼───────┼───────┼────────────────┤\r\n│ /          │  38.6G │ 33.7G │  4.9G │ \x1b[33m████████████▒░\x1b[0m │\r\n╰────────────┴────────┴───────┴───────┴────────────────╯\r\n",
+            0,
+            5.0,
+            0.05,
+        );
+        t.feed(format!("{cwd}{p}").as_bytes(), 9.0);
+        t.view.input = "docker logs -f gitlab".into();
+        return;
+    }
     run(t, "df -h /", "Filesystem      Size  Used Avail Use% Mounted on\r\n/dev/sda1        39G   34G  5.0G  87% /\r\n", 0, 1.0, 0.04);
     run(
         t,
@@ -1651,13 +1713,18 @@ mod tests {
         s.term.view.classic = true;
         assert!(!blocks_shown(&s), "the Terminal switch is only the view");
 
+        // Windows hosts get blocks too, with their own shell's hooks.
         let mut w = crate::app::Session::new(8, "win".into(), Some("w".into()), String::new(), false, crate::app::dead_handle(), 1000);
         w.status = Status::Connected;
         w.term.feed(b"PS C:\\Users\\me> ", 1.0);
-        assert!(!wants_blocks(&w, None), "remote PowerShell");
+        assert!(wants_blocks(&w, None), "remote PowerShell");
+        assert_eq!(remote_windows(&w), Some(WinShell::PowerShell));
         let mut c = crate::app::Session::new(9, "cmd".into(), Some("c".into()), String::new(), false, crate::app::dead_handle(), 1000);
-        c.term.feed(b"C:\\Users\\me>", 1.0);
-        assert!(!wants_blocks(&c, None), "remote cmd");
+        c.term.feed(b"administrator@JELLYFIN C:\\Users\\Administrator>", 1.0);
+        assert!(wants_blocks(&c, None), "remote cmd");
+        assert_eq!(remote_windows(&c), Some(WinShell::Cmd));
+        assert_eq!(remote_windows(&s), None, "bash");
+        assert!(windows_prompt("C:\\Users\\me>") && !windows_prompt("me@box:~$") && !windows_prompt(">>"));
         let mut f = crate::app::Session::new(10, "router".into(), Some("r".into()), String::new(), false, crate::app::dead_handle(), 1000);
         f.term.view.blocks_failed = true;
         assert!(!wants_blocks(&f, None), "hooks never answered");
