@@ -538,22 +538,92 @@ fn terminal_tail(s: &Session) -> String {
     rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest).to_string()
 }
 
-/// The session as a thread.
+fn redact_text(s: &str) -> String {
+    let r = crate::credentials::redact(s);
+    crate::credentials::redact_known_tokens(&r)
+}
+
+fn redact_json_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            let r = redact_text(s);
+            if r != *s {
+                *s = r;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for x in arr {
+                redact_json_value(x);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for x in map.values_mut() {
+                redact_json_value(x);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_item(it: &mut Item) {
+    it.text = redact_text(&it.text);
+    for r in &mut it.refs {
+        r.title = redact_text(&r.title);
+        r.note = redact_text(&r.note);
+    }
+    match &mut it.kind {
+        Kind::Message | Kind::Thought | Kind::Notice | Kind::Nudge => {}
+        Kind::Tool { detail, .. } => {
+            *detail = redact_text(detail);
+        }
+        Kind::Permission { title, command, file, .. } => {
+            *title = redact_text(title);
+            *command = redact_text(command);
+            if let Some(c) = file {
+                redact_json_value(&mut c.args);
+            }
+        }
+        Kind::Plan { entries } => {
+            for (t, _) in entries {
+                *t = redact_text(t);
+            }
+        }
+        Kind::Step { call, result, output, .. } => {
+            redact_json_value(&mut call.args);
+            if let Some(r) = result {
+                *r = redact_text(r);
+            }
+            *output = redact_text(output);
+        }
+        Kind::Remote { text, output, .. } => {
+            *text = redact_text(text);
+            *output = redact_text(output);
+        }
+    }
+}
+
+/// The session as a thread (with fingerprinted secrets and known token prefixes redacted
+/// before saving to disk).
 pub fn snapshot(s: &Session, id: &str, created: u64) -> Saved {
     let acp = s.acp.as_ref();
-    let items: Vec<Item> = s.chat.iter().map(|c| item_out(c, acp)).collect();
+    let mut items: Vec<Item> = s.chat.iter().map(|c| item_out(c, acp)).collect();
+    for it in &mut items {
+        redact_item(it);
+    }
     let cmds = commands(s);
-    let title = auto_title(s).unwrap_or_else(|| format!("Shell on {}", s.title));
-    let preview = s
-        .chat
-        .iter()
-        .rev()
-        .find(|c| c.role == Role::Assistant && c.is_message() && !c.text.trim().is_empty())
-        .map(|c| headline(&c.text, 200))
-        .or_else(|| cmds.last().map(|c| format!("$ {}", headline(c, 200))))
-        .unwrap_or_default();
+    let title = redact_text(&auto_title(s).unwrap_or_else(|| format!("Shell on {}", s.title)));
+    let preview = redact_text(
+        &s.chat
+            .iter()
+            .rev()
+            .find(|c| c.role == Role::Assistant && c.is_message() && !c.text.trim().is_empty())
+            .map(|c| headline(&c.text, 200))
+            .or_else(|| cmds.last().map(|c| format!("$ {}", headline(c, 200))))
+            .unwrap_or_default(),
+    );
     let model = s.chat.iter().rev().find_map(|c| c.turn.as_ref().map(|t| t.model.clone())).unwrap_or_default();
     let history = &s.term.view.history;
+    let shell_history: Vec<String> = history[history.len().saturating_sub(SHELL_HISTORY)..].iter().map(|h| redact_text(h)).collect();
     let meta = Meta {
         id: id.to_string(),
         title,
@@ -574,8 +644,8 @@ pub fn snapshot(s: &Session, id: &str, created: u64) -> Saved {
         os_hint: s.os_hint.clone(),
         address: s.address.clone(),
         cwd: s.term.cwd.clone(),
-        terminal: terminal_tail(s),
-        shell_history: history[history.len().saturating_sub(SHELL_HISTORY)..].to_vec(),
+        terminal: redact_text(&terminal_tail(s)),
+        shell_history,
         items,
         blocks: s.term.integration || s.thread.blocks,
         classic: s.term.view.classic,
@@ -742,7 +812,7 @@ pub fn markdown(t: &Saved) -> String {
             _ => {}
         }
     }
-    out
+    redact_text(&out)
 }
 
 // ---------------------------------------------------------------------
@@ -1022,7 +1092,7 @@ pub fn transcript(t: &Saved, live: Option<&Live>) -> String {
         out.push_str(&format!("## Terminal output (last {TERM_LINES} lines at most)\n\n"));
         fence(&mut out, "", &b.terminal);
     }
-    crate::credentials::redact(&out).into_owned()
+    redact_text(&out)
 }
 
 /// A file name for a transcript: "termai-transcript-web-01-20261219-140509.md".
@@ -1040,6 +1110,112 @@ fn transcript_file_name(host: &str) -> String {
         format!("termai-transcript-{when}.md")
     } else {
         format!("termai-transcript-{slug}-{when}.md")
+    }
+}
+
+// ---------------------------------------------------------------------
+// Dedicated background disk writer (with coalescing)
+// ---------------------------------------------------------------------
+
+enum DiskOp {
+    Write { path: PathBuf, bytes: Vec<u8>, err_prefix: &'static str },
+    Remove { path: PathBuf, err_prefix: Option<&'static str> },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+enum PendingDiskOp {
+    Write { bytes: Vec<u8>, err_prefix: &'static str },
+    Remove { err_prefix: Option<&'static str> },
+}
+
+struct DiskWriter {
+    tx: std::sync::mpsc::Sender<DiskOp>,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+static DISK_WRITER: std::sync::OnceLock<DiskWriter> = std::sync::OnceLock::new();
+
+fn disk_writer() -> &'static DiskWriter {
+    DISK_WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DiskOp>();
+        let last_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let err_slot = last_error.clone();
+        std::thread::Builder::new()
+            .name("termai-threads-writer".into())
+            .spawn(move || writer_loop(rx, err_slot))
+            .expect("spawn termai-threads-writer");
+        DiskWriter { tx, last_error }
+    })
+}
+
+fn writer_loop(rx: std::sync::mpsc::Receiver<DiskOp>, err_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+    let mut pending: Vec<(PathBuf, PendingDiskOp)> = Vec::new();
+    let flush_pending = |pending: &mut Vec<(PathBuf, PendingDiskOp)>| {
+        for (path, op) in pending.drain(..) {
+            let res = match op {
+                PendingDiskOp::Write { bytes, err_prefix } => crate::vault::write_private(&path, &bytes).map_err(|e| format!("{err_prefix}: {e}")),
+                PendingDiskOp::Remove { err_prefix } => match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => match err_prefix {
+                        Some(p) => Err(format!("{p}: {e}")),
+                        None => Ok(()),
+                    },
+                },
+            };
+            if let Err(msg) = res {
+                *err_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            }
+        }
+    };
+    let push_coalesced = |pending: &mut Vec<(PathBuf, PendingDiskOp)>, path: PathBuf, op: PendingDiskOp| {
+        if let Some(pos) = pending.iter().position(|(p, _)| *p == path) {
+            pending.remove(pos);
+        }
+        pending.push((path, op));
+    };
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        for op in batch {
+            match op {
+                DiskOp::Write { path, bytes, err_prefix } => {
+                    push_coalesced(&mut pending, path, PendingDiskOp::Write { bytes, err_prefix });
+                }
+                DiskOp::Remove { path, err_prefix } => {
+                    push_coalesced(&mut pending, path, PendingDiskOp::Remove { err_prefix });
+                }
+                DiskOp::Flush(ack) => {
+                    flush_pending(&mut pending);
+                    let _ = ack.send(());
+                }
+            }
+        }
+        flush_pending(&mut pending);
+    }
+}
+
+fn enqueue_write(path: PathBuf, bytes: Vec<u8>, err_prefix: &'static str) {
+    let _ = disk_writer().tx.send(DiskOp::Write { path, bytes, err_prefix });
+}
+
+fn enqueue_remove(path: PathBuf, err_prefix: Option<&'static str>) {
+    let _ = disk_writer().tx.send(DiskOp::Remove { path, err_prefix });
+}
+
+fn take_writer_error() -> Option<String> {
+    DISK_WRITER.get()?.last_error.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Blocks until all queued thread, index and draft disk writes have finished.
+/// Call from `App::on_exit()` so shutdown never loses a pending write.
+pub fn flush_disk_writes() {
+    let Some(w) = DISK_WRITER.get() else { return };
+    let (tx, rx) = std::sync::mpsc::channel();
+    if w.tx.send(DiskOp::Flush(tx)).is_ok() {
+        let _ = rx.recv();
     }
 }
 
@@ -1077,6 +1253,7 @@ impl Store {
     }
 
     pub(crate) fn open_at(dir: PathBuf) -> Self {
+        flush_disk_writes();
         let list = match std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice::<Vec<Meta>>(&b).ok()) {
             Some(l) => l,
             None => Self::scan(&dir),
@@ -1123,7 +1300,8 @@ impl Store {
         self.drafts_dirty.map(|t| t + DRAFT_DELAY - now)
     }
 
-    /// Writes the drafts now (those that look like secrets stay in memory only).
+    /// Queues the drafts write on the background writer (those that look like secrets stay
+    /// in memory only).
     pub fn write_drafts(&mut self) {
         self.drafts_dirty = None;
         let Some(dir) = self.dir.clone() else { return };
@@ -1134,16 +1312,13 @@ impl Store {
             .map(|(k, d)| (k, Drafted { chat: crate::app::clip_middle(&d.chat, DRAFT_CHARS), shell: crate::app::clip_middle(&d.shell, DRAFT_CHARS) }))
             .collect();
         let path = dir.join("drafts.json");
-        let r = if keep.is_empty() {
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+        if keep.is_empty() {
+            enqueue_remove(path, Some("Could not save what you typed"));
         } else {
-            serde_json::to_vec(&keep).map_err(std::io::Error::other).and_then(|b| Self::write(&path, &b))
-        };
-        if let Err(e) = r {
-            self.error = Some(format!("Could not save what you typed: {e}"));
+            match serde_json::to_vec(&keep) {
+                Ok(b) => enqueue_write(path, b, "Could not save what you typed"),
+                Err(e) => self.error = Some(format!("Could not save what you typed: {e}")),
+            }
         }
     }
 
@@ -1168,7 +1343,7 @@ impl Store {
 
     /// The last error since it was last asked for (shown once as a toast).
     pub fn take_error(&mut self) -> Option<String> {
-        self.error.take()
+        self.error.take().or_else(take_writer_error)
     }
 
     fn file(&self, id: &str) -> Option<PathBuf> {
@@ -1176,32 +1351,31 @@ impl Store {
         valid_id(id).then(|| dir.join(format!("{id}.json")))
     }
 
-    fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-        crate::vault::write_private(path, bytes)
-    }
-
     fn write_index(&mut self) {
         let Some(dir) = self.dir.clone() else { return };
-        let r = serde_json::to_vec(&self.list).map_err(std::io::Error::other).and_then(|b| Self::write(&dir.join("index.json"), &b));
-        if let Err(e) = r {
-            self.error = Some(format!("Could not save the thread list: {e}"));
+        match serde_json::to_vec(&self.list) {
+            Ok(b) => enqueue_write(dir.join("index.json"), b, "Could not save the thread list"),
+            Err(e) => self.error = Some(format!("Could not save the thread list: {e}")),
         }
     }
 
     pub fn save(&mut self, meta: Meta, body: &Body) {
         let Some(path) = self.file(&meta.id) else { return };
-        let r = serde_json::to_vec(&SavedRef { meta: &meta, body }).map_err(std::io::Error::other).and_then(|b| Self::write(&path, &b));
-        if let Err(e) = r {
-            self.error = Some(format!("Could not save the thread: {e}"));
-            return;
-        }
+        let bytes = match serde_json::to_vec(&SavedRef { meta: &meta, body }) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = Some(format!("Could not save the thread: {e}"));
+                return;
+            }
+        };
+        enqueue_write(path, bytes, "Could not save the thread");
         self.list.retain(|m| m.id != meta.id);
         self.list.insert(0, meta);
         self.list.sort_by_key(|m| std::cmp::Reverse(m.updated));
         while self.list.len() > MAX_THREADS {
             if let Some(old) = self.list.pop() {
                 if let Some(p) = self.file(&old.id) {
-                    let _ = std::fs::remove_file(p);
+                    enqueue_remove(p, None);
                 }
             }
         }
@@ -1209,7 +1383,9 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> Option<Saved> {
-        let b = std::fs::read(self.file(id)?).ok()?;
+        let path = self.file(id)?;
+        flush_disk_writes();
+        let b = std::fs::read(path).ok()?;
         let mut t: Saved = serde_json::from_slice(&b).ok()?;
         // The list has the newest title and times.
         if let Some(m) = self.get(id) {
@@ -1241,10 +1417,11 @@ impl Store {
     }
 
     pub fn delete(&mut self, ids: &[String]) {
+        flush_disk_writes();
         for id in ids {
             if let Some(p) = self.file(id) {
                 Self::remove_attachments(&p);
-                let _ = std::fs::remove_file(p);
+                enqueue_remove(p, None);
             }
         }
         self.list.retain(|m| !ids.contains(&m.id));
@@ -1255,10 +1432,11 @@ impl Store {
     }
 
     pub fn clear(&mut self) {
+        flush_disk_writes();
         for id in self.list.iter().map(|m| m.id.clone()).collect::<Vec<_>>() {
             if let Some(p) = self.file(&id) {
                 Self::remove_attachments(&p);
-                let _ = std::fs::remove_file(p);
+                enqueue_remove(p, None);
             }
         }
         self.list.clear();
@@ -1355,6 +1533,8 @@ impl App {
         self.save_thread_if_changed(sid);
         if let Some(s) = self.session_mut(sid) {
             crate::ai_timeline::archive_chat(s);
+            s.chat_queue.clear();
+            s.chat_queue_paused = false;
             s.acp = None;
             s.acp_prompted = false;
             s.last_usage = None;
@@ -1457,12 +1637,13 @@ impl App {
         }
     }
 
-    /// TermAI quitting: every draft written now.
+    /// TermAI quitting: every draft written now and all queued background writes flushed.
     pub(crate) fn flush_drafts(&mut self) {
         if self.threads.enabled() {
             self.sync_drafts(0.0);
             self.threads.write_drafts();
         }
+        flush_disk_writes();
     }
 
     /// The New thread screen's text as it was left (also before a restart).
@@ -2009,5 +2190,70 @@ mod tests {
     fn headlines() {
         assert_eq!(headline("Explain this:\n```\nerror: x\n```", 80), "Explain this: error: x");
         assert_eq!(headline("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn snapshot_markdown_and_transcript_redact_secrets_without_touching_shas() {
+        crate::credentials::fingerprint("MyCardP@ssw0rd!");
+        let tok = "ghp_0123456789abcdefghijklmnopqrstuv";
+        let sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4";
+        let mut s = Session::new(1, "web-01".into(), None, "linux".into(), false, crate::app::dead_handle(), 1000);
+        s.term.feed(format!("token={tok}\r\ncommit {sha}\r\npw=MyCardP@ssw0rd!\r\n").as_bytes(), 0.0);
+        s.term.view.history.push(format!("curl -H 'Authorization: {tok}' https://api.example.com"));
+        s.term.view.history.push(format!("git show {sha}"));
+        let mut st = Step::new(ai::ToolCall { id: "c1".into(), name: "run_command".into(), args: serde_json::json!({"command": format!("echo {tok}")}) });
+        st.output = format!("out {tok} {sha}");
+        st.result = Some(format!("res MyCardP@ssw0rd! {sha}"));
+        s.chat.push(ChatItem::user(format!("debug {tok} commit {sha}")));
+        s.chat.push(ChatItem::of(ItemKind::Step(Box::new(st))));
+        s.chat.push(ChatItem::assistant(format!("Found token {tok} in commit {sha}")));
+
+        let snap = snapshot(&s, "tid-1", 100);
+        assert!(!snap.meta.title.contains(tok) && snap.meta.title.contains(sha));
+        assert!(!snap.meta.preview.contains(tok) && snap.meta.preview.contains(sha));
+        assert!(!snap.body.terminal.contains(tok) && !snap.body.terminal.contains("MyCardP@ssw0rd!") && snap.body.terminal.contains(sha));
+        assert!(!snap.body.shell_history[0].contains(tok));
+        assert!(snap.body.shell_history[1].contains(sha));
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains(tok) && !json.contains("MyCardP@ssw0rd!"));
+        assert!(json.contains(sha));
+
+        // Even a pre-existing unredacted Saved struct gets redacted in markdown() and transcript().
+        let raw = Saved {
+            meta: Meta { id: "tid-2".into(), title: format!("Check {tok}"), host: "web-01".into(), ..Default::default() },
+            body: Body {
+                terminal: format!("key={tok} commit={sha}"),
+                items: vec![Item { user: true, text: format!("use {tok} on {sha}"), kind: Kind::Message, ..Default::default() }],
+                ..Default::default()
+            },
+            then: None,
+            files: vec![],
+            refs: vec![],
+        };
+        let md = markdown(&raw);
+        assert!(!md.contains(tok) && md.contains(sha));
+        let tr = transcript(&raw, None);
+        assert!(!tr.contains(tok) && tr.contains(sha));
+    }
+
+    #[test]
+    fn background_writer_coalesces_and_flushes_cleanly() {
+        let dir = tmp_dir("bg-flush");
+        let mut s = Store::open_at(dir.clone());
+        for i in 0..5u64 {
+            let id = format!("aaaaaaaa-{i}");
+            s.save(Meta { id, title: format!("Thread {i}"), updated: i + 1, ..Default::default() }, &Body { terminal: format!("out {i}"), ..Default::default() });
+        }
+        s.set_draft(NEW_DRAFT, "first draft", "", 1.0);
+        s.write_drafts();
+        s.set_draft(NEW_DRAFT, "final draft", "", 2.0);
+        s.write_drafts();
+        flush_disk_writes();
+        assert!(dir.join("index.json").is_file());
+        assert!(dir.join("drafts.json").is_file());
+        let reopened = Store::open_at(dir.clone());
+        assert_eq!(reopened.list.len(), 5);
+        assert_eq!(reopened.draft(NEW_DRAFT).map(|d| d.chat.as_str()), Some("final draft"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

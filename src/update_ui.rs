@@ -87,6 +87,9 @@ pub fn status_text(u: &Updater, skipped: &str, checks_on: bool) -> (Light, Strin
 impl App {
     /// Each frame: the updater's results and automatic checks (update.rs).
     pub(crate) fn update_tick(&mut self, ctx: &egui::Context) {
+        if crate::policy::get().disable_updates {
+            return;
+        }
         let now = ctx.input(|i| i.time);
         let st = &self.vault.settings;
         let skip = st.update_skip.clone();
@@ -127,6 +130,9 @@ impl App {
     /// "Install when TermAI closes" was just turned on: closing then needs the file, so
     /// fetch it now (unless it's here, on its way, or skipped).
     pub(crate) fn fetch_for_quit(&mut self) {
+        if crate::policy::get().disable_updates {
+            return;
+        }
         let u = &self.updater;
         let skipped = u.release.as_ref().is_some_and(|r| r.key() == self.vault.settings.update_skip);
         if u.release.is_some() && !skipped && u.staged.is_none() && u.busy == Busy::No {
@@ -134,18 +140,21 @@ impl App {
         }
     }
 
-    /// Settings › Updates, checking now.
+    /// Settings › Updates, checking now (unless managed updates are disabled by policy).
     pub(crate) fn open_updates(&mut self, ctx: &egui::Context) {
         self.active = crate::app::Active::Vault;
         self.page = crate::app::Page::Settings;
         crate::pages::select_settings_section(ctx, "updates");
-        if self.updater.busy == Busy::No && self.updater.staged.is_none() {
+        if !crate::policy::get().disable_updates && self.updater.busy == Busy::No && self.updater.staged.is_none() {
             self.updater.check(ctx.input(|i| i.time), true);
         }
     }
 
     /// The title bar chip: only there when an update is available, on its way or failed.
     pub(crate) fn update_chip(&mut self, ui: &mut egui::Ui) {
+        if crate::policy::get().disable_updates {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         let id = egui::Id::unique(POPUP);
@@ -219,6 +228,10 @@ impl App {
     fn update_panel(&mut self, ui: &mut egui::Ui, now: f64) {
         ui.set_width(330.0);
         ui.spacing_mut().item_spacing.y = style::SP_8;
+        if let Some(hint) = crate::policy::get().updates_blocked() {
+            light_label(ui, Light::Off, &hint, style::TEXT_SECONDARY);
+            return;
+        }
         let skip = self.vault.settings.update_skip.clone();
         let (light, status) = status_text(&self.updater, &skip, self.vault.settings.update_check);
         let u = &self.updater;

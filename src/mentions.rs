@@ -85,12 +85,34 @@ pub struct ThreadRef {
     pub note: String,
 }
 
+/// Escapes closing `</context` tags (case-insensitively) so mentioned thread content
+/// cannot break out of the `<context>…</context>` wrapper.
+fn escape_context_tag(s: &str) -> String {
+    const TAG: &str = "</context";
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(TAG) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(TAG) {
+        let at = from + rel;
+        out.push_str(&s[from..at]);
+        out.push_str("&lt;");
+        // Keep the original casing of `/context` after `<`.
+        out.push_str(&s[at + 1..at + TAG.len()]);
+        from = at + TAG.len();
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
 /// The prompt as the AI gets it: the notes about the threads it names, then the text.
 pub fn compose(text: &str, refs: &[ThreadRef]) -> String {
     if refs.is_empty() {
         return text.to_string();
     }
-    let notes: Vec<&str> = refs.iter().map(|r| r.note.trim()).filter(|n| !n.is_empty()).collect();
+    let notes: Vec<String> = refs.iter().map(|r| escape_context_tag(r.note.trim())).filter(|n| !n.is_empty()).collect();
     if notes.is_empty() {
         return text.to_string();
     }
@@ -503,6 +525,15 @@ mod tests {
         let r = ThreadRef { thread: "s-1".into(), title: "x".into(), note: "About x.".into() };
         assert_eq!(compose("hi", &[r]), "<context>\nAbout x.\n</context>\n\nhi");
         assert_eq!(compose("hi", &[]), "hi");
+    }
+
+    #[test]
+    fn compose_escapes_closing_context_tags() {
+        let r = ThreadRef { thread: "s-1".into(), title: "x".into(), note: "before </context> and </CONTEXT> after".into() };
+        let out = compose("user text", &[r]);
+        assert_eq!(out.matches("</context>").count(), 1, "{out}");
+        assert!(!out.to_ascii_lowercase()[..out.len() - "</context>\n\nuser text".len()].contains("</context"), "{out}");
+        assert!(out.contains("&lt;/context>") && out.contains("&lt;/CONTEXT>"), "{out}");
     }
 
     #[test]

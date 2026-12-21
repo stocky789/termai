@@ -46,7 +46,9 @@ enum Confirm {
     DeleteKey(String, String),
     DeleteSnippet(String, String),
     DeleteRule(String, String),
-    ForgetKnownHost(usize, String),
+    /// `(host, port, fingerprint)` — matched by value instead of a raw `Vec` index so
+    /// concurrent additions while the modal is open can never remove the wrong entry.
+    ForgetKnownHost(String, u16, String),
     /// Thread ids, and what the question calls them ("“Disk space”", "3 threads").
     DeleteThreads(Vec<String>, String),
     ClearHistory,
@@ -90,6 +92,57 @@ fn set_tmp<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, key: &str, v: 
             d.remove::<T>(tid(key));
         }
     });
+}
+
+fn host_password_field_id() -> egui::Id {
+    tid("host_editor_password")
+}
+
+fn key_private_field_id() -> egui::Id {
+    tid("key_editor_private")
+}
+
+fn key_passphrase_field_id() -> egui::Id {
+    tid("key_editor_passphrase")
+}
+
+fn ai_key_field_id() -> egui::Id {
+    tid("ai_key_input")
+}
+
+fn vault_export_pass_id() -> egui::Id {
+    tid("vault_export_pass")
+}
+
+fn vault_import_pass_id() -> egui::Id {
+    tid("vault_import_pass")
+}
+
+/// Drops egui's text-edit undo snapshots so typed secrets aren't retained in memory.
+fn clear_secret_undoer(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut s) = egui::TextEdit::load_state(ctx, id) {
+        s.clear_undoer();
+        s.store(ctx, id);
+    }
+}
+
+/// Clears undo history and removes the stored `TextEditState` for a secret input.
+fn forget_secret_field(ctx: &egui::Context, id: egui::Id) {
+    clear_secret_undoer(ctx, id);
+    ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+}
+
+#[derive(Clone, Default)]
+struct PendingEncryptedImport {
+    raw: String,
+    file_name: String,
+    pass: String,
+    error: Option<String>,
+}
+
+/// Removes matching known-host entries by `(host, port, fingerprint)`.
+fn forget_known_host(known_hosts: &mut Vec<vault::KnownHost>, host: &str, port: u16, fingerprint: &str) {
+    known_hosts.retain(|k| !(k.host == host && k.port == port && k.fingerprint == fingerprint));
 }
 
 /// A centred page column of at most `max_w` that fills its width (CH-6).
@@ -186,11 +239,18 @@ impl App {
         }
     }
 
-    fn close_editors(&mut self) {
-        self.host_editor = None;
-        self.key_editor = None;
+    fn close_editors(&mut self, ctx: &egui::Context) {
+        if let Some((_, mut pw, _)) = self.host_editor.take() {
+            crate::credentials::wipe(&mut pw);
+        }
+        if let Some((_, mut pass, _)) = self.key_editor.take() {
+            crate::credentials::wipe(&mut pass);
+        }
         self.snippet_editor = None;
         self.forward_editor = None;
+        forget_secret_field(ctx, host_password_field_id());
+        forget_secret_field(ctx, key_private_field_id());
+        forget_secret_field(ctx, key_passphrase_field_id());
     }
 
     pub fn grid<T>(ui: &mut egui::Ui, items: &[T], mut draw: impl FnMut(&mut egui::Ui, f32, &T)) {
@@ -221,7 +281,7 @@ impl App {
             Confirm::DeleteKey(_, t) => (format!("Delete {t}?"), "Hosts that use this key will fall back to a password.", "Delete key"),
             Confirm::DeleteSnippet(_, t) => (format!("Delete {t}?"), "This snippet will be removed.", "Delete snippet"),
             Confirm::DeleteRule(_, t) => (format!("Delete {t}?"), "The tunnel stops and the rule is removed.", "Delete rule"),
-            Confirm::ForgetKnownHost(_, t) => (format!("Forget {t}?"), "You'll be asked to check the server's fingerprint again on the next connection.", "Forget"),
+            Confirm::ForgetKnownHost(host, port, _) => (format!("Forget {host}:{port}?"), "You'll be asked to check the server's fingerprint again on the next connection.", "Forget"),
             Confirm::DeleteThreads(ids, t) if ids.len() == 1 => (format!("Delete {t}?"), "Its conversation and saved terminal output are removed from this computer.", "Delete thread"),
             Confirm::DeleteThreads(_, t) => (format!("Delete {t}?"), "Their conversations and saved terminal output are removed from this computer.", "Delete threads"),
             Confirm::ClearHistory => ("Clear history?".to_string(), "Every thread (AI conversations and saved terminal output) and your list of recent connections are removed from this computer. Encrypted file backups are kept separately.", "Clear history"),
@@ -264,7 +324,10 @@ impl App {
                     let _ = vault::secret_set(&format!("host:{id}"), "");
                 }
                 if self.host_editor.as_ref().is_some_and(|(h, _, _)| h.id == id) {
-                    self.host_editor = None;
+                    if let Some((_, mut pw, _)) = self.host_editor.take() {
+                        crate::credentials::wipe(&mut pw);
+                    }
+                    forget_secret_field(ctx, host_password_field_id());
                 }
             }
             Confirm::DeleteGroup(g) => {
@@ -287,7 +350,11 @@ impl App {
                     }
                 }
                 if self.key_editor.as_ref().is_some_and(|(k, _, _)| k.id == id) {
-                    self.key_editor = None;
+                    if let Some((_, mut pass, _)) = self.key_editor.take() {
+                        crate::credentials::wipe(&mut pass);
+                    }
+                    forget_secret_field(ctx, key_private_field_id());
+                    forget_secret_field(ctx, key_passphrase_field_id());
                 }
             }
             Confirm::DeleteSnippet(id, _) => {
@@ -303,10 +370,8 @@ impl App {
                     self.forward_editor = None;
                 }
             }
-            Confirm::ForgetKnownHost(i, _) => {
-                if i < self.vault.known_hosts.len() {
-                    self.vault.known_hosts.remove(i);
-                }
+            Confirm::ForgetKnownHost(host, port, fp) => {
+                forget_known_host(&mut self.vault.known_hosts, &host, port, &fp);
             }
             Confirm::DeleteThreads(ids, _) => {
                 self.delete_threads(&ids);
@@ -369,7 +434,7 @@ impl App {
                                 }
                             });
                             if btn(Kind::Primary, "New host").icon(Icon::Plus).ui(ui).clicked() {
-                                self.close_editors();
+                                self.close_editors(&ctx);
                                 let h = Host { group: self.group_filter.clone().unwrap_or_default(), ..Default::default() };
                                 self.page = Page::Hosts;
                                 self.host_editor = Some((h, String::new(), true));
@@ -533,7 +598,7 @@ impl App {
                     let m = more_btn(ui, "Group actions");
                     style::dropdown_menu(&m, |ui| {
                         if style::menu_item(ui, Some(Icon::Plus), "New host in this group", "", false).clicked() {
-                            self.close_editors();
+                            self.close_editors(&ctx);
                             self.host_editor = Some((Host { group: g.clone(), ..Default::default() }, String::new(), true));
                             ui.close();
                         }
@@ -570,7 +635,7 @@ impl App {
         ui.add_space(style::SP_4);
         if hosts.is_empty() {
             if empty_page(ui, Icon::Server, "No hosts match", "Try another search, or add a server with New host.", Some(("New host", Icon::Plus))) {
-                self.close_editors();
+                self.close_editors(&ctx);
                 self.host_editor = Some((Host::default(), String::new(), true));
             }
             return;
@@ -604,7 +669,7 @@ impl App {
             Some(HostAct::Connect(h)) => self.connect_host(h, &ctx),
             Some(HostAct::Sftp(h)) => self.sftp_for_host(h, &ctx),
             Some(HostAct::Edit(h)) => {
-                self.close_editors();
+                self.close_editors(&ctx);
                 set_tmp(&ctx, "sel_host", Some(h.id.clone()));
                 self.host_editor = Some((h, String::new(), false));
             }
@@ -614,7 +679,7 @@ impl App {
                 d.label = format!("{} copy", h.title());
                 // The copy gets its own icon file (deleted again if the new host isn't saved).
                 d.icon = h.icon.as_deref().and_then(|n| crate::host_icons::duplicate(&crate::host_icons::dir(), n, &d.id));
-                self.close_editors();
+                self.close_editors(&ctx);
                 self.host_icon.staged.extend(d.icon.clone());
                 self.host_editor = Some((d, String::new(), true));
             }
@@ -635,18 +700,7 @@ impl App {
 
     /// Opens SFTP for a saved host: reuses a connected session, or connects first.
     fn sftp_for_host(&mut self, h: Host, ctx: &egui::Context) {
-        if let Some(id) = self.sessions.iter().find(|s| s.host_id.as_deref() == Some(h.id.as_str()) && s.status == crate::app::Status::Connected).map(|s| s.id) {
-            self.open_sftp(id, ctx);
-            return;
-        }
-        let before = self.sessions.len();
-        self.connect_host(h, ctx);
-        if self.sessions.len() > before {
-            let id = self.sessions.last().unwrap().id;
-            if !self.pending_sftp.contains(&id) {
-                self.pending_sftp.push(id);
-            }
-        }
+        self.open_sftp_for_host(h, ctx);
     }
 
     // ---------- Editors (side sheet with a sticky footer: ED-1, ED-6) ----------
@@ -806,12 +860,14 @@ impl App {
         if act.save {
             match kind {
                 Ed::Host => {
-                    let Some((h, password, _)) = self.host_editor.take() else { return };
+                    let Some((h, mut password, _)) = self.host_editor.take() else { return };
                     if !password.is_empty() && !self.demo {
                         if let Err(e) = vault::secret_set(&format!("host:{}", h.id), &password) {
                             self.toast(ctx, format!("Password not saved: {e}"));
                         }
                     }
+                    crate::credentials::wipe(&mut password);
+                    forget_secret_field(ctx, host_password_field_id());
                     if !h.group.is_empty() && !self.vault.groups.contains(&h.group) {
                         self.vault.groups.push(h.group.clone());
                     }
@@ -832,7 +888,7 @@ impl App {
                     }
                 }
                 Ed::Key => {
-                    let Some((mut k, pass, is_new)) = self.key_editor.take() else { return };
+                    let Some((mut k, mut pass, is_new)) = self.key_editor.take() else { return };
                     if !self.demo {
                         if !k.private_key.is_empty() {
                             // No new key reaches the vault file without the keychain.
@@ -857,6 +913,9 @@ impl App {
                             self.toast(ctx, format!("Passphrase not saved: {e}"));
                         }
                     }
+                    crate::credentials::wipe(&mut pass);
+                    forget_secret_field(ctx, key_private_field_id());
+                    forget_secret_field(ctx, key_passphrase_field_id());
                     match self.vault.keys.iter_mut().find(|x| x.id == k.id) {
                         Some(x) => *x = k,
                         None => self.vault.keys.push(k),
@@ -884,7 +943,7 @@ impl App {
                 }
             }
         } else if act.close {
-            self.close_editors();
+            self.close_editors(ctx);
         }
     }
 
@@ -921,7 +980,8 @@ impl App {
             ui.add(style::field_mono(&mut h.username, "root").desired_width(full));
         });
         form_row(ui, "Password", |ui| {
-            ui.add(style::field(password, if *is_new { "Optional" } else { "•••••• (saved)" }).password(true).desired_width(full));
+            ui.add(style::field(password, if *is_new { "Optional" } else { "•••••• (saved)" }).id(host_password_field_id()).password(true).desired_width(full));
+            clear_secret_undoer(ui.ctx(), host_password_field_id());
             helper(ui, if *is_new { "Kept in the system's credential store, not in the vault file." } else { "Leave empty to keep the saved password." }, false);
         });
         form_row(ui, "Key", |ui| {
@@ -1056,7 +1116,7 @@ impl App {
             if let Some(alg) = pick {
                 match generate_key(alg) {
                     Ok(k) => {
-                        self.close_editors();
+                        self.close_editors(&ctx);
                         self.key_editor = Some((k, String::new(), true));
                     }
                     Err(e) => self.toast(&ctx, format!("Could not generate: {e}")),
@@ -1070,7 +1130,7 @@ impl App {
                             Ok(text) => {
                                 let mut k = SshKey { label: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), private_key: text, ..Default::default() };
                                 describe_key(&mut k, None);
-                                self.close_editors();
+                                self.close_editors(&ctx);
                                 self.key_editor = Some((k, String::new(), true));
                             }
                             Err(e) => self.toast(&ctx, format!("Could not read the file: {e}")),
@@ -1078,7 +1138,7 @@ impl App {
                     }
                 }
                 if style::menu_item(ui, Some(Icon::Copy), "Paste a key", "", false).clicked() {
-                    self.close_editors();
+                    self.close_editors(&ctx);
                     self.key_editor = Some((SshKey { label: "Imported key".into(), ..Default::default() }, String::new(), true));
                     ui.close();
                 }
@@ -1129,7 +1189,7 @@ impl App {
             });
         });
         if let Some(k) = open {
-            self.close_editors();
+            self.close_editors(&ctx);
             self.key_editor = Some((k, String::new(), false));
         }
         if del.is_some() {
@@ -1164,7 +1224,8 @@ impl App {
         ui.add_space(style::SP_2);
         let mut changed = false;
         if revealed {
-            changed |= ui.add(mono_area(&mut k.private_key, "-----BEGIN OPENSSH PRIVATE KEY-----", 6)).changed();
+            changed |= ui.add(mono_area(&mut k.private_key, "-----BEGIN OPENSSH PRIVATE KEY-----", 6).id(key_private_field_id())).changed();
+            clear_secret_undoer(&ctx, key_private_field_id());
         } else {
             egui::Frame::new().fill(style::bg_input()).stroke(style::stroke_default()).corner_radius(CornerRadius::same(style::R_SM)).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1178,7 +1239,8 @@ impl App {
         }
         ui.add_space(style::SP_12);
         form_row(ui, "Passphrase", |ui| {
-            changed |= ui.add(style::field(pass, "Only if the key has one").password(true).desired_width(full)).changed();
+            changed |= ui.add(style::field(pass, "Only if the key has one").id(key_passphrase_field_id()).password(true).desired_width(full)).changed();
+            clear_secret_undoer(&ctx, key_passphrase_field_id());
         });
         if changed {
             describe_key(k, Some(pass.as_str()).filter(|p| !p.is_empty()));
@@ -1218,9 +1280,15 @@ impl App {
             helper(ui, "This doesn't look like a private key yet (or it needs its passphrase).", true);
         }
         if let Some((sid, pk)) = install {
-            let cmd = format!("mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '{}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys", pk.trim());
-            self.run_command(sid, &cmd);
-            self.toast(&ctx, "Sent the install command to the session.");
+            match install_pubkey_command(&pk) {
+                Some(cmd) => {
+                    self.run_command(sid, &cmd);
+                    self.toast(&ctx, "Sent the install command to the session.");
+                }
+                None => {
+                    self.toast_error(&ctx, "Public key is empty or contains invalid line breaks.");
+                }
+            }
         }
     }
 
@@ -1305,7 +1373,7 @@ impl App {
                 self.stop_forward(&id);
             }
             if let Some(r) = edit {
-                self.close_editors();
+                self.close_editors(&ctx);
                 self.forward_editor = Some((r, false));
             }
             if del.is_some() {
@@ -1313,7 +1381,7 @@ impl App {
             }
         }
         if new_rule {
-            self.close_editors();
+            self.close_editors(&ctx);
             let r = PortForward { host_id: self.vault.hosts.first().map(|h| h.id.clone()).unwrap_or_default(), ..Default::default() };
             self.forward_editor = Some((r, true));
         }
@@ -1422,7 +1490,7 @@ impl App {
                 self.toast(&ctx, "Sent the snippet to the session.");
             }
             if let Some(s) = open {
-                self.close_editors();
+                self.close_editors(&ctx);
                 self.snippet_editor = Some((s, false));
             }
             if del.is_some() {
@@ -1430,7 +1498,7 @@ impl App {
             }
         }
         if new_snippet {
-            self.close_editors();
+            self.close_editors(&ctx);
             self.snippet_editor = Some((Snippet::default(), true));
         }
     }
@@ -1500,7 +1568,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             table_header(ui, &["Host", "Algorithm", "Fingerprint (SHA256)"], &cols, None);
-            for (i, k) in self.vault.known_hosts.iter().enumerate() {
+            for k in &self.vault.known_hosts {
                 style::divider(ui);
                 let resp = list_row(ui, style::H_ROW, |ui, rect| {
                     let xs = col_xs(rect, &cols);
@@ -1519,7 +1587,6 @@ impl App {
                 if style::icon_btn(&mut a, Icon::Copy, "Copy fingerprint").clicked() {
                     ctx.copy_text(k.fingerprint.clone());
                 }
-                let label = format!("{}:{}", k.host, k.port);
                 let items = |ui: &mut egui::Ui, forget: &mut Option<Confirm>| {
                     if style::menu_item(ui, Some(Icon::Copy), "Copy fingerprint", "", false).clicked() {
                         ui.ctx().copy_text(k.fingerprint.clone());
@@ -1527,7 +1594,7 @@ impl App {
                     }
                     style::menu_separator(ui);
                     if style::menu_item(ui, Some(Icon::Trash), "Forget…", "", true).clicked() {
-                        *forget = Some(Confirm::ForgetKnownHost(i, label.clone()));
+                        *forget = Some(Confirm::ForgetKnownHost(k.host.clone(), k.port, k.fingerprint.clone()));
                         ui.close();
                     }
                 };
@@ -1798,7 +1865,7 @@ impl App {
                 }
                 let mut save = false;
                 let mut forget = false;
-                field_with_action(ui, &mut self.ai_key_input, if has_key { "Saved — type to replace" } else { "Paste your key" }, true, |ui, text| {
+                field_with_action_id(ui, ai_key_field_id(), &mut self.ai_key_input, if has_key { "Saved — type to replace" } else { "Paste your key" }, true, |ui, text| {
                     if has_key && text.is_empty() && btn(Kind::Ghost, "Forget").small().ui(ui).clicked() {
                         forget = true;
                     }
@@ -1808,6 +1875,8 @@ impl App {
                 });
                 if forget {
                     let _ = vault::secret_set(ai::OPENAI_KEY, "");
+                    crate::credentials::wipe(&mut self.ai_key_input);
+                    forget_secret_field(&ctx, ai_key_field_id());
                     self.ai_key_state = None;
                     self.ai_test_result = None;
                 }
@@ -1816,7 +1885,8 @@ impl App {
                     // stays so it can be saved once the keychain works.
                     match vault::secret_set(ai::OPENAI_KEY, self.ai_key_input.trim()) {
                         Ok(()) => {
-                            self.ai_key_input.clear();
+                            crate::credentials::wipe(&mut self.ai_key_input);
+                            forget_secret_field(&ctx, ai_key_field_id());
                             self.ai_key_state = None;
                             self.ai_test_result = Some("✔ Key saved in the system's credential store.".to_string());
                             // The key may be what the model list needed.
@@ -2288,6 +2358,10 @@ impl App {
         section_head(ui, "Vault & data", "Hosts, keys, snippets and settings are saved in one file on this computer.");
         let path = vault::Vault::path();
         let mut msg: Option<(bool, String)> = None;
+        let mut dirty = false;
+        let mut exp_open: bool = tmp(&ctx, "vault_exp_open").unwrap_or(false);
+        let mut exp_pass: String = tmp(&ctx, "vault_exp_pass").unwrap_or_default();
+        let mut pending_imp: Option<PendingEncryptedImport> = tmp(&ctx, "vault_imp_pending");
         group(ui, "Storage", |ui| {
             srow(ui, "Vault file", "Passwords, key passphrases and AI keys live in the system's credential store; SSH private keys in this file are encrypted with a key kept there.", |ui| {
                 ui.vertical(|ui| {
@@ -2301,37 +2375,164 @@ impl App {
             });
         });
         group(ui, "Import and export", |ui| {
-            srow(ui, "Back up", "Saves everything except passwords, passphrases and AI keys as JSON. SSH private keys are included unencrypted — keep the file private.", |ui| {
-                if btn(Kind::Secondary, "Export vault…").icon(Icon::Download).ui(ui).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_file_name("termai-vault.json").save_file() {
-                        let r = self.vault.export_json().map_err(std::io::Error::other).and_then(|t| vault::write_private(&p, t.as_bytes()));
-                        msg = Some(match r {
-                            Ok(()) => (true, format!("Exported to {}", p.display())),
-                            Err(e) => (false, format!("Could not export: {e}")),
-                        });
-                    }
-                }
-            });
-            style::divider(ui);
-            srow(ui, "Restore", "Replaces this vault with one exported from TermAI.", |ui| {
-                if btn(Kind::Secondary, "Import vault…").icon(Icon::Upload).ui(ui).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                        msg = Some(match std::fs::read_to_string(p).map(|t| serde_json::from_str::<vault::Vault>(&t)) {
-                            Ok(Ok(v)) => {
-                                self.vault = v;
-                                self.vault.unseal_keys();
-                                (true, "Vault imported.".into())
+            srow(
+                ui,
+                "Back up",
+                "Saves everything except passwords, passphrases and AI keys as JSON. Use Export encrypted… to protect SSH private keys with a passphrase.",
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(style::SP_12);
+                        ui.spacing_mut().item_spacing.y = style::SP_8;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = style::SP_8;
+                            if btn(Kind::Secondary, "Export vault…").icon(Icon::Download).ui(ui).clicked() {
+                                if let Some(p) = rfd::FileDialog::new().set_file_name("termai-vault.json").save_file() {
+                                    let r = self.vault.export_json().map_err(std::io::Error::other).and_then(|t| vault::write_private(&p, t.as_bytes()));
+                                    msg = Some(match r {
+                                        Ok(()) => (true, format!("Exported to {}", p.display())),
+                                        Err(e) => (false, format!("Could not export: {e}")),
+                                    });
+                                }
                             }
-                            Ok(Err(e)) => (false, format!("Not a TermAI vault: {e}")),
-                            Err(e) => (false, format!("Could not read the file: {e}")),
+                            if btn(if exp_open { Kind::Primary } else { Kind::Secondary }, "Export encrypted…").icon(Icon::Lock).ui(ui).clicked() {
+                                exp_open = !exp_open;
+                                if !exp_open {
+                                    crate::credentials::wipe(&mut exp_pass);
+                                    forget_secret_field(&ctx, vault_export_pass_id());
+                                }
+                            }
                         });
+                        if exp_open {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = style::SP_8;
+                                let r = ui.add(
+                                    style::field(&mut exp_pass, "Passphrase to encrypt export")
+                                        .id(vault_export_pass_id())
+                                        .password(true)
+                                        .desired_width(240.0),
+                                );
+                                clear_secret_undoer(&ctx, vault_export_pass_id());
+                                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let go = btn(Kind::Primary, "Save…").small().enabled(!exp_pass.is_empty()).ui(ui).clicked();
+                                if (go || enter) && !exp_pass.is_empty() {
+                                    if let Some(p) = rfd::FileDialog::new().set_file_name("termai-vault-encrypted.json").save_file() {
+                                        let r = self
+                                            .vault
+                                            .export_encrypted_json(&exp_pass)
+                                            .and_then(|t| vault::write_private(&p, t.as_bytes()).map_err(anyhow::Error::from));
+                                        msg = Some(match r {
+                                            Ok(()) => {
+                                                exp_open = false;
+                                                crate::credentials::wipe(&mut exp_pass);
+                                                forget_secret_field(&ctx, vault_export_pass_id());
+                                                (true, format!("Encrypted export saved to {}", p.display()))
+                                            }
+                                            Err(e) => (false, format!("Could not export: {e}")),
+                                        });
+                                    }
+                                }
+                                if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
+                                    exp_open = false;
+                                    crate::credentials::wipe(&mut exp_pass);
+                                    forget_secret_field(&ctx, vault_export_pass_id());
+                                }
+                            });
+                        }
+                        ui.add_space(style::SP_12);
+                    });
+                },
+            );
+            style::divider(ui);
+            srow(ui, "Restore", "Replaces this vault with a plain or encrypted backup exported from TermAI.", |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(style::SP_12);
+                    ui.spacing_mut().item_spacing.y = style::SP_8;
+                    if btn(Kind::Secondary, "Import vault…").icon(Icon::Upload).ui(ui).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                            match std::fs::read_to_string(&p) {
+                                Ok(raw) if vault::Vault::is_encrypted_export(&raw) => {
+                                    let file_name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                                    if let Some(mut old) = pending_imp.take() {
+                                        crate::credentials::wipe(&mut old.pass);
+                                    }
+                                    forget_secret_field(&ctx, vault_import_pass_id());
+                                    pending_imp = Some(PendingEncryptedImport { raw, file_name, pass: String::new(), error: None });
+                                }
+                                Ok(raw) => {
+                                    if let Some(mut old) = pending_imp.take() {
+                                        crate::credentials::wipe(&mut old.pass);
+                                        forget_secret_field(&ctx, vault_import_pass_id());
+                                    }
+                                    msg = Some(match vault::Vault::import_json_or_encrypted(&raw, None) {
+                                        Ok(v) => {
+                                            self.vault = v;
+                                            self.vault.migrate();
+                                            self.vault.unseal_keys();
+                                            dirty = true;
+                                            (true, "Vault imported.".into())
+                                        }
+                                        Err(e) => (false, format!("Not a TermAI vault: {e}")),
+                                    });
+                                }
+                                Err(e) => msg = Some((false, format!("Could not read the file: {e}"))),
+                            }
+                        }
                     }
-                }
+                    let mut clear_pending = false;
+                    if let Some(pend) = pending_imp.as_mut() {
+                        let mut finish = false;
+                        let mut cancel = false;
+                        ui.label(RichText::new(format!("Enter the passphrase for {}", pend.file_name)).size(style::TS_SMALL).color(style::TEXT_SECONDARY));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = style::SP_8;
+                            let r = ui.add(
+                                style::field(&mut pend.pass, "Export passphrase")
+                                    .id(vault_import_pass_id())
+                                    .password(true)
+                                    .desired_width(240.0),
+                            );
+                            clear_secret_undoer(&ctx, vault_import_pass_id());
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let go = btn(Kind::Primary, "Decrypt & import").small().enabled(!pend.pass.is_empty()).ui(ui).clicked();
+                            if (go || enter) && !pend.pass.is_empty() {
+                                match vault::Vault::import_json_or_encrypted(&pend.raw, Some(&pend.pass)) {
+                                    Ok(v) => {
+                                        self.vault = v;
+                                        self.vault.migrate();
+                                        self.vault.unseal_keys();
+                                        dirty = true;
+                                        msg = Some((true, "Encrypted vault imported.".into()));
+                                        finish = true;
+                                    }
+                                    Err(e) => {
+                                        pend.error = Some(e.to_string());
+                                    }
+                                }
+                            }
+                            if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
+                                cancel = true;
+                            }
+                        });
+                        if let Some(err) = &pend.error {
+                            helper(ui, err, true);
+                        }
+                        if finish || cancel {
+                            crate::credentials::wipe(&mut pend.pass);
+                            forget_secret_field(&ctx, vault_import_pass_id());
+                            clear_pending = true;
+                        }
+                    }
+                    if clear_pending {
+                        pending_imp = None;
+                    }
+                    ui.add_space(style::SP_12);
+                });
             });
             style::divider(ui);
             srow(ui, "OpenSSH config", "Adds the Host entries from ~/.ssh/config.", |ui| {
                 if btn(Kind::Secondary, "Import ~/.ssh/config").icon(Icon::File).ui(ui).clicked() {
                     let n = import_ssh_config(&mut self.vault);
+                    dirty = true;
                     msg = Some((true, format!("Imported {n} host(s) from ~/.ssh/config")));
                 }
             });
@@ -2341,8 +2542,13 @@ impl App {
                 ui.add_space(style::SP_8);
             }
         });
+        set_tmp(&ctx, "vault_exp_open", exp_open.then_some(true));
+        set_tmp(&ctx, "vault_exp_pass", exp_open.then_some(exp_pass));
+        set_tmp(&ctx, "vault_imp_pending", pending_imp);
         if msg.is_some() {
             set_tmp(&ctx, "vault_msg", msg);
+        }
+        if dirty {
             self.mark_dirty(&ctx);
         }
     }
@@ -2355,6 +2561,11 @@ impl App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         section_head(ui, "Updates", "");
+        let blocked = crate::policy::get().updates_blocked();
+        if let Some(hint) = &blocked {
+            callout(ui, Tone::Neutral, hint);
+            ui.add_space(style::SP_8);
+        }
         let skip = self.vault.settings.update_skip.clone();
         let (light, status) = uu::status_text(&self.updater, &skip, self.vault.settings.update_check);
         let u = &self.updater;
@@ -2376,44 +2587,50 @@ impl App {
             srow(ui, "Status", "", |ui| {
                 ui.vertical(|ui| {
                     ui.add_space(style::SP_12);
-                    let col = if light == Light::Failed { style::DANGER_FG } else { style::TEXT_PRIMARY };
-                    uu::light_label(ui, light, &status, col);
-                    if busy == Busy::Downloading {
+                    if let Some(hint) = &blocked {
+                        uu::light_label(ui, Light::Off, hint, style::TEXT_SECONDARY);
+                        ui.add_space(style::SP_8);
+                        btn(Kind::Secondary, "Check now").icon(Icon::Refresh).enabled(false).ui(ui);
+                    } else {
+                        let col = if light == Light::Failed { style::DANGER_FG } else { style::TEXT_PRIMARY };
+                        uu::light_label(ui, light, &status, col);
+                        if busy == Busy::Downloading {
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                uu::progress_bar(ui, frac, 220.0);
+                                let t = if total > 0 { format!("{} of {}", uu::size(got), uu::size(total)) } else { uu::size(got) };
+                                ui.label(RichText::new(t).size(style::TS_SMALL).color(style::TEXT_TERTIARY));
+                            });
+                        }
+                        ui.add_space(style::SP_8);
                         ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            uu::progress_bar(ui, frac, 220.0);
-                            let t = if total > 0 { format!("{} of {}", uu::size(got), uu::size(total)) } else { uu::size(got) };
-                            ui.label(RichText::new(t).size(style::TS_SMALL).color(style::TEXT_TERTIARY));
-                        });
-                    }
-                    ui.add_space(style::SP_8);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = style::SP_8;
-                        if let Some(r) = &rel {
-                            if !can {
-                                if btn(Kind::Primary, "Download").icon(Icon::ArrowUpRight).ui(ui).clicked() {
-                                    ctx.open_url(egui::OpenUrl::new_tab(r.page()));
-                                }
-                            } else {
-                                let (label, enabled) = match busy {
-                                    Busy::Installing => ("Updating…", false),
-                                    Busy::Downloading if waiting => ("Restarting when done", false),
-                                    Busy::Downloading => ("Restart when done", true),
-                                    _ if light == Light::Failed => ("Try again", true),
-                                    _ => ("Restart & update", true),
-                                };
-                                if btn(Kind::Primary, label).icon(Icon::Refresh).enabled(enabled).ui(ui).clicked() {
-                                    self.updater.update_now();
-                                }
-                                if busy == Busy::Downloading && btn(Kind::Ghost, "Cancel").ui(ui).clicked() {
-                                    self.updater.cancel();
+                            ui.spacing_mut().item_spacing.x = style::SP_8;
+                            if let Some(r) = &rel {
+                                if !can {
+                                    if btn(Kind::Primary, "Download").icon(Icon::ArrowUpRight).ui(ui).clicked() {
+                                        ctx.open_url(egui::OpenUrl::new_tab(r.page()));
+                                    }
+                                } else {
+                                    let (label, enabled) = match busy {
+                                        Busy::Installing => ("Updating…", false),
+                                        Busy::Downloading if waiting => ("Restarting when done", false),
+                                        Busy::Downloading => ("Restart when done", true),
+                                        _ if light == Light::Failed => ("Try again", true),
+                                        _ => ("Restart & update", true),
+                                    };
+                                    if btn(Kind::Primary, label).icon(Icon::Refresh).enabled(enabled).ui(ui).clicked() {
+                                        self.updater.update_now();
+                                    }
+                                    if busy == Busy::Downloading && btn(Kind::Ghost, "Cancel").ui(ui).clicked() {
+                                        self.updater.cancel();
+                                    }
                                 }
                             }
-                        }
-                        if busy == Busy::No && btn(if rel.is_some() { Kind::Ghost } else { Kind::Secondary }, "Check now").icon(Icon::Refresh).ui(ui).clicked() {
-                            self.updater.check(now, true);
-                        }
-                    });
+                            if busy == Busy::No && btn(if rel.is_some() { Kind::Ghost } else { Kind::Secondary }, "Check now").icon(Icon::Refresh).ui(ui).clicked() {
+                                self.updater.check(now, true);
+                            }
+                        });
+                    }
                     ui.add_space(style::SP_12);
                 });
             });
@@ -2426,34 +2643,37 @@ impl App {
         });
         let st = &mut self.vault.settings;
         let mut quit_on = false;
-        group(ui, "Automatic", |ui| {
-            srow(ui, "Check for updates", "At start and every 6 hours.", |ui| {
-                style::toggle(ui, &mut st.update_check, "");
-            });
-            style::divider(ui);
-            srow(ui, "Download in the background", "So an update installs with one click.", |ui| {
-                ui.add_enabled_ui(can, |ui| style::toggle(ui, &mut st.update_download, ""));
-            });
-            style::divider(ui);
-            srow(ui, "Install when TermAI closes", "The next start runs the new version.", |ui| {
-                let r = ui.add_enabled_ui(self_replace, |ui| style::toggle(ui, &mut st.update_on_quit, "")).inner;
-                quit_on = r.changed() && st.update_on_quit;
-            });
-            if !st.update_skip.is_empty() {
-                style::divider(ui);
-                let v = st.update_skip.split('+').next().unwrap_or("").to_string();
-                srow(ui, "Skipped", "", |ui| {
-                    ui.label(RichText::new(v).font(style::mono(style::TS_BODY)).color(style::TEXT_SECONDARY));
-                    if btn(Kind::Ghost, "Undo").small().ui(ui).clicked() {
-                        st.update_skip.clear();
-                    }
+        let allow_auto = blocked.is_none();
+        ui.add_enabled_ui(allow_auto, |ui| {
+            group(ui, "Automatic", |ui| {
+                srow(ui, "Check for updates", "At start and every 6 hours.", |ui| {
+                    style::toggle(ui, &mut st.update_check, "");
                 });
-            }
+                style::divider(ui);
+                srow(ui, "Download in the background", "So an update installs with one click.", |ui| {
+                    ui.add_enabled_ui(allow_auto && can, |ui| style::toggle(ui, &mut st.update_download, ""));
+                });
+                style::divider(ui);
+                srow(ui, "Install when TermAI closes", "The next start runs the new version.", |ui| {
+                    let r = ui.add_enabled_ui(allow_auto && self_replace, |ui| style::toggle(ui, &mut st.update_on_quit, "")).inner;
+                    quit_on = allow_auto && r.changed() && st.update_on_quit;
+                });
+                if !st.update_skip.is_empty() {
+                    style::divider(ui);
+                    let v = st.update_skip.split('+').next().unwrap_or("").to_string();
+                    srow(ui, "Skipped", "", |ui| {
+                        ui.label(RichText::new(v).font(style::mono(style::TS_BODY)).color(style::TEXT_SECONDARY));
+                        if btn(Kind::Ghost, "Undo").small().ui(ui).clicked() {
+                            st.update_skip.clear();
+                        }
+                    });
+                }
+            });
         });
         if quit_on {
             self.fetch_for_quit();
         }
-        if let Some(r) = &rel {
+        if let Some(r) = rel.as_ref().filter(|_| allow_auto) {
             let lines = r.note_lines();
             group(ui, &format!("What's new in {}", r.version), |ui| {
                 ui.add_space(style::SP_12);
@@ -2509,17 +2729,18 @@ const PRESETS: &[(&str, &str, &str)] = &[
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+K", "Command palette: hosts, snippets, quick connect, ask AI"),
     ("Ctrl+Space / Ctrl+Shift+I", "Open the AI panel and type (in a session)"),
-    ("Ctrl+Shift+L", "Open the AI panel and type there; again to close it"),
+    ("Ctrl+Shift+L", "Show or hide AI in the timeline"),
     ("Ctrl+`", "Move the keyboard between the terminal and the AI panel"),
     ("Ctrl+Shift+E", "Explain the selection (or the latest output) with AI"),
     ("Ctrl+Shift+T", "New local terminal"),
-    ("Ctrl+Shift+N", "New host"),
+    ("Ctrl+Shift+N", "New thread"),
     ("Ctrl+Shift+S", "Open SFTP for this session"),
     ("Ctrl+C / Ctrl+X / Ctrl+V (SFTP)", "Copy, cut and paste files, between folders or between this computer and the server"),
     ("F2 / F4 / Del / Ctrl+Enter (SFTP)", "Rename, edit, delete, or send the selection to the other side"),
     ("Ctrl+S / Ctrl+F / Ctrl+H / Ctrl+G (editor)", "Save, find, replace, go to a line"),
     ("Ctrl+Shift+W", "Close the session tab"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+    ("Ctrl+F", "Find in terminal output"),
     ("Ctrl+C", "Copy the selection, or interrupt when nothing is selected"),
     ("Ctrl+V", "Paste"),
     ("Ctrl+Shift+C / Ctrl+Shift+V", "Copy / paste (terminal style)"),
@@ -2759,6 +2980,10 @@ fn model_row(ui: &mut egui::Ui, ticked: bool, in_use: bool, locked: bool, name: 
 /// A text field with trailing actions drawn inside its frame (SE-3).
 fn field_with_action(ui: &mut egui::Ui, text: &mut String, hint: &str, password: bool, actions: impl FnOnce(&mut egui::Ui, &str)) {
     let id = ui.scope_id().with("field_with_action");
+    field_with_action_id(ui, id, text, hint, password, actions);
+}
+
+fn field_with_action_id(ui: &mut egui::Ui, id: egui::Id, text: &mut String, hint: &str, password: bool, actions: impl FnOnce(&mut egui::Ui, &str)) {
     let focused = ui.ctx().memory(|m| m.has_focus(id));
     egui::Frame::new()
         .fill(style::bg_input())
@@ -2770,6 +2995,9 @@ fn field_with_action(ui: &mut egui::Ui, text: &mut String, hint: &str, password:
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = style::SP_4;
                 ui.add(egui::TextEdit::singleline(text).id(id).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0))).password(password).hint_text(RichText::new(hint).color(style::TEXT_TERTIARY)).desired_width(FIELD_W - 90.0).margin(vec2(10.0, 7.0)).min_size(vec2(0.0, style::H_CONTROL + 2.0)).align(egui::Align2::LEFT_CENTER));
+                if password {
+                    clear_secret_undoer(ui.ctx(), id);
+                }
                 let t = text.clone();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| actions(ui, &t));
             });
@@ -3569,58 +3797,437 @@ fn generate_key(alg: &str) -> anyhow::Result<SshKey> {
     })
 }
 
-/// Reads Host blocks from ~/.ssh/config (HostName, User, Port, ProxyJump by name).
-fn import_ssh_config(v: &mut vault::Vault) -> usize {
-    let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else { return 0 };
-    let Ok(text) = std::fs::read_to_string(home.join(".ssh").join("config")) else { return 0 };
-    let mut added = 0;
-    let mut cur: Option<Host> = None;
-    let mut push = |h: Option<Host>, v: &mut vault::Vault| {
-        if let Some(mut h) = h {
-            if h.address.is_empty() {
-                h.address = h.label.clone();
+/// Builds the POSIX shell command to append a public key to `~/.ssh/authorized_keys`,
+/// rejecting embedded line breaks / NUL bytes and safely single-quote escaping `'`.
+fn install_pubkey_command(public_key: &str) -> Option<String> {
+    let trimmed = public_key.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    let escaped = trimmed.replace('\'', "'\\''");
+    Some(format!(
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\\n' '{escaped}' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    ))
+}
+
+const MAX_SSH_INCLUDE_DEPTH: usize = 4;
+const MAX_SSH_INCLUDE_FILES: usize = 64;
+const MAX_SSH_KEY_BYTES: u64 = 256 * 1024;
+
+#[derive(Default)]
+struct SshEntry {
+    hostname: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    proxy_jump: Option<String>,
+    identity_files: Vec<String>,
+}
+
+impl SshEntry {
+    fn apply_directive(&mut self, key: &str, val: &str) {
+        let clean = val.trim().trim_matches('"');
+        if clean.is_empty() {
+            return;
+        }
+        match key {
+            "hostname" => {
+                self.hostname.get_or_insert_with(|| clean.to_string());
             }
-            if !h.label.contains('*') && !v.hosts.iter().any(|x| x.label == h.label) {
-                v.hosts.push(h);
-                added += 1;
+            "user" => {
+                self.user.get_or_insert_with(|| clean.to_string());
+            }
+            "port" => {
+                if self.port.is_none() {
+                    self.port = clean.parse::<u16>().ok().filter(|&p| p > 0);
+                }
+            }
+            "proxyjump" => {
+                if self.proxy_jump.is_none() {
+                    self.proxy_jump = Some(if clean.eq_ignore_ascii_case("none") { String::new() } else { clean.to_string() });
+                }
+            }
+            "identityfile" => {
+                if !self.identity_files.iter().any(|x| x == clean) {
+                    self.identity_files.push(clean.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct SshConfigAcc {
+    order: Vec<String>,
+    entries: HashMap<String, SshEntry>,
+    defaults: SshEntry,
+    active_default: bool,
+    active_aliases: Vec<String>,
+}
+
+impl SshConfigAcc {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            entries: HashMap::new(),
+            defaults: SshEntry::default(),
+            active_default: true,
+            active_aliases: Vec::new(),
+        }
+    }
+}
+
+/// Splits whitespace-separated OpenSSH tokens, preserving quoted segments.
+fn split_ssh_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Expands `~/` (against `home_dir`) and relative paths (against `ssh_dir`).
+fn expand_ssh_path(raw: &str, ssh_dir: &std::path::Path, home_dir: &std::path::Path) -> std::path::PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        home_dir.join(rest)
+    } else if trimmed == "~" {
+        home_dir.to_path_buf()
+    } else {
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            ssh_dir.join(p)
+        }
+    }
+}
+
+/// Simple glob matcher supporting `*` and `?`.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Expands an OpenSSH `Include` pattern into sorted matching files.
+fn expand_include_paths(pattern: &str, ssh_dir: &std::path::Path, home_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let expanded = expand_ssh_path(pattern, ssh_dir, home_dir);
+    let lossy = expanded.to_string_lossy();
+    if !lossy.contains('*') && !lossy.contains('?') {
+        return if expanded.is_file() { vec![expanded] } else { Vec::new() };
+    }
+    let mut paths = vec![PathBuf::new()];
+    for comp in expanded.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_string_lossy();
+                if seg.contains('*') || seg.contains('?') {
+                    let mut next = Vec::new();
+                    for base in &paths {
+                        let Ok(rd) = std::fs::read_dir(base) else { continue };
+                        let mut entries: Vec<PathBuf> = rd
+                            .filter_map(Result::ok)
+                            .filter(|e| glob_match(&seg, &e.file_name().to_string_lossy()))
+                            .map(|e| e.path())
+                            .collect();
+                        entries.sort();
+                        next.extend(entries);
+                    }
+                    paths = next;
+                } else {
+                    for p in &mut paths {
+                        p.push(os);
+                    }
+                }
+            }
+            other => {
+                for p in &mut paths {
+                    p.push(other.as_os_str());
+                }
             }
         }
+    }
+    paths.retain(|p| p.is_file());
+    paths.sort();
+    paths
+}
+
+/// Extracts the jump host alias/address from `ProxyJump` values such as `bastion`,
+/// `user@bastion:2222`, `[::1]:2222`, or `hop1,hop2`.
+fn extract_jump_host_name(raw: &str) -> &str {
+    let hop = raw
+        .split(',')
+        .rev()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .trim();
+    let after_user = hop.rsplit_once('@').map(|(_, h)| h).unwrap_or(hop);
+    if let Some(rest) = after_user.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest)
+    } else if let Some((h, port)) = after_user.rsplit_once(':') {
+        if !h.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            after_user
+        }
+    } else {
+        after_user
+    }
+}
+
+/// Loads a readable OpenSSH private key into `v.keys`, deduplicating against existing keys.
+fn load_or_dedup_identity_key(path: &std::path::Path, v: &mut vault::Vault) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SSH_KEY_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    if !raw.contains("BEGIN ") || !raw.contains("PRIVATE KEY") {
+        return None;
+    }
+    let mut candidate = SshKey {
+        label: path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Imported key".into()),
+        private_key: raw,
+        ..Default::default()
     };
+    describe_key(&mut candidate, None);
+    let raw_trimmed = candidate.private_key.trim();
+    let pub_trimmed = candidate.public_key.trim();
+    if let Some(existing) = v.keys.iter().find(|k| {
+        (!raw_trimmed.is_empty() && k.private_key.trim() == raw_trimmed)
+            || (!pub_trimmed.is_empty() && k.public_key.trim() == pub_trimmed)
+    }) {
+        return Some(existing.id.clone());
+    }
+    let id = candidate.id.clone();
+    v.keys.push(candidate);
+    Some(id)
+}
+
+fn parse_ssh_config_inner(
+    text: &str,
+    ssh_dir: &std::path::Path,
+    home_dir: &std::path::Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    acc: &mut SshConfigAcc,
+) {
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let (k, val) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-            Some((k, v)) => (k.to_lowercase(), v.trim().trim_start_matches('=').trim().to_string()),
+            Some((k, v)) => (k.to_ascii_lowercase(), v.trim().trim_start_matches('=').trim().to_string()),
             None => continue,
         };
         match k.as_str() {
+            "include" => {
+                if depth >= MAX_SSH_INCLUDE_DEPTH {
+                    continue;
+                }
+                let saved_default = acc.active_default;
+                let saved_aliases = acc.active_aliases.clone();
+                for pat in split_ssh_tokens(&val) {
+                    for inc_path in expand_include_paths(&pat, ssh_dir, home_dir) {
+                        if visited.len() >= MAX_SSH_INCLUDE_FILES {
+                            break;
+                        }
+                        let canon = std::fs::canonicalize(&inc_path).unwrap_or_else(|_| inc_path.clone());
+                        if !visited.insert(canon) {
+                            continue;
+                        }
+                        if let Ok(inc_text) = std::fs::read_to_string(&inc_path) {
+                            acc.active_default = saved_default;
+                            acc.active_aliases = saved_aliases.clone();
+                            parse_ssh_config_inner(&inc_text, ssh_dir, home_dir, depth + 1, visited, acc);
+                        }
+                    }
+                }
+                acc.active_default = saved_default;
+                acc.active_aliases = saved_aliases;
+            }
             "host" => {
-                push(cur.take(), v);
-                cur = Some(Host { label: val.split_whitespace().next().unwrap_or("").to_string(), group: "SSH config".into(), ..Default::default() });
-            }
-            "hostname" => {
-                if let Some(h) = cur.as_mut() {
-                    h.address = val;
+                let tokens = split_ssh_tokens(&val);
+                acc.active_default = tokens.iter().any(|t| t == "*");
+                acc.active_aliases.clear();
+                for tok in tokens {
+                    if !tok.is_empty() && !tok.contains('*') && !tok.contains('?') && !tok.starts_with('!') {
+                        acc.entries.entry(tok.clone()).or_insert_with(|| {
+                            acc.order.push(tok.clone());
+                            SshEntry::default()
+                        });
+                        if !acc.active_aliases.contains(&tok) {
+                            acc.active_aliases.push(tok);
+                        }
+                    }
                 }
             }
-            "user" => {
-                if let Some(h) = cur.as_mut() {
-                    h.username = val;
+            "match" => {
+                acc.active_default = false;
+                acc.active_aliases.clear();
+            }
+            _ => {
+                if acc.active_default {
+                    acc.defaults.apply_directive(&k, &val);
+                }
+                for alias in &acc.active_aliases {
+                    if let Some(entry) = acc.entries.get_mut(alias) {
+                        entry.apply_directive(&k, &val);
+                    }
                 }
             }
-            "port" => {
-                if let Some(h) = cur.as_mut() {
-                    h.port = val.parse().unwrap_or(22);
-                }
-            }
-            _ => {}
         }
     }
-    push(cur.take(), v);
+}
+
+/// Parses an OpenSSH config (supporting `Host *` defaults, multi-alias `Host`, `ProxyJump`,
+/// `IdentityFile`, and `Include` with a recursion cap) and adds new hosts into `v`.
+fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path::Path, v: &mut vault::Vault) -> usize {
+    let mut visited = std::collections::HashSet::new();
+    let root_cfg = ssh_dir.join("config");
+    if root_cfg.is_file() {
+        visited.insert(std::fs::canonicalize(&root_cfg).unwrap_or(root_cfg));
+    }
+    let mut acc = SshConfigAcc::new();
+    parse_ssh_config_inner(text, ssh_dir, home_dir, 0, &mut visited, &mut acc);
+
+    let mut added = 0;
+    let mut pending_jumps: Vec<(usize, String)> = Vec::new();
+    for alias in &acc.order {
+        if v.hosts.iter().any(|x| x.label == *alias) {
+            continue;
+        }
+        let entry = &acc.entries[alias];
+        let address = entry
+            .hostname
+            .as_deref()
+            .unwrap_or(alias.as_str())
+            .replace("%h", alias);
+        let username = entry
+            .user
+            .clone()
+            .or_else(|| acc.defaults.user.clone())
+            .unwrap_or_default();
+        let port = entry.port.or(acc.defaults.port).unwrap_or(22);
+        let proxy_jump_raw = match &entry.proxy_jump {
+            Some(j) if j.is_empty() => None,
+            Some(j) => Some(j.clone()),
+            None => acc.defaults.proxy_jump.as_ref().filter(|j| !j.is_empty()).cloned(),
+        };
+
+        let mut key_id = None;
+        let mut first_unloaded: Option<std::path::PathBuf> = None;
+        for id_raw in entry.identity_files.iter().chain(acc.defaults.identity_files.iter()) {
+            let path = expand_ssh_path(id_raw, ssh_dir, home_dir);
+            let loaded = load_or_dedup_identity_key(&path, v).or_else(|| {
+                if path.extension().and_then(|e| e.to_str()) == Some("pub") {
+                    load_or_dedup_identity_key(&path.with_extension(""), v)
+                } else {
+                    None
+                }
+            });
+            if let Some(kid) = loaded {
+                key_id = Some(kid);
+                break;
+            }
+            first_unloaded.get_or_insert(path);
+        }
+        let notes = match (&key_id, first_unloaded) {
+            (None, Some(p)) => format!("IdentityFile: {}", p.display()),
+            _ => String::new(),
+        };
+
+        let idx = v.hosts.len();
+        v.hosts.push(Host {
+            label: alias.clone(),
+            address,
+            port,
+            username,
+            key_id,
+            group: "SSH config".into(),
+            notes,
+            ..Default::default()
+        });
+        if let Some(j) = proxy_jump_raw {
+            pending_jumps.push((idx, j));
+        }
+        added += 1;
+    }
+
+    // Second pass: resolve ProxyJump against both imported and pre-existing hosts.
+    for (idx, raw_jump) in pending_jumps {
+        let target_name = extract_jump_host_name(&raw_jump);
+        if target_name.is_empty() {
+            continue;
+        }
+        let my_id = v.hosts[idx].id.clone();
+        let found_id = v
+            .hosts
+            .iter()
+            .find(|h| h.id != my_id && h.label == target_name)
+            .or_else(|| v.hosts.iter().find(|h| h.id != my_id && h.label.eq_ignore_ascii_case(target_name)))
+            .or_else(|| v.hosts.iter().find(|h| h.id != my_id && h.address == target_name))
+            .map(|h| h.id.clone());
+        if let Some(jid) = found_id {
+            v.hosts[idx].jump_host = Some(jid);
+        }
+    }
+
     if added > 0 && !v.groups.contains(&"SSH config".to_string()) {
         v.groups.push("SSH config".into());
+    }
+    added
+}
+
+/// Reads Host blocks from ~/.ssh/config (HostName, User, Port, ProxyJump, IdentityFile, Include).
+fn import_ssh_config(v: &mut vault::Vault) -> usize {
+    let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else { return 0 };
+    let ssh_dir = home.join(".ssh");
+    let Ok(text) = std::fs::read_to_string(ssh_dir.join("config")) else { return 0 };
+    let added = parse_ssh_config(&text, &ssh_dir, &home, v);
+    if !cfg!(test) {
+        v.unseal_keys();
     }
     added
 }
@@ -3628,6 +4235,254 @@ fn import_ssh_config(v: &mut vault::Vault) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "termai-pages-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn forget_known_host_matches_by_identity_not_index() {
+        let mut kh = vec![
+            vault::KnownHost { host: "new-host".into(), port: 22, algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:new".into() },
+            vault::KnownHost { host: "web-01".into(), port: 22, algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:aaa".into() },
+            vault::KnownHost { host: "web-01".into(), port: 2222, algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:bbb".into() },
+        ];
+        // Even though `new-host` was inserted at index 0 after the modal opened, forgetting
+        // `web-01:22` removes only the exact `(host, port, fingerprint)` match.
+        forget_known_host(&mut kh, "web-01", 22, "SHA256:aaa");
+        assert_eq!(kh.len(), 2);
+        assert_eq!(kh[0].host, "new-host");
+        assert_eq!(kh[1].port, 2222);
+    }
+
+    #[test]
+    fn install_pubkey_command_escapes_quotes_and_rejects_newlines() {
+        let normal = install_pubkey_command("ssh-ed25519 AAAAC3Nza user@host\n").expect("valid key");
+        assert!(normal.contains("'ssh-ed25519 AAAAC3Nza user@host'"));
+
+        let quoted = install_pubkey_command("ssh-ed25519 AAAAC3Nza alice's laptop").expect("quoted comment");
+        assert!(quoted.contains("alice'\\''s laptop"));
+        assert!(!quoted.contains("alice's"));
+
+        assert!(install_pubkey_command("ssh-ed25519 AAAAC3Nza\nrm -rf /").is_none());
+        assert!(install_pubkey_command("ssh-ed25519 AAAAC3Nza\rid").is_none());
+        assert!(install_pubkey_command("ssh-ed25519 AAAAC3Nza\0id").is_none());
+        assert!(install_pubkey_command("   \n  ").is_none());
+    }
+
+    #[test]
+    fn shortcuts_reflect_current_bindings() {
+        assert!(SHORTCUTS.iter().any(|(k, d)| *k == "Ctrl+Shift+N" && *d == "New thread"));
+        assert!(SHORTCUTS.iter().any(|(k, d)| *k == "Ctrl+Shift+L" && *d == "Show or hide AI in the timeline"));
+        assert!(SHORTCUTS.iter().any(|(k, d)| *k == "Ctrl+F" && *d == "Find in terminal output"));
+    }
+
+    #[test]
+    fn secret_undoer_is_cleared_and_forgotten() {
+        let ctx = egui::Context::default();
+        style::apply(&ctx);
+        let id = host_password_field_id();
+        let mut pw = "hunter2".to_string();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))), ..Default::default() };
+        let mut full = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.add(style::field(&mut pw, "Password").id(id).password(true));
+                clear_secret_undoer(ui.ctx(), id);
+            });
+        });
+        full.textures_delta.clear();
+        assert!(egui::TextEdit::load_state(&ctx, id).is_some());
+        forget_secret_field(&ctx, id);
+        assert!(egui::TextEdit::load_state(&ctx, id).is_none());
+    }
+
+    #[test]
+    fn parse_ssh_config_host_defaults_and_multi_alias() {
+        let td = TestDir::new("defaults_multi");
+        let ssh_dir = td.0.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let cfg = r#"
+# Global defaults can appear anywhere (here at the top)
+Host *
+    User ubuntu
+    Port 2222
+
+Host web1 web2 prod-* !web-skip
+    HostName %h.internal.example.com
+
+Host db
+    HostName 10.0.2.20
+    User postgres
+    Port 5432
+"#;
+        let mut v = vault::Vault::default();
+        let n = parse_ssh_config(cfg, &ssh_dir, &td.0, &mut v);
+        assert_eq!(n, 3);
+        assert!(v.groups.contains(&"SSH config".to_string()));
+        assert!(!v.hosts.iter().any(|h| h.label == "*" || h.label.contains('*') || h.label.starts_with('!')));
+
+        let web1 = v.hosts.iter().find(|h| h.label == "web1").unwrap();
+        assert_eq!(web1.address, "web1.internal.example.com");
+        assert_eq!(web1.username, "ubuntu");
+        assert_eq!(web1.port, 2222);
+
+        let web2 = v.hosts.iter().find(|h| h.label == "web2").unwrap();
+        assert_eq!(web2.address, "web2.internal.example.com");
+        assert_eq!(web2.username, "ubuntu");
+        assert_eq!(web2.port, 2222);
+
+        let db = v.hosts.iter().find(|h| h.label == "db").unwrap();
+        assert_eq!(db.address, "10.0.2.20");
+        assert_eq!(db.username, "postgres");
+        assert_eq!(db.port, 5432);
+    }
+
+    #[test]
+    fn parse_ssh_config_proxy_jump_forward_backward_and_none() {
+        let td = TestDir::new("proxyjump");
+        let ssh_dir = td.0.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let cfg = r#"
+Host app
+    HostName 10.0.1.10
+    ProxyJump admin@bastion:2200
+
+Host direct
+    HostName 10.0.1.20
+    ProxyJump none
+
+Host bastion
+    HostName 198.51.100.5
+    User ops
+
+Host *
+    ProxyJump bastion
+"#;
+        let mut v = vault::Vault::default();
+        // Pre-existing host in vault referenced by ProxyJump
+        v.hosts.push(Host { label: "existing-gw".into(), address: "198.51.100.9".into(), ..Default::default() });
+        let n = parse_ssh_config(cfg, &ssh_dir, &td.0, &mut v);
+        assert_eq!(n, 3);
+
+        let bastion = v.hosts.iter().find(|h| h.label == "bastion").unwrap();
+        let app = v.hosts.iter().find(|h| h.label == "app").unwrap();
+        let direct = v.hosts.iter().find(|h| h.label == "direct").unwrap();
+
+        assert_eq!(app.jump_host.as_deref(), Some(bastion.id.as_str()));
+        assert_eq!(direct.jump_host, None, "ProxyJump none overrides Host *");
+        assert_eq!(bastion.jump_host, None, "bastion must never jump to itself");
+    }
+
+    #[test]
+    fn parse_ssh_config_identity_file_loads_dedups_and_notes_missing() {
+        let td = TestDir::new("identity");
+        let ssh_dir = td.0.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let key = generate_key("ed25519").expect("generate ed25519 test key");
+        let key_path = ssh_dir.join("id_deploy");
+        std::fs::write(&key_path, &key.private_key).unwrap();
+
+        let cfg = r#"
+Host *
+    IdentityFile ~/.ssh/id_deploy
+
+Host alpha beta
+    HostName 10.0.0.1
+
+Host gamma
+    HostName 10.0.0.2
+    IdentityFile ~/.ssh/does_not_exist
+"#;
+        let mut v = vault::Vault::default();
+        let n = parse_ssh_config(cfg, &ssh_dir, &td.0, &mut v);
+        assert_eq!(n, 3);
+        assert_eq!(v.keys.len(), 1, "shared IdentityFile must be deduplicated");
+
+        let alpha = v.hosts.iter().find(|h| h.label == "alpha").unwrap();
+        let beta = v.hosts.iter().find(|h| h.label == "beta").unwrap();
+        let gamma = v.hosts.iter().find(|h| h.label == "gamma").unwrap();
+        assert_eq!(alpha.key_id, Some(v.keys[0].id.clone()));
+        assert_eq!(beta.key_id, alpha.key_id);
+        // gamma falls back to Host *'s readable IdentityFile when its first one doesn't exist
+        assert_eq!(gamma.key_id, alpha.key_id);
+
+        // A host with ONLY a missing IdentityFile leaves key_id None and records a clean note.
+        let cfg2 = r#"
+Host lonely
+    HostName 10.0.0.9
+    IdentityFile ~/.ssh/missing_only_key
+"#;
+        let n2 = parse_ssh_config(cfg2, &ssh_dir, &td.0, &mut v);
+        assert_eq!(n2, 1);
+        let lonely = v.hosts.iter().find(|h| h.label == "lonely").unwrap();
+        assert_eq!(lonely.key_id, None);
+        assert!(lonely.notes.contains("missing_only_key"), "notes: {}", lonely.notes);
+        assert_eq!(v.keys.len(), 1);
+    }
+
+    #[test]
+    fn parse_ssh_config_include_globs_and_cycle_guard() {
+        let td = TestDir::new("include");
+        let ssh_dir = td.0.join(".ssh");
+        let conf_d = ssh_dir.join("conf.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+
+        std::fs::write(
+            conf_d.join("01-prod.conf"),
+            "Host prod-a\n    HostName 10.1.0.1\nInclude conf.d/02-cycle.conf\n",
+        )
+        .unwrap();
+        std::fs::write(
+            conf_d.join("02-cycle.conf"),
+            "Include conf.d/01-prod.conf\nHost prod-b\n    HostName 10.1.0.2\n",
+        )
+        .unwrap();
+        // Deeper than MAX_SSH_INCLUDE_DEPTH (4): d1 -> d2 -> d3 -> d4 -> d5
+        for i in 1..=5 {
+            let next = if i < 5 { format!("Include deep{}.conf\n", i + 1) } else { String::new() };
+            std::fs::write(
+                ssh_dir.join(format!("deep{i}.conf")),
+                format!("{next}Host depth-{i}\n    HostName 10.2.0.{i}\n"),
+            )
+            .unwrap();
+        }
+
+        let cfg = r#"
+Include conf.d/*.conf
+Include deep1.conf
+
+Host *
+    User deploy
+"#;
+        let mut v = vault::Vault::default();
+        let n = parse_ssh_config(cfg, &ssh_dir, &td.0, &mut v);
+        assert!(n >= 5);
+        let prod_a = v.hosts.iter().find(|h| h.label == "prod-a").expect("prod-a from glob include");
+        let prod_b = v.hosts.iter().find(|h| h.label == "prod-b").expect("prod-b from nested include");
+        assert_eq!(prod_a.username, "deploy", "Host * at bottom applies to included hosts too");
+        assert_eq!(prod_b.username, "deploy");
+        assert!(v.hosts.iter().any(|h| h.label == "depth-4"), "depth 4 is within cap");
+        assert!(!v.hosts.iter().any(|h| h.label == "depth-5"), "depth 5 exceeds recursion cap");
+    }
 
     /// One frame of a card with hover actions ("Connect" and "•••" with a menu); returns
     /// (the ••• button's rect, the first menu item's rect if the menu showed, clicked items).

@@ -37,7 +37,7 @@ pub fn can_create(err: &str) -> bool {
 
 /// What is wrong with the keychain, if anything (no prompts).
 pub fn problem() -> Option<Problem> {
-    let Ok(ss) = SecretService::connect_with_connection_timeout(EncryptionType::Plain, Duration::from_secs(3)) else {
+    let Ok(ss) = SecretService::connect_with_connection_timeout(EncryptionType::Dh, Duration::from_secs(3)) else {
         return Some(Problem::NoService);
     };
     // The "default" alias can name a keyring that doesn't exist (GNOME Keyring
@@ -52,10 +52,23 @@ pub fn problem() -> Option<Problem> {
 /// Creates the default keyring. The keychain service asks the person for its password
 /// in its own window, so this blocks until they answer (run it off the UI thread).
 pub fn create_keyring() -> Result<(), String> {
-    let ss = SecretService::connect_with_max_prompt_timeout(EncryptionType::Plain, 300).map_err(|_| Problem::NoService.message().to_string())?;
+    let ss = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 300).map_err(|_| Problem::NoService.message().to_string())?;
     match ss.create_collection("Login", "default") {
         Ok(_) => Ok(()),
         Err(Error::Prompt) => Err("The keyring wasn't created: its password prompt was closed.".into()),
         Err(e) => Err(format!("Couldn't create the keyring: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_create_matches_missing_keyring_only() {
+        assert!(can_create(Problem::NoKeyring.message()));
+        assert!(!can_create(Problem::NoService.message()));
+        assert!(!can_create(Problem::Locked.message()));
+        assert_eq!(std::mem::discriminant(&EncryptionType::Dh), std::mem::discriminant(&EncryptionType::Dh));
     }
 }

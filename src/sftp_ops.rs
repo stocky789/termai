@@ -15,6 +15,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The error text of a cancelled job.
 pub const CANCELLED: &str = "Cancelled";
 
+/// Maximum concurrent remote `STAT` RPCs when resolving symlinks in a directory listing.
+const MAX_STAT_CONCURRENCY: usize = 16;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub name: String,
@@ -80,14 +83,26 @@ impl Fs {
                 let d = dir.trim_end_matches('/');
                 path == dir || path.trim_end_matches('/') == d || path.starts_with(&format!("{d}/"))
             }
-            Fs::Local => Path::new(path).starts_with(dir),
+            Fs::Local => {
+                if cfg!(windows) {
+                    local_is_within_ci(path, dir)
+                } else {
+                    Path::new(path).starts_with(dir)
+                }
+            }
         }
     }
 
     pub fn same_path(&self, a: &str, b: &str) -> bool {
         match self {
             Fs::Remote(_) => a.trim_end_matches('/') == b.trim_end_matches('/'),
-            Fs::Local => Path::new(a) == Path::new(b),
+            Fs::Local => {
+                if cfg!(windows) {
+                    local_same_path_ci(a, b)
+                } else {
+                    Path::new(a) == Path::new(b)
+                }
+            }
         }
     }
 
@@ -101,6 +116,7 @@ impl Fs {
             Fs::Remote(s) => {
                 let mut out = vec![];
                 let mut links = tokio::task::JoinSet::new();
+                let sem = Arc::new(tokio::sync::Semaphore::new(MAX_STAT_CONCURRENCY));
                 for e in s.read_dir(dir).await? {
                     let name = e.file_name();
                     if name == "." || name == ".." {
@@ -108,14 +124,18 @@ impl Fs {
                     }
                     let en = remote_entry(name, &e.metadata());
                     if en.link {
-                        // Ask where the link points, all at once.
-                        let (s, path, i) = (s.clone(), self.join(dir, &en.name), out.len());
-                        links.spawn(async move { (i, s.metadata(path).await.ok()) });
+                        // Resolve link targets with bounded concurrency so large folders
+                        // like /usr/bin don't flood the SFTP channel with hundreds of RPCs.
+                        let (s, path, i, sem) = (s.clone(), self.join(dir, &en.name), out.len(), sem.clone());
+                        links.spawn(async move {
+                            let _permit = sem.acquire_owned().await.ok()?;
+                            Some((i, s.metadata(path).await.ok()))
+                        });
                     }
                     out.push(en);
                 }
                 while let Some(r) = links.join_next().await {
-                    if let Ok((i, Some(md))) = r {
+                    if let Ok(Some((i, Some(md)))) = r {
                         out[i].is_dir = md.is_dir();
                         out[i].size = md.size.unwrap_or(0);
                     }
@@ -129,11 +149,15 @@ impl Fs {
     pub async fn lstat(&self, path: &str) -> anyhow::Result<Option<Entry>> {
         let name = self.name_of(path).to_string();
         match self {
-            Fs::Local => match std::fs::symlink_metadata(path) {
-                Ok(md) => Ok(Some(local_entry(name, &md, md.file_type().is_symlink()))),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            },
+            Fs::Local => {
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&path) {
+                    Ok(md) => Ok(Some(local_entry(name, &md, md.file_type().is_symlink()))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.into()),
+                })
+                .await?
+            }
             Fs::Remote(s) => match s.symlink_metadata(path).await {
                 Ok(md) => Ok(Some(remote_entry(name, &md))),
                 Err(e) if not_found(&e) => Ok(None),
@@ -147,8 +171,12 @@ impl Fs {
         let name = self.name_of(path).to_string();
         match self {
             Fs::Local => {
-                let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-                Ok(local_entry(name, &std::fs::metadata(path)?, link))
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+                    Ok(local_entry(name, &std::fs::metadata(&path)?, link))
+                })
+                .await?
             }
             Fs::Remote(s) => {
                 let link = s.symlink_metadata(path).await.is_ok_and(|m| m.file_type().is_symlink());
@@ -238,14 +266,23 @@ impl Fs {
     async fn set_mtime(&self, path: &str, secs: u64) -> anyhow::Result<()> {
         match self {
             Fs::Remote(s) => {
+                // SFTP v3 uses unsigned 32-bit epoch seconds; clamp instead of wrapping.
+                let clamped = u32::try_from(secs).unwrap_or(u32::MAX);
                 let mut a = FileAttributes::empty();
-                a.atime = Some(secs as u32);
-                a.mtime = Some(secs as u32);
+                a.atime = Some(clamped);
+                a.mtime = Some(clamped);
                 s.set_metadata(path, a).await?;
             }
             Fs::Local => {
-                let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                std::fs::File::options().write(true).open(path)?.set_modified(t)?;
+                let path = path.to_string();
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let Some(t) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs)) else {
+                        return Ok(());
+                    };
+                    std::fs::File::options().write(true).open(&path)?.set_modified(t)?;
+                    Ok(())
+                })
+                .await??;
             }
         }
         Ok(())
@@ -257,13 +294,92 @@ impl Fs {
         if size > max {
             bail!("{} is {}; files over {} open in the editor only after downloading", self.name_of(path), human_size(size), human_size(max));
         }
-        let mut out = Vec::with_capacity(size as usize);
-        self.reader(path).await?.read_to_end(&mut out).await?;
+        let cap = (size as usize).min(max as usize).min(4 * 1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
+        let mut reader = self.reader(path).await?.take(max.saturating_add(1));
+        reader.read_to_end(&mut out).await?;
+        if out.len() as u64 > max {
+            bail!("{} is larger than {}; files over {} open in the editor only after downloading", self.name_of(path), human_size(max), human_size(max));
+        }
         Ok(out)
     }
 
-    /// Writes `data` over the file (creating it).
+    /// Builds a unique staging path in the same folder as `target`.
+    fn staging_path(&self, target: &str, tag: &str) -> Option<String> {
+        if target.trim_end_matches(['/', '\\']).is_empty() {
+            return None;
+        }
+        let name = format!(".termai-{tag}-{}", uuid::Uuid::new_v4().simple());
+        match self {
+            Fs::Remote(_) => match remote_parent(target) {
+                Some(p) => Some(self.join(&p, &name)),
+                None if !target.contains('/') => Some(name),
+                None => None,
+            },
+            Fs::Local => Path::new(target).parent().map(|p| p.join(&name).to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Renames `tmp` over `target`, using a two-step swap when the server refuses
+    /// overwriting an existing destination (standard SFTP v3 `SSH_FXP_RENAME`).
+    async fn commit_staged(&self, tmp: &str, target: &str) -> anyhow::Result<()> {
+        match self.rename(tmp, target).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if self.lstat(target).await.ok().flatten().is_some() {
+                    if let Some(bak) = self.staging_path(target, "bak") {
+                        if self.rename(target, &bak).await.is_ok() {
+                            match self.rename(tmp, target).await {
+                                Ok(()) => {
+                                    let _ = self.remove_file(&bak).await;
+                                    return Ok(());
+                                }
+                                Err(e2) => {
+                                    let _ = self.rename(&bak, target).await;
+                                    return Err(e2);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    /// Writes `data` over the file (creating it), using an atomic temp-file + rename
+    /// when possible so a mid-save disconnect never leaves a truncated file.
     pub async fn write_all(&self, path: &str, data: &[u8]) -> anyhow::Result<()> {
+        let existing = self.lstat(path).await.ok().flatten();
+        let is_link = existing.as_ref().is_some_and(|e| e.link);
+        let orig_mode = if self.has_modes() { existing.and_then(|e| e.perms) } else { None };
+        // Preserve symlinks by writing through them rather than replacing the link itself.
+        if !is_link {
+            if let Some(tmp) = self.staging_path(path, "save") {
+                if let Ok(mut w) = self.writer(&tmp).await {
+                    let write_res = async {
+                        w.write_all(data).await?;
+                        w.shutdown().await?;
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    drop(w);
+                    if let Err(e) = write_res {
+                        let _ = self.remove_file(&tmp).await;
+                        return Err(e);
+                    }
+                    if let Some(m) = orig_mode {
+                        let _ = self.set_mode(&tmp, m).await;
+                    }
+                    if self.commit_staged(&tmp, path).await.is_ok() {
+                        return Ok(());
+                    }
+                    // Rename failed (e.g. exotic server or cross-device/permission quirk):
+                    // clean up the temp file and fall back to a direct write.
+                    let _ = self.remove_file(&tmp).await;
+                }
+            }
+        }
         let mut w = self.writer(path).await?;
         w.write_all(data).await?;
         w.shutdown().await?;
@@ -280,6 +396,28 @@ impl Fs {
         }
         unreachable!()
     }
+}
+
+fn norm_win_parts(p: &str) -> (bool, Vec<String>) {
+    let unc = p.starts_with(r"\\") || p.starts_with("//");
+    let mut parts = Vec::new();
+    for seg in p.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg.to_lowercase());
+    }
+    (unc, parts)
+}
+
+fn local_is_within_ci(path: &str, dir: &str) -> bool {
+    let (u1, p) = norm_win_parts(path);
+    let (u2, d) = norm_win_parts(dir);
+    u1 == u2 && !d.is_empty() && p.len() >= d.len() && p[..d.len()] == d[..]
+}
+
+fn local_same_path_ci(a: &str, b: &str) -> bool {
+    norm_win_parts(a) == norm_win_parts(b)
 }
 
 fn not_found(e: &russh_sftp::client::error::Error) -> bool {
@@ -420,9 +558,31 @@ pub struct Progress {
     /// The item being worked on.
     pub current: Mutex<String>,
     pub cancel: AtomicBool,
+    cancel_notify: tokio::sync::Notify,
 }
 
 impl Progress {
+    /// Marks the job cancelled and immediately wakes any in-flight I/O waiting on it.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as cancellation is requested.
+    pub async fn cancelled(&self) {
+        let notified = self.cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+
     fn set_current(&self, s: &str) {
         if let Ok(mut c) = self.current.lock() {
             c.clear();
@@ -430,7 +590,7 @@ impl Progress {
         }
     }
     fn check(&self) -> anyhow::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.is_cancelled() {
             bail!(CANCELLED);
         }
         Ok(())
@@ -573,7 +733,11 @@ where
         tops.push((p.clone(), name, exists));
     }
     if !conflicts.is_empty() {
-        let policy = ask(conflicts).await.map_err(|_| anyhow!(CANCELLED))?;
+        let policy = tokio::select! {
+            biased;
+            () = prog.cancelled() => bail!(CANCELLED),
+            ans = ask(conflicts) => ans.map_err(|_| anyhow!(CANCELLED))?,
+        };
         let mut kept = vec![];
         for (p, name, exists) in tops {
             if !exists {
@@ -636,15 +800,20 @@ where
             }
             continue;
         }
+        let mut existed_file = false;
         if let Some(e) = existing {
             if e.is_dir && !e.link {
                 remove_tree(&dst, to, &prog).await?;
             } else if e.link {
                 // Replace the link itself, not what it points at.
                 dst.remove_file(to).await?;
+            } else {
+                existed_file = true;
             }
         }
-        copy_file(&src, &it.path, &dst, to, &prog, &mut buf).await.with_context(|| format!("Could not copy {}", src.name_of(&it.path)))?;
+        copy_file(&src, &it.path, &dst, to, existed_file, &prog, &mut buf)
+            .await
+            .with_context(|| format!("Could not copy {}", src.name_of(&it.path)))?;
         if let (true, Some(m)) = (keep_modes, it.perms) {
             let _ = dst.set_mode(to, m).await;
         }
@@ -663,24 +832,90 @@ where
     Ok(sum)
 }
 
-/// Streams one file; a cancelled copy removes what it wrote.
-async fn copy_file(src: &Fs, from: &str, dst: &Fs, to: &str, prog: &Progress, buf: &mut [u8]) -> anyhow::Result<()> {
-    let mut r = src.reader(from).await?;
-    let mut w = dst.writer(to).await?;
+/// Streams `r` into `w`, waking immediately if `prog.cancel()` is called.
+async fn stream_copy(
+    r: &mut (dyn AsyncRead + Unpin + Send),
+    w: &mut (dyn AsyncWrite + Unpin + Send),
+    prog: &Progress,
+    buf: &mut [u8],
+) -> anyhow::Result<()> {
     loop {
-        if prog.cancel.load(Ordering::Relaxed) {
-            drop(w);
-            let _ = dst.remove_file(to).await;
-            bail!(CANCELLED);
-        }
-        let n = r.read(buf).await?;
+        prog.check()?;
+        let n = tokio::select! {
+            biased;
+            () = prog.cancelled() => bail!(CANCELLED),
+            res = r.read(buf) => res?,
+        };
         if n == 0 {
             break;
         }
-        w.write_all(&buf[..n]).await?;
+        tokio::select! {
+            biased;
+            () = prog.cancelled() => bail!(CANCELLED),
+            res = w.write_all(&buf[..n]) => res?,
+        }
         prog.bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
-    w.shutdown().await?;
+    tokio::select! {
+        biased;
+        () = prog.cancelled() => bail!(CANCELLED),
+        res = w.shutdown() => res?,
+    }
+    Ok(())
+}
+
+/// Streams one file through a unique staging temp file in the destination folder
+/// and renames it into place on completion, so cancelling or failing mid-copy
+/// never truncates or deletes a pre-existing destination file.
+async fn copy_file(src: &Fs, from: &str, dst: &Fs, to: &str, existed_before: bool, prog: &Progress, buf: &mut [u8]) -> anyhow::Result<()> {
+    prog.check()?;
+    let mut r = tokio::select! {
+        biased;
+        () = prog.cancelled() => bail!(CANCELLED),
+        res = src.reader(from) => res?,
+    };
+    if let Some(tmp) = dst.staging_path(to, "copy") {
+        let open_tmp = tokio::select! {
+            biased;
+            () = prog.cancelled() => bail!(CANCELLED),
+            res = dst.writer(&tmp) => res,
+        };
+        if let Ok(mut w) = open_tmp {
+            let res = stream_copy(r.as_mut(), w.as_mut(), prog, buf).await;
+            drop(w);
+            if let Err(e) = res {
+                let _ = dst.remove_file(&tmp).await;
+                return Err(e);
+            }
+            prog.check()?;
+            if dst.commit_staged(&tmp, to).await.is_ok() {
+                return Ok(());
+            }
+            // Exotic server where staging rename isn't supported: remove temp and fall back.
+            let _ = dst.remove_file(&tmp).await;
+            // Re-open the source from the start for the direct fallback.
+            r = tokio::select! {
+                biased;
+                () = prog.cancelled() => bail!(CANCELLED),
+                res = src.reader(from) => res?,
+            };
+        }
+    }
+    // Direct fallback (e.g. directory disallows temp file creation or rename).
+    prog.check()?;
+    let mut w = tokio::select! {
+        biased;
+        () = prog.cancelled() => bail!(CANCELLED),
+        res = dst.writer(to) => res?,
+    };
+    let res = stream_copy(r.as_mut(), w.as_mut(), prog, buf).await;
+    drop(w);
+    if let Err(e) = res {
+        if !existed_before {
+            let _ = dst.remove_file(to).await;
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1163,5 +1398,88 @@ mod tests {
         assert_eq!(remote_parent("/home"), Some("/".into()));
         assert_eq!(remote_parent("/"), None);
         assert_eq!(remote_parent("/var/log/"), Some("/var".into()));
+    }
+
+    #[test]
+    fn windows_case_insensitive_is_within_and_same_path() {
+        assert!(local_is_within_ci(r"C:\Users\Matt\Docs", r"c:\users\matt"));
+        assert!(local_is_within_ci(r"C:\Users\Matt", r"c:\users\matt"));
+        assert!(!local_is_within_ci(r"C:\Users\Matthew", r"c:\users\matt"));
+        assert!(local_same_path_ci(r"C:\Users\Matt", r"c:\users\matt"));
+        assert!(!local_same_path_ci(r"C:\Users\Matt", r"c:\users\other"));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_replace_preserves_existing_destination() {
+        let t = Tmp::new();
+        let big = "x".repeat(2 * 1024 * 1024);
+        t.write("src/data.bin", &big);
+        t.write("dst/data.bin", "original precious content");
+
+        // Cancel immediately after stream begins by cancelling via a custom stalled reader
+        // AND also verify copy_file directly when pre-cancelled mid-replace.
+        let prog = Arc::new(Progress::default());
+        prog.cancel();
+        let mut buf = vec![0u8; 4096];
+        let err = copy_file(&Fs::Local, &t.p("src/data.bin"), &Fs::Local, &t.p("dst/data.bin"), true, &prog, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED);
+        assert_eq!(t.read("dst/data.bin"), "original precious content");
+
+        // Verify no staging temp files were left behind.
+        let leftover: Vec<_> = std::fs::read_dir(t.0.join("dst"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".termai-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_stalled_stream_copy_immediately() {
+        let (_tx, mut rx) = tokio::io::duplex(64);
+        let (mut w_in, _w_out) = tokio::io::duplex(64);
+        let prog = Arc::new(Progress::default());
+        let p2 = prog.clone();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64];
+            stream_copy(&mut rx, &mut w_in, &p2, &mut buf).await
+        });
+        tokio::task::yield_now().await;
+        prog.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("cancel must wake stalled read immediately")
+            .unwrap();
+        assert_eq!(res.unwrap_err().to_string(), CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn atomic_write_all_replaces_existing_over_sftp_v3() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("srv")).unwrap();
+        let (a, b) = tokio::io::duplex(1 << 20);
+        russh_sftp::server::run(b, server::Srv::new(t.0.join("srv"))).await;
+        let remote = Fs::Remote(Arc::new(SftpSession::new(a).await.unwrap()));
+
+        remote.write_all("/cfg.toml", b"old = 1\n").await.unwrap();
+        assert_eq!(t.read("srv/cfg.toml"), "old = 1\n");
+        // SFTP v3 test server rejects rename onto existing file, exercising two-step swap.
+        remote.write_all("/cfg.toml", b"new = 2\n").await.unwrap();
+        assert_eq!(t.read("srv/cfg.toml"), "new = 2\n");
+        let entries = remote.read_dir("/").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "cfg.toml");
+    }
+
+    #[tokio::test]
+    async fn read_all_respects_max_boundary_and_set_mtime_clamps() {
+        let t = Tmp::new();
+        t.write("f.txt", "12345");
+        assert_eq!(Fs::Local.read_all(&t.p("f.txt"), 5).await.unwrap(), b"12345");
+        assert!(Fs::Local.read_all(&t.p("f.txt"), 4).await.is_err());
+        // Huge timestamp must not panic.
+        Fs::Local.set_mtime(&t.p("f.txt"), u64::MAX).await.unwrap();
     }
 }

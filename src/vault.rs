@@ -14,6 +14,11 @@ static VAULT_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 /// Bound into every sealed private key. A constant: key ids are not stable for legacy entries.
 const SEAL_AAD: &[u8] = b"termai-ssh-key-v1";
 const SEAL_PREFIX: &str = "v1:";
+const SEAL_PREFIX_V2: &str = "enc2:";
+const EXPORT_FORMAT: &str = "termai-vault-encrypted-v1";
+const EXPORT_KDF: &str = "pbkdf2-hmac-sha256";
+const EXPORT_PBKDF2_ITERS: u32 = 600_000;
+const EXPORT_AAD: &[u8] = b"termai-vault-export-v1";
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -94,7 +99,7 @@ impl Host {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SshKey {
     pub id: String,
@@ -109,6 +114,20 @@ pub struct SshKey {
     /// Why the key isn't usable or isn't protected.
     #[serde(skip)]
     pub problem: Option<String>,
+}
+
+impl std::fmt::Debug for SshKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshKey")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("kind", &self.kind)
+            .field("private_key", &"[redacted]")
+            .field("private_key_enc", &if self.private_key_enc.is_empty() { "" } else { "[redacted]" })
+            .field("public_key", &self.public_key)
+            .field("problem", &self.problem)
+            .finish()
+    }
 }
 
 impl Default for SshKey {
@@ -719,6 +738,107 @@ impl Vault {
         serde_json::to_string_pretty(&doc)
     }
 
+    /// Whether `raw` is a passphrase-encrypted vault export made by [`Vault::export_encrypted_json`].
+    pub fn is_encrypted_export(raw: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("format").and_then(|f| f.as_str()).map(|s| s == EXPORT_FORMAT))
+            .unwrap_or(false)
+    }
+
+    /// Exports the vault encrypted with `passphrase` (PBKDF2-HMAC-SHA256, 600,000 iterations
+    /// + AES-256-GCM), so SSH private keys stay protected in transit and on disk.
+    pub fn export_encrypted_json(&self, passphrase: &str) -> anyhow::Result<String> {
+        use ring::rand::SecureRandom;
+        if passphrase.is_empty() {
+            anyhow::bail!("A passphrase is required to encrypt the vault export.");
+        }
+        let mut plain = self.export_json()?;
+        let rng = ring::rand::SystemRandom::new();
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut salt).map_err(|_| anyhow::anyhow!("Couldn't generate encryption salt."))?;
+        rng.fill(&mut nonce_bytes).map_err(|_| anyhow::anyhow!("Couldn't generate encryption nonce."))?;
+
+        let mut derived = [0u8; 32];
+        let iters = std::num::NonZeroU32::new(EXPORT_PBKDF2_ITERS).expect("non-zero iterations");
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, passphrase.as_bytes(), &mut derived);
+        let key_res = seal_key(&derived);
+        zeroize_slice(&mut derived);
+        let key = key_res.map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut data = plain.as_bytes().to_vec();
+        crate::credentials::wipe(&mut plain);
+        if key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce_bytes),
+                ring::aead::Aad::from(EXPORT_AAD),
+                &mut data,
+            )
+            .is_err()
+        {
+            crate::credentials::wipe_bytes(&mut data);
+            anyhow::bail!("Couldn't encrypt the vault export.");
+        }
+
+        let envelope = EncryptedVaultExport {
+            format: EXPORT_FORMAT.into(),
+            kdf: EXPORT_KDF.into(),
+            iterations: EXPORT_PBKDF2_ITERS,
+            salt: data_encoding::BASE64.encode(&salt),
+            nonce: data_encoding::BASE64.encode(&nonce_bytes),
+            ciphertext: data_encoding::BASE64.encode(&data),
+        };
+        Ok(serde_json::to_string_pretty(&envelope)?)
+    }
+
+    /// Imports either a plain JSON vault or a passphrase-encrypted vault export made by
+    /// [`Vault::export_encrypted_json`].
+    pub fn import_json_or_encrypted(raw: &str, passphrase: Option<&str>) -> anyhow::Result<Vault> {
+        let val: serde_json::Value = serde_json::from_str(raw)?;
+        if val.get("format").and_then(|v| v.as_str()) != Some(EXPORT_FORMAT) {
+            let mut v: Vault = serde_json::from_value(val)?;
+            v.migrate();
+            return Ok(v);
+        }
+        let env: EncryptedVaultExport = serde_json::from_value(val)?;
+        if env.kdf != EXPORT_KDF {
+            anyhow::bail!("Unsupported vault encryption method: {}", env.kdf);
+        }
+        if !(100_000..=10_000_000).contains(&env.iterations) {
+            anyhow::bail!("Unsupported PBKDF2 iteration count: {}", env.iterations);
+        }
+        let pass = passphrase
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("This vault export is encrypted; enter its passphrase to import it."))?;
+        let salt = data_encoding::BASE64.decode(env.salt.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad salt)."))?;
+        if salt.len() < 8 {
+            anyhow::bail!("The encrypted vault export is damaged (short salt).");
+        }
+        let nonce_raw = data_encoding::BASE64.decode(env.nonce.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad nonce)."))?;
+        let nonce = ring::aead::Nonce::try_assume_unique_for_key(&nonce_raw).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad nonce length)."))?;
+        let mut ct = data_encoding::BASE64.decode(env.ciphertext.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad ciphertext)."))?;
+        if ct.len() < 16 {
+            anyhow::bail!("The encrypted vault export is damaged.");
+        }
+
+        let mut derived = [0u8; 32];
+        let iters = std::num::NonZeroU32::new(env.iterations).ok_or_else(|| anyhow::anyhow!("Invalid PBKDF2 iterations."))?;
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, pass.as_bytes(), &mut derived);
+        let key_res = seal_key(&derived);
+        zeroize_slice(&mut derived);
+        let key = key_res.map_err(|e| anyhow::anyhow!(e))?;
+
+        let parsed = match key.open_in_place(nonce, ring::aead::Aad::from(EXPORT_AAD), &mut ct) {
+            Ok(plain) => serde_json::from_slice::<Vault>(plain).map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow::anyhow!("Couldn't decrypt the vault export: wrong passphrase or damaged file.")),
+        };
+        crate::credentials::wipe_bytes(&mut ct);
+        let mut v = parsed?;
+        v.migrate();
+        Ok(v)
+    }
+
     /// A small sample vault shown on first start and in screenshots.
     pub fn sample() -> Self {
         let mut v = Vault { groups: vec!["Production".into(), "Staging".into(), "Home lab".into()], ..Default::default() };
@@ -792,24 +912,95 @@ pub fn secret_set(account: &str, value: &str) -> Result<(), String> {
     r.map_err(|e| store_error(&e))
 }
 
-/// Writes a file only its owner can read (0600 on unix), through a temp file.
-pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+#[derive(Serialize, Deserialize)]
+struct EncryptedVaultExport {
+    format: String,
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// Overwrites a byte slice with zeros using volatile writes and a memory fence.
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
-    let tmp = path.with_extension("json.tmp");
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Writes a file only its owner can read (0600 on unix), through a unique temp file in the
+/// same parent directory with `sync_all()` before atomic rename.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
-        // A leftover temp file keeps its old mode, so set it again.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     #[cfg(not(unix))]
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+
+    #[cfg(windows)]
+    let rename_res = {
+        let mut last = Ok(());
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last = Ok(());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    last = Err(e);
+                }
+                Err(e) => {
+                    last = Err(e);
+                    break;
+                }
+            }
+        }
+        last
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -826,15 +1017,25 @@ fn vault_key(create: bool) -> Result<[u8; 32], String> {
     }
     let key = match secret_get(VAULT_KEY_ACCOUNT)? {
         // A damaged value is never overwritten: the keys sealed with it would be lost.
-        Some(s) => {
-            let raw = data_encoding::BASE64.decode(s.trim().as_bytes()).map_err(|_| "The vault key in the system keychain is damaged.".to_string())?;
-            <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "The vault key in the system keychain is damaged.".to_string())?
+        Some(mut s) => {
+            let raw_res = data_encoding::BASE64.decode(s.trim().as_bytes());
+            crate::credentials::wipe(&mut s);
+            let mut raw = raw_res.map_err(|_| "The vault key in the system keychain is damaged.".to_string())?;
+            let key_res = <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "The vault key in the system keychain is damaged.".to_string());
+            crate::credentials::wipe_bytes(&mut raw);
+            key_res?
         }
         None if create => {
             use ring::rand::SecureRandom;
             let mut k = [0u8; 32];
             ring::rand::SystemRandom::new().fill(&mut k).map_err(|_| "Couldn't create a vault key.".to_string())?;
-            secret_set(VAULT_KEY_ACCOUNT, &data_encoding::BASE64.encode(&k))?;
+            let mut b64 = data_encoding::BASE64.encode(&k);
+            let res = secret_set(VAULT_KEY_ACCOUNT, &b64);
+            crate::credentials::wipe(&mut b64);
+            if let Err(e) = res {
+                zeroize_slice(&mut k);
+                return Err(e);
+            }
             k
         }
         None => return Err("The vault key is missing from the system keychain.".into()),
@@ -847,36 +1048,89 @@ fn seal_key(key: &[u8; 32]) -> Result<ring::aead::LessSafeKey, String> {
     ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).map(ring::aead::LessSafeKey::new).map_err(|_| "The vault key can't be used.".to_string())
 }
 
-/// Encrypts a private key for the vault file: `"v1:" + BASE64(nonce[12] || ciphertext+tag)`.
-/// Creates the vault key on first use; fails when the system keychain isn't available.
-pub fn seal(plain: &str) -> Result<String, String> {
+fn seal_with_aad(plain: &str, aad: &[u8], prefix: &str) -> Result<String, String> {
     use ring::rand::SecureRandom;
-    let key = seal_key(&vault_key(true)?)?;
+    let mut raw_key = vault_key(true)?;
+    let key_res = seal_key(&raw_key);
+    zeroize_slice(&mut raw_key);
+    let key = key_res?;
     let mut nonce = [0u8; 12];
     ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| "Couldn't encrypt the key.".to_string())?;
     let mut data = plain.as_bytes().to_vec();
-    key.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(SEAL_AAD), &mut data)
-        .map_err(|_| "Couldn't encrypt the key.".to_string())?;
+    if key
+        .seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad), &mut data)
+        .is_err()
+    {
+        crate::credentials::wipe_bytes(&mut data);
+        return Err("Couldn't encrypt the key.".to_string());
+    }
     let mut out = nonce.to_vec();
     out.extend_from_slice(&data);
-    Ok(format!("{SEAL_PREFIX}{}", data_encoding::BASE64.encode(&out)))
+    Ok(format!("{prefix}{}", data_encoding::BASE64.encode(&out)))
+}
+
+fn open_with_aad(body: &str, aad: &[u8]) -> Result<String, String> {
+    let mut raw = data_encoding::BASE64.decode(body.as_bytes()).map_err(|_| "The encrypted key is damaged.".to_string())?;
+    // A 12-byte nonce and a 16-byte tag at least.
+    if raw.len() < 28 {
+        crate::credentials::wipe_bytes(&mut raw);
+        return Err("The encrypted key is damaged.".into());
+    }
+    let mut raw_key = vault_key(false)?;
+    let key_res = seal_key(&raw_key);
+    zeroize_slice(&mut raw_key);
+    let key = key_res?;
+    let result = {
+        let (nonce, data) = raw.split_at_mut(12);
+        match ring::aead::Nonce::try_assume_unique_for_key(nonce) {
+            Ok(nonce) => match key.open_in_place(nonce, ring::aead::Aad::from(aad), data) {
+                Ok(plain) => std::str::from_utf8(plain).map(str::to_string).map_err(|_| "The decrypted key isn't text.".to_string()),
+                Err(_) => Err("Can't decrypt: the vault key in the system keychain doesn't match.".to_string()),
+            },
+            Err(_) => Err("The encrypted key is damaged.".to_string()),
+        }
+    };
+    crate::credentials::wipe_bytes(&mut raw);
+    result
+}
+
+/// Encrypts a private key for the vault file: `"v1:" + BASE64(nonce[12] || ciphertext+tag)`.
+/// Creates the vault key on first use; fails when the system keychain isn't available.
+pub fn seal(plain: &str) -> Result<String, String> {
+    seal_with_aad(plain, SEAL_AAD, SEAL_PREFIX)
 }
 
 /// Decrypts what `seal` made. Never creates a vault key.
 pub fn open(sealed: &str) -> Result<String, String> {
     let body = sealed.strip_prefix(SEAL_PREFIX).ok_or("The encrypted key has an unknown format.")?;
-    let mut raw = data_encoding::BASE64.decode(body.as_bytes()).map_err(|_| "The encrypted key is damaged.".to_string())?;
-    // A 12-byte nonce and a 16-byte tag at least.
-    if raw.len() < 28 {
-        return Err("The encrypted key is damaged.".into());
+    open_with_aad(body, SEAL_AAD)
+}
+
+/// Encrypts `plain` with domain-separated AAD (`"termai-{domain}-v2"`, prefix `"enc2:"`).
+pub fn seal_for(domain: &str, plain: &str) -> Result<String, String> {
+    let d = domain.trim();
+    if d.is_empty() {
+        return Err("Invalid encryption domain.".into());
     }
-    let key = seal_key(&vault_key(false)?)?;
-    let (nonce, data) = raw.split_at_mut(12);
-    let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| "The encrypted key is damaged.".to_string())?;
-    let plain = key
-        .open_in_place(nonce, ring::aead::Aad::from(SEAL_AAD), data)
-        .map_err(|_| "Can't decrypt: the vault key in the system keychain doesn't match.".to_string())?;
-    String::from_utf8(plain.to_vec()).map_err(|_| "The decrypted key isn't text.".to_string())
+    let aad = format!("termai-{d}-v2");
+    seal_with_aad(plain, aad.as_bytes(), SEAL_PREFIX_V2)
+}
+
+/// Decrypts `ct` sealed with [`seal_for`] for `domain`. Also seamlessly opens legacy
+/// `"v1:"` ciphertexts sealed with [`seal`] for backward compatibility.
+pub fn open_for(domain: &str, ct: &str) -> Result<String, String> {
+    let d = domain.trim();
+    if d.is_empty() {
+        return Err("Invalid encryption domain.".into());
+    }
+    if let Some(body) = ct.strip_prefix(SEAL_PREFIX_V2) {
+        let aad = format!("termai-{d}-v2");
+        open_with_aad(body, aad.as_bytes())
+    } else if ct.starts_with(SEAL_PREFIX) {
+        open(ct)
+    } else {
+        Err("The encrypted key has an unknown format.".into())
+    }
 }
 
 pub fn now_secs() -> u64 {
@@ -1033,5 +1287,76 @@ mod migrate_tests {
         assert_eq!(ai.model_choices(), ["gpt-4o-mini"]);
         ai.tick_model("y", true);
         assert_eq!((ai.openai_model.as_str(), ai.model_choices()), ("y", vec!["y"]));
+    }
+
+    #[test]
+    fn ssh_key_debug_redacts_private_key() {
+        let k = SshKey { label: "prod".into(), private_key: PEM.into(), private_key_enc: "v1:secretblob".into(), ..Default::default() };
+        let dbg = format!("{k:?}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(!dbg.contains("OPENSSH"), "{dbg}");
+        assert!(!dbg.contains("b3BlbnNzaC1rZXk"), "{dbg}");
+        assert!(!dbg.contains("secretblob"), "{dbg}");
+    }
+
+    #[test]
+    fn seal_for_domain_separation_and_legacy_v1_compat() {
+        let ct = seal_for("agent-backup", PEM).unwrap();
+        assert!(ct.starts_with("enc2:"));
+        assert_eq!(open_for("agent-backup", &ct).unwrap(), PEM);
+        // Different domain cannot open enc2 ciphertext.
+        assert!(open_for("ssh-key", &ct).is_err());
+        // Legacy v1: ciphertexts still open through both open() and open_for().
+        let legacy = seal(PEM).unwrap();
+        assert!(legacy.starts_with("v1:"));
+        assert_eq!(open(&legacy).unwrap(), PEM);
+        assert_eq!(open_for("agent-backup", &legacy).unwrap(), PEM);
+    }
+
+    #[test]
+    fn write_private_handles_markdown_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("termai-write-private-{}", uuid::Uuid::new_v4()));
+        let md = dir.join("transcript.md");
+        write_private(&md, b"# hello\n").unwrap();
+        assert_eq!(std::fs::read(&md).unwrap(), b"# hello\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_export_and_import_round_trip() {
+        let mut v = Vault {
+            hosts: vec![Host { label: "web-01".into(), address: "10.0.1.11".into(), ..Default::default() }],
+            keys: vec![SshKey { label: "deploy".into(), private_key: PEM.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        v.unseal_keys();
+
+        // Plain export still imports seamlessly without a passphrase.
+        let plain = v.export_json().unwrap();
+        assert!(!Vault::is_encrypted_export(&plain));
+        let imported_plain = Vault::import_json_or_encrypted(&plain, None).unwrap();
+        assert_eq!(imported_plain.keys[0].private_key, PEM);
+
+        // Encrypted export hides private keys and requires the passphrase to import.
+        let enc = v.export_encrypted_json("correct horse battery staple").unwrap();
+        assert!(Vault::is_encrypted_export(&enc));
+        assert!(!enc.contains("OPENSSH"));
+        assert!(!enc.contains("web-01"));
+        assert!(Vault::import_json_or_encrypted(&enc, None).is_err());
+        assert!(Vault::import_json_or_encrypted(&enc, Some("wrong-passphrase")).is_err());
+        let imported = Vault::import_json_or_encrypted(&enc, Some("correct horse battery staple")).unwrap();
+        assert_eq!(imported.hosts[0].label, "web-01");
+        assert_eq!(imported.keys[0].private_key, PEM);
+        assert!(imported.keys[0].private_key_enc.is_empty());
+    }
+
+    #[test]
+    fn known_host_algorithm_serde_compat() {
+        let legacy: KnownHost = serde_json::from_str(r#"{"host":"web","port":22,"fingerprint":"SHA256:abc"}"#).unwrap();
+        assert_eq!((legacy.host.as_str(), legacy.port, legacy.algorithm.as_str(), legacy.fingerprint.as_str()), ("web", 22, "", "SHA256:abc"));
+        let multi: KnownHost = serde_json::from_str(r#"{"host":"web","port":22,"algorithm":"ssh-ed25519","fingerprint":"SHA256:def"}"#).unwrap();
+        assert_eq!(multi.algorithm, "ssh-ed25519");
     }
 }

@@ -44,15 +44,35 @@ jobs:
       - run: bash ci/version.sh check
 
   clippy:
-    runs-on: ubuntu-latest
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | xargs -0r sudo rm -f && sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $LINUX_DEPS
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy --no-self-update
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # Checks Cargo.lock against the RustSec advisory database (best-effort so newly
+  # published upstream advisories surface in CI without blocking unrelated work).
+  audit:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ github.token }}
 
   test:
     name: test (${{ matrix.os }})
@@ -88,7 +108,7 @@ jobs:
       - name: Package Linux
         if: runner.os == 'Linux'
         run: |
-          cargo install cargo-deb --locked
+          cargo install cargo-deb --version 3.8.0 --locked
           rm -rf target/dist
           bash packaging/linux/package.sh all
           ls -lh target/dist/

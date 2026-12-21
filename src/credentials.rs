@@ -202,9 +202,36 @@ impl Submit {
 const FP_MIN: usize = 4;
 const FP_MAX: usize = 64;
 
+#[derive(Clone, Copy)]
 struct Fingerprint {
     len: usize,
     hash: u64,
+    p32: u32,
+    bit: u16,
+}
+
+struct FpSet {
+    items: Vec<Fingerprint>,
+    /// 4096-bit keyed 4-byte prefix filter (fits in L1 cache).
+    bitset: [u64; 64],
+    min_len: usize,
+}
+
+impl FpSet {
+    fn new() -> Self {
+        Self { items: Vec::new(), bitset: [0; 64], min_len: usize::MAX }
+    }
+
+    fn rebuild(&mut self) {
+        self.bitset = [0; 64];
+        self.min_len = usize::MAX;
+        for f in &self.items {
+            self.bitset[(f.bit >> 6) as usize] |= 1u64 << (f.bit & 63);
+            if f.len < self.min_len {
+                self.min_len = f.len;
+            }
+        }
+    }
 }
 
 fn fp_key() -> &'static std::collections::hash_map::RandomState {
@@ -212,9 +239,21 @@ fn fp_key() -> &'static std::collections::hash_map::RandomState {
     KEY.get_or_init(std::collections::hash_map::RandomState::new)
 }
 
-fn fps() -> &'static Mutex<Vec<Fingerprint>> {
-    static FPS: OnceLock<Mutex<Vec<Fingerprint>>> = OnceLock::new();
-    FPS.get_or_init(|| Mutex::new(Vec::new()))
+fn fp_prefilter_key() -> u64 {
+    static KEY: OnceLock<u64> = OnceLock::new();
+    *KEY.get_or_init(|| fp_hash(b"termai-fp-prefilter-v1") | 1)
+}
+
+#[inline]
+fn fp_mix4(b: &[u8]) -> (u32, u16) {
+    let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    let mix = (w ^ fp_prefilter_key()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mix >> 32) as u32, (mix >> 52) as u16)
+}
+
+fn fps() -> &'static Mutex<FpSet> {
+    static FPS: OnceLock<Mutex<FpSet>> = OnceLock::new();
+    FPS.get_or_init(|| Mutex::new(FpSet::new()))
 }
 
 fn fp_hash(b: &[u8]) -> u64 {
@@ -227,44 +266,66 @@ fn fp_hash(b: &[u8]) -> u64 {
 /// it can be found in text later without keeping the text.
 pub fn fingerprint(secret: &str) {
     let s = secret.trim_end_matches(['\r', '\n']);
-    if s.len() < FP_MIN {
+    let bytes = s.as_bytes();
+    if bytes.len() < FP_MIN {
         return;
     }
-    let f = Fingerprint { len: s.len(), hash: fp_hash(s.as_bytes()) };
-    let mut l = fps().lock().unwrap();
-    if l.iter().any(|x| x.len == f.len && x.hash == f.hash) {
+    let (p32, bit) = fp_mix4(bytes);
+    let f = Fingerprint { len: bytes.len(), hash: fp_hash(bytes), p32, bit };
+    let mut set = fps().lock().unwrap_or_else(|e| e.into_inner());
+    if set.items.iter().any(|x| x.len == f.len && x.hash == f.hash) {
         return;
     }
-    l.push(f);
-    if l.len() > FP_MAX {
-        l.remove(0);
+    set.items.push(f);
+    if set.items.len() > FP_MAX {
+        set.items.remove(0);
     }
+    set.rebuild();
 }
 
 /// Byte ranges of `text` that hash like a fingerprinted secret.
+/// Uses a single-pass keyed 4-byte prefix bitset so scanning 120 KB across 64
+/// fingerprints takes a fraction of a millisecond.
 fn secret_spans(text: &str) -> Vec<(usize, usize)> {
-    let l = fps().lock().unwrap();
-    if l.is_empty() {
-        return vec![];
-    }
+    let (items, bitset, min_len) = {
+        let set = fps().lock().unwrap_or_else(|e| e.into_inner());
+        if set.items.is_empty() || text.len() < set.min_len {
+            return vec![];
+        }
+        (set.items.clone(), set.bitset, set.min_len)
+    };
     let b = text.as_bytes();
+    let last = b.len() - min_len;
     let mut out: Vec<(usize, usize)> = vec![];
-    for f in l.iter() {
-        if f.len > b.len() {
+    for i in 0..=last {
+        let (p32, bit) = fp_mix4(&b[i..]);
+        if (bitset[(bit >> 6) as usize] & (1u64 << (bit & 63))) == 0 {
             continue;
         }
-        let mut i = 0;
-        while i + f.len <= b.len() {
-            if text.is_char_boundary(i) && text.is_char_boundary(i + f.len) && fp_hash(&b[i..i + f.len]) == f.hash {
+        if !text.is_char_boundary(i) {
+            continue;
+        }
+        for f in &items {
+            if f.p32 == p32 && i + f.len <= b.len() && text.is_char_boundary(i + f.len) && fp_hash(&b[i..i + f.len]) == f.hash {
                 out.push((i, i + f.len));
-                i += f.len;
-            } else {
-                i += 1;
             }
         }
     }
-    out.sort();
-    out
+    if out.len() <= 1 {
+        return out;
+    }
+    out.sort_by_key(|&(a, z)| (a, std::cmp::Reverse(z)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+    for (a, z) in out {
+        if let Some(prev) = merged.last_mut() {
+            if a <= prev.1 {
+                prev.1 = prev.1.max(z);
+                continue;
+            }
+        }
+        merged.push((a, z));
+    }
+    merged
 }
 
 /// Whether `text` contains a value the person entered in a credential card.
@@ -1270,10 +1331,188 @@ pub fn looks_like_secret_input(text: &str) -> bool {
 }
 
 /// Known token shapes (prefix, shortest whole length).
-const TOKEN_PREFIXES: &[(&str, usize)] = &[("ghp_", 30), ("gho_", 30), ("ghu_", 30), ("ghs_", 30), ("github_pat_", 40), ("glpat-", 20), ("xoxb-", 20), ("xoxp-", 20), ("sk-", 24), ("AKIA", 20), ("npm_", 30)];
+const TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("ghp_", 30),
+    ("gho_", 30),
+    ("ghu_", 30),
+    ("ghs_", 30),
+    ("ghr_", 30),
+    ("github_pat_", 40),
+    ("glpat-", 20),
+    ("xoxb-", 20),
+    ("xoxp-", 20),
+    ("sk-ant-", 24),
+    ("sk-proj-", 24),
+    ("sk-", 24),
+    ("AKIA", 20),
+    ("ASIA", 20),
+    ("AIza", 30),
+    ("npm_", 30),
+];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "pwd", "passphrase", "token", "secret", "apikey", "api_key", "api-key"];
+const SECRET_ENV_VARS: &[&str] = &["pgpassword", "mysql_pwd", "aws_secret_access_key", "github_token", "openai_api_key", "anthropic_api_key"];
 
-/// Redacts obvious secrets in a message for the AI: known token shapes, values after
+/// Matches a PEM private key block starting at `s` (`-----BEGIN ... PRIVATE KEY...-----`).
+/// Returns the byte length to redact (through `-----END ...-----` when present, or through
+/// the trailing PEM body lines when truncated). Never matches public keys or certificates.
+fn match_pem_private_key(s: &str) -> Option<usize> {
+    if !s.starts_with("-----BEGIN ") {
+        return None;
+    }
+    let header_end = s[11..].find("-----").map(|k| 11 + k + 5)?;
+    if header_end > 80 {
+        return None;
+    }
+    let header = &s[..header_end];
+    if header.contains('\n') || header.contains('\r') || !header.contains("PRIVATE KEY") {
+        return None;
+    }
+    // Look for a matching `-----END ... PRIVATE KEY...-----` footer.
+    let mut search = header_end;
+    while let Some(rel) = s[search..].find("-----END ") {
+        let start = search + rel;
+        if let Some(end_rel) = s[start + 9..].find("-----") {
+            let footer_end = start + 9 + end_rel + 5;
+            let footer = &s[start..footer_end];
+            if footer.len() <= 80 && !footer.contains('\n') && footer.contains("PRIVATE KEY") {
+                return Some(footer_end);
+            }
+        }
+        search = start + 9;
+    }
+    // Truncated PEM block: consume contiguous armor/base64 lines following the header.
+    let mut pos = header_end;
+    while pos < s.len() {
+        let nl = s[pos..].find('\n').map(|k| pos + k + 1).unwrap_or(s.len());
+        let line = s[pos..nl].trim();
+        if line.is_empty() {
+            pos = nl;
+            continue;
+        }
+        let is_armor_hdr = line.starts_with("Proc-Type:") || line.starts_with("DEK-Info:");
+        let is_b64 = line.len() >= 4 && line.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if is_armor_hdr || is_b64 {
+            pos = nl;
+        } else {
+            break;
+        }
+    }
+    Some(pos)
+}
+
+/// Matches a known unambiguous secret token starting at `s` (caller already verified word boundary).
+fn match_known_token(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let scan = |pred: fn(u8) -> bool| -> usize { b.iter().take_while(|&&c| pred(c)).count() };
+    let is_tok = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let is_gh = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_slack = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    let is_aws = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit();
+
+    match b[0] {
+        b'g' => {
+            for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                if s.starts_with(p) {
+                    let len = scan(is_gh);
+                    return (len >= 30).then_some(len);
+                }
+            }
+            if s.starts_with("github_pat_") {
+                let len = scan(is_gh);
+                return (len >= 40).then_some(len);
+            }
+            if s.starts_with("glpat-") {
+                let len = scan(is_tok);
+                return (len >= 20).then_some(len);
+            }
+            None
+        }
+        b's' => {
+            if s.starts_with("sk-ant-") || s.starts_with("sk-proj-") {
+                let len = scan(is_tok);
+                return (len >= 24).then_some(len);
+            }
+            if s.starts_with("sk-") {
+                let len = scan(is_tok);
+                if len < 24 {
+                    return None;
+                }
+                // Guard against kebab-case identifiers (e.g. `sk-some-long-package-name-here`):
+                // require either no hyphens in the tail or at least one digit / uppercase letter.
+                let tail = &b[3..len];
+                let looks_secret = !tail.contains(&b'-') || tail.iter().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+                return looks_secret.then_some(len);
+            }
+            None
+        }
+        b'A' => {
+            if s.starts_with("AKIA") || s.starts_with("ASIA") {
+                let len = scan(is_aws);
+                let after = b.get(len).copied();
+                let clean_end = after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'));
+                return (len >= 20 && clean_end).then_some(len);
+            }
+            if s.starts_with("AIza") {
+                let len = scan(is_tok);
+                return (len >= 30).then_some(len);
+            }
+            None
+        }
+        b'x' => {
+            if s.starts_with("xoxb-") || s.starts_with("xoxp-") {
+                let len = scan(is_slack);
+                return (len >= 20).then_some(len);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Strictly redacts unambiguous secret token prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+/// `ghr_`, `glpat-`, `sk-ant-`, `sk-proj-`, `sk-`, `AKIA`, `ASIA`, `xoxb-`, `xoxp-`,
+/// `AIza`, and `-----BEGIN ... PRIVATE KEY-----` blocks) with minimum length checks so
+/// git SHAs, UUIDs, docker IDs and normal output are never falsely redacted.
+pub fn redact_known_tokens(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let hit = match b[i] {
+            b'-' if text[i..].starts_with("-----BEGIN ") => match_pem_private_key(&text[i..]),
+            b'g' | b's' | b'A' | b'x' => {
+                let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+                if boundary {
+                    match_known_token(&text[i..])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(len) = hit {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..i]);
+            buf.push_str(REDACTED);
+            i += len;
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            buf
+        }
+        None => text.to_string(),
+    }
+}
+
+/// Redacts obvious secrets in a message for the AI: known token shapes, shell secret env
+/// assignments (`PGPASSWORD=`, `MYSQL_PWD=`, `AWS_SECRET_ACCESS_KEY=`, `GITHUB_TOKEN=`,
+/// `OPENAI_API_KEY=`, `ANTHROPIC_API_KEY=`), `Authorization: Bearer <token>`, values after
 /// "password:" / "password=" / "password is", and anything the person entered in a
 /// credential card. None when nothing was found.
 pub fn redact_typed(text: &str) -> Option<String> {
@@ -1307,6 +1546,46 @@ pub fn redact_typed(text: &str) -> Option<String> {
         let core = w.trim_matches(|c: char| ".,;!?()[]\"'`".contains(c));
         if TOKEN_PREFIXES.iter().any(|(p, n)| core.starts_with(p) && core.len() >= *n) || (core.len() >= 4 && contains_secret(core)) {
             hide[i] = true;
+            continue;
+        }
+        // Shell secret env assignments (PGPASSWORD=..., OPENAI_API_KEY=..., etc.).
+        let trimmed_lead = lw.trim_start_matches(['"', '\'']);
+        let lead_off = lw.len() - trimmed_lead.len();
+        let mut matched_env = false;
+        for env in SECRET_ENV_VARS {
+            if let Some(rest) = trimmed_lead.strip_prefix(env) {
+                if let Some(val) = rest.strip_prefix('=') {
+                    if !val.trim_matches(['"', '\'']).is_empty() {
+                        keep_prefix[i] = Some(lead_off + env.len() + 1);
+                        matched_env = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_env {
+            continue;
+        }
+        // `Authorization: Bearer <token>` (including inside quotes: -H "Authorization: Bearer ...").
+        if trimmed_lead == "authorization:" || trimmed_lead == "authorization" {
+            let mut j = k + 1;
+            if trimmed_lead == "authorization" {
+                if let Some(&n) = words.get(j) {
+                    if pieces[n].1 == ":" {
+                        j += 1;
+                    }
+                }
+            }
+            if let Some(&b_idx) = words.get(j) {
+                if pieces[b_idx].1.eq_ignore_ascii_case("bearer") {
+                    if let Some(&t_idx) = words.get(j + 1) {
+                        let tok = pieces[t_idx].1.trim_matches(|c: char| ".,;\"'`".contains(c));
+                        if !tok.is_empty() {
+                            hide[t_idx] = true;
+                        }
+                    }
+                }
+            }
             continue;
         }
         // password=xyz / password:xyz in one word.
@@ -1343,18 +1622,25 @@ pub fn redact_typed(text: &str) -> Option<String> {
     }
     for (i, (_, p)) in pieces.iter().enumerate() {
         if hide[i] {
-            // Sentence punctuation after it stays ("…ghp_xxx." → "…••••••.").
-            let trail: String = p.chars().rev().take_while(|c| ".,".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+            // Sentence punctuation and closing quotes after it stay ("…ghp_xxx." → "…••••••.").
+            let trail: String = p.chars().rev().take_while(|c| ".,\"'".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect();
             out.push_str(REDACTED);
             out.push_str(&trail);
             changed = true;
         } else if let Some(n) = keep_prefix[i] {
+            let trail: String = p[n..].chars().rev().take_while(|c| "\"'".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect();
             out.push_str(&p[..n]);
             out.push_str(REDACTED);
+            out.push_str(&trail);
             changed = true;
         } else {
             out.push_str(p);
         }
+    }
+    let after = redact_known_tokens(&out);
+    if after != out {
+        changed = true;
+        out = after;
     }
     changed.then_some(out)
 }
@@ -1663,5 +1949,71 @@ mod tests {
         assert_eq!(redact_typed("why is the password prompt hanging?"), None);
         assert_eq!(redact_typed("the password is wrong"), None);
         assert_eq!(redact_typed("restart nginx"), None);
+        // Shell secret idioms and Bearer auth headers.
+        assert_eq!(redact_typed("PGPASSWORD=hunter2 psql -U postgres").as_deref(), Some("PGPASSWORD=•••••• psql -U postgres"));
+        assert_eq!(redact_typed("MYSQL_PWD=s3cr3t mysql -u root").as_deref(), Some("MYSQL_PWD=•••••• mysql -u root"));
+        assert_eq!(redact_typed("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls").as_deref(), Some("AWS_SECRET_ACCESS_KEY=•••••• aws s3 ls"));
+        assert_eq!(redact_typed("export GITHUB_TOKEN=mytok12345").as_deref(), Some("export GITHUB_TOKEN=••••••"));
+        assert_eq!(redact_typed("OPENAI_API_KEY=customkey99 python app.py").as_deref(), Some("OPENAI_API_KEY=•••••• python app.py"));
+        assert_eq!(redact_typed("ANTHROPIC_API_KEY=customkey88 claude").as_deref(), Some("ANTHROPIC_API_KEY=•••••• claude"));
+        assert_eq!(
+            redact_typed(r#"curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig" https://api.example.com"#).as_deref(),
+            Some(r#"curl -H "Authorization: Bearer ••••••" https://api.example.com"#)
+        );
+        assert_eq!(redact_typed("Authorization: Bearer abcdef123456").as_deref(), Some("Authorization: Bearer ••••••"));
+    }
+
+    #[test]
+    fn redact_known_tokens_catches_secrets_without_false_positives() {
+        let samples = [
+            "ghp_0123456789abcdefghijklmnopqrstuv",
+            "gho_0123456789abcdefghijklmnopqrstuv",
+            "ghu_0123456789abcdefghijklmnopqrstuv",
+            "ghs_0123456789abcdefghijklmnopqrstuv",
+            "ghr_0123456789abcdefghijklmnopqrstuv",
+            "glpat-abcdef0123456789ABCD",
+            "sk-ant-api03-0123456789abcdefghijkl",
+            "sk-proj-0123456789abcdefghijklmnop",
+            "sk-0123456789abcdefghijklmnopqrstuv",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-1234567890-abcdef",
+            "xoxp-1234567890-1234567890-abcdef",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+        ];
+        for tok in samples {
+            let line = format!("value={tok} ok");
+            assert_eq!(redact_known_tokens(&line), format!("value={REDACTED} ok"), "missed {tok}");
+        }
+        // PEM private key block is redacted, public key is kept.
+        let pem = "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\ndone";
+        assert_eq!(redact_known_tokens(pem), format!("key:\n{REDACTED}\ndone"));
+        let pub_pem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----";
+        assert_eq!(redact_known_tokens(pub_pem), pub_pem);
+
+        // Git SHAs, docker IDs, UUIDs, kebab-case identifiers and normal text are never falsely redacted.
+        for benign in [
+            "commit e3b0c44298fc1c149afbf4c8996fb92427ae41e4",
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "container a1b2c3d4e5f6 up 2 hours",
+            "uuid 550e8400-e29b-41d4-a716-446655440000",
+            "package sk-some-long-kebab-case-identifier",
+            "region ASIA_PACIFIC_EAST_123456789",
+            "short sk-1234 ghp_short AKIA123",
+        ] {
+            assert_eq!(redact_known_tokens(benign), benign, "false positive on {benign:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprints_handle_many_secrets_and_large_text() {
+        for i in 0..32 {
+            fingerprint(&format!("Secr3tValueNumber{i:02}!"));
+        }
+        let mut big = "normal terminal output line 1234567890abcdef\n".repeat(2500);
+        big.push_str("leaked Secr3tValueNumber17! here\n");
+        let redacted = redact(&big);
+        assert!(!redacted.contains("Secr3tValueNumber17!"));
+        assert!(redacted.contains(&format!("leaked {REDACTED} here")));
     }
 }

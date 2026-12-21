@@ -5,6 +5,8 @@
 
 pub mod recovery;
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -156,8 +158,250 @@ pub enum Op {
     Add,
 }
 
-/// Line operations turning `a` into `b` (common start and end first, then an LCS
-/// on the middle; a very large middle counts as all removed and all added).
+/// Maximum half-edit-distance searched by linear-space Myers (`D <= 2 * MYERS_MAX_HALF_D`).
+const MYERS_MAX_HALF_D: usize = 4096;
+
+enum MidSplit {
+    /// Forward pass found overlap: `(prev_x, prev_y)` -> 1 edit -> `(x_start, y_start)` -> snake -> `(x, y)`.
+    Fwd { prev_x: usize, prev_y: usize, x_start: usize, y_start: usize, x: usize, y: usize },
+    /// Reverse pass found overlap: `(u, v)` -> snake -> `(x_s, y_s)` -> 1 edit -> `(p_x, p_y)`.
+    Rev { u: usize, v: usize, x_s: usize, y_s: usize, p_x: usize, p_y: usize },
+}
+
+fn find_middle_snake(a: &[u32], b: &[u32], vf: &mut Vec<isize>, vb: &mut Vec<isize>) -> Option<MidSplit> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+    let limit = (a.len() + b.len()).div_ceil(2).min(MYERS_MAX_HALF_D) as isize;
+    let needed = (2 * limit + 3) as usize;
+    if vf.len() < needed {
+        vf.resize(needed, -1);
+    }
+    if vb.len() < needed {
+        vb.resize(needed, -1);
+    }
+    let off = limit + 1;
+    vf[..needed].fill(-1);
+    vb[..needed].fill(-1);
+
+    for d in 0..=limit {
+        // Forward pass
+        let mut k = -d;
+        while k <= d {
+            let (prev_x, prev_y, x_start, y_start) = if d == 0 {
+                (0, 0, 0, 0)
+            } else {
+                let down = if k < d - 1 {
+                    let px = vf[(off + k + 1) as usize];
+                    if px >= 0 {
+                        let py = px - (k + 1);
+                        if py < m { Some((px, py, px, py + 1)) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let right = if k > -(d - 1) {
+                    let px = vf[(off + k - 1) as usize];
+                    if px >= 0 && px < n {
+                        let py = px - (k - 1);
+                        if py <= m { Some((px, py, px + 1, py)) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match (down, right) {
+                    (Some(dn), Some(rt)) => {
+                        if rt.2 >= dn.2 { rt } else { dn }
+                    }
+                    (Some(dn), None) => dn,
+                    (None, Some(rt)) => rt,
+                    (None, None) => {
+                        vf[(off + k) as usize] = -1;
+                        k += 2;
+                        continue;
+                    }
+                }
+            };
+            let mut x = x_start;
+            let mut y = y_start;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[(off + k) as usize] = x;
+            if odd && d > 0 {
+                let rk = delta - k;
+                if (-(d - 1)..=d - 1).contains(&rk) {
+                    let rx = vb[(off + rk) as usize];
+                    if rx >= 0 && x + rx >= n {
+                        return Some(MidSplit::Fwd {
+                            prev_x: prev_x as usize,
+                            prev_y: prev_y as usize,
+                            x_start: x_start as usize,
+                            y_start: y_start as usize,
+                            x: x as usize,
+                            y: y as usize,
+                        });
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        // Reverse pass
+        let mut rk = -d;
+        while rk <= d {
+            let (prev_rx, prev_ry, rx_start, ry_start) = if d == 0 {
+                (0, 0, 0, 0)
+            } else {
+                let up = if rk < d - 1 {
+                    let prx = vb[(off + rk + 1) as usize];
+                    if prx >= 0 {
+                        let pry = prx - (rk + 1);
+                        if pry < m { Some((prx, pry, prx, pry + 1)) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let left = if rk > -(d - 1) {
+                    let prx = vb[(off + rk - 1) as usize];
+                    if prx >= 0 && prx < n {
+                        let pry = prx - (rk - 1);
+                        if pry <= m { Some((prx, pry, prx + 1, pry)) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match (up, left) {
+                    (Some(u), Some(l)) => {
+                        if l.2 >= u.2 { l } else { u }
+                    }
+                    (Some(u), None) => u,
+                    (None, Some(l)) => l,
+                    (None, None) => {
+                        vb[(off + rk) as usize] = -1;
+                        rk += 2;
+                        continue;
+                    }
+                }
+            };
+            let mut rx = rx_start;
+            let mut ry = ry_start;
+            while rx < n && ry < m && a[(n - 1 - rx) as usize] == b[(m - 1 - ry) as usize] {
+                rx += 1;
+                ry += 1;
+            }
+            vb[(off + rk) as usize] = rx;
+            if !odd && d > 0 {
+                let k = delta - rk;
+                if (-d..=d).contains(&k) {
+                    let fx = vf[(off + k) as usize];
+                    if fx >= 0 && fx + rx >= n {
+                        return Some(MidSplit::Rev {
+                            u: (n - rx) as usize,
+                            v: (m - ry) as usize,
+                            x_s: (n - rx_start) as usize,
+                            y_s: (m - ry_start) as usize,
+                            p_x: (n - prev_rx) as usize,
+                            p_y: (m - prev_ry) as usize,
+                        });
+                    }
+                }
+            }
+            rk += 2;
+        }
+    }
+    None
+}
+
+fn myers_rec<'a>(
+    a_id: &[u32],
+    b_id: &[u32],
+    a_str: &[&'a str],
+    b_str: &[&'a str],
+    out: &mut Vec<(Op, &'a str)>,
+    vf: &mut Vec<isize>,
+    vb: &mut Vec<isize>,
+) {
+    let mut pre = 0;
+    while pre < a_id.len() && pre < b_id.len() && a_id[pre] == b_id[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a_id.len() - pre && suf < b_id.len() - pre && a_id[a_id.len() - 1 - suf] == b_id[b_id.len() - 1 - suf] {
+        suf += 1;
+    }
+    out.extend(a_str[..pre].iter().map(|&l| (Op::Same, l)));
+    let a_id = &a_id[pre..a_id.len() - suf];
+    let b_id = &b_id[pre..b_id.len() - suf];
+    let a_end = &a_str[a_str.len() - suf..];
+    let a_str = &a_str[pre..a_str.len() - suf];
+    let b_str = &b_str[pre..b_str.len() - suf];
+
+    if a_id.is_empty() {
+        out.extend(b_str.iter().map(|&l| (Op::Add, l)));
+    } else if b_id.is_empty() {
+        out.extend(a_str.iter().map(|&l| (Op::Del, l)));
+    } else if a_id.len() == 1 {
+        if let Some(pos) = b_id.iter().position(|&x| x == a_id[0]) {
+            out.extend(b_str[..pos].iter().map(|&l| (Op::Add, l)));
+            out.push((Op::Same, a_str[0]));
+            out.extend(b_str[pos + 1..].iter().map(|&l| (Op::Add, l)));
+        } else {
+            out.push((Op::Del, a_str[0]));
+            out.extend(b_str.iter().map(|&l| (Op::Add, l)));
+        }
+    } else if b_id.len() == 1 {
+        if let Some(pos) = a_id.iter().position(|&x| x == b_id[0]) {
+            out.extend(a_str[..pos].iter().map(|&l| (Op::Del, l)));
+            out.push((Op::Same, b_str[0]));
+            out.extend(a_str[pos + 1..].iter().map(|&l| (Op::Del, l)));
+        } else {
+            out.extend(a_str.iter().map(|&l| (Op::Del, l)));
+            out.push((Op::Add, b_str[0]));
+        }
+    } else if let Some(split) = find_middle_snake(a_id, b_id, vf, vb) {
+        match split {
+            MidSplit::Fwd { prev_x, prev_y, x_start, y_start, x, y } => {
+                myers_rec(&a_id[..prev_x], &b_id[..prev_y], &a_str[..prev_x], &b_str[..prev_y], out, vf, vb);
+                if x_start > prev_x {
+                    out.push((Op::Del, a_str[prev_x]));
+                } else if y_start > prev_y {
+                    out.push((Op::Add, b_str[prev_y]));
+                }
+                out.extend(a_str[x_start..x].iter().map(|&l| (Op::Same, l)));
+                myers_rec(&a_id[x..], &b_id[y..], &a_str[x..], &b_str[y..], out, vf, vb);
+            }
+            MidSplit::Rev { u, v, x_s, y_s, p_x, p_y } => {
+                myers_rec(&a_id[..u], &b_id[..v], &a_str[..u], &b_str[..v], out, vf, vb);
+                out.extend(a_str[u..x_s].iter().map(|&l| (Op::Same, l)));
+                if p_x > x_s {
+                    out.push((Op::Del, a_str[x_s]));
+                } else if p_y > y_s {
+                    out.push((Op::Add, b_str[y_s]));
+                }
+                myers_rec(&a_id[p_x..], &b_id[p_y..], &a_str[p_x..], &b_str[p_y..], out, vf, vb);
+            }
+        }
+    } else {
+        out.extend(a_str.iter().map(|&l| (Op::Del, l)));
+        out.extend(b_str.iter().map(|&l| (Op::Add, l)));
+    }
+    out.extend(a_end.iter().map(|&l| (Op::Same, l)));
+}
+
+/// Line operations turning `a` into `b` (common start and end trimmed, then
+/// linear-space Myers diff on interned line IDs so edits near both ends of
+/// large files stay fast and minimal).
 pub fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
     let mut pre = 0;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
@@ -169,36 +413,26 @@ pub fn line_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
     }
     let am = &a[pre..a.len() - suf];
     let bm = &b[pre..b.len() - suf];
-    let mut ops: Vec<(Op, &str)> = a[..pre].iter().map(|l| (Op::Same, *l)).collect();
-    let (n, m) = (am.len(), bm.len());
-    if n * m <= 1_000_000 {
-        // lcs[i][j] = LCS length of am[i..] and bm[j..].
-        let w = m + 1;
-        let mut lcs = vec![0u32; (n + 1) * w];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                lcs[i * w + j] = if am[i] == bm[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < n && j < m {
-            if am[i] == bm[j] {
-                ops.push((Op::Same, am[i]));
-                i += 1;
-                j += 1;
-            } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
-                ops.push((Op::Del, am[i]));
-                i += 1;
-            } else {
-                ops.push((Op::Add, bm[j]));
-                j += 1;
-            }
-        }
-        ops.extend(am[i..].iter().map(|l| (Op::Del, *l)));
-        ops.extend(bm[j..].iter().map(|l| (Op::Add, *l)));
-    } else {
-        ops.extend(am.iter().map(|l| (Op::Del, *l)));
+    let mut ops: Vec<(Op, &str)> = Vec::with_capacity(a.len().max(b.len()) + 16);
+    ops.extend(a[..pre].iter().map(|l| (Op::Same, *l)));
+    if am.is_empty() {
         ops.extend(bm.iter().map(|l| (Op::Add, *l)));
+    } else if bm.is_empty() {
+        ops.extend(am.iter().map(|l| (Op::Del, *l)));
+    } else {
+        let mut intern: HashMap<&str, u32> = HashMap::with_capacity(am.len().max(bm.len()));
+        let mut next_id = 0u32;
+        let mut id_of = |s: &'a str| -> u32 {
+            *intern.entry(s).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            })
+        };
+        let a_ids: Vec<u32> = am.iter().map(|&s| id_of(s)).collect();
+        let b_ids: Vec<u32> = bm.iter().map(|&s| id_of(s)).collect();
+        let (mut vf, mut vb) = (Vec::new(), Vec::new());
+        myers_rec(&a_ids, &b_ids, am, bm, &mut ops, &mut vf, &mut vb);
     }
     ops.extend(a[a.len() - suf..].iter().map(|l| (Op::Same, *l)));
     ops
@@ -310,7 +544,7 @@ fn io_err(e: std::io::Error) -> FileErr {
     }
 }
 
-fn sftp_err(e: russh_sftp::client::error::Error) -> FileErr {
+fn sftp_err(ssh: &SshHandle, e: russh_sftp::client::error::Error) -> FileErr {
     use russh_sftp::client::error::Error as E;
     use russh_sftp::protocol::StatusCode as C;
     match &e {
@@ -320,27 +554,90 @@ fn sftp_err(e: russh_sftp::client::error::Error) -> FileErr {
             _ => FileErr::Other(e.to_string()),
         },
         _ => {
-            forget_sftp();
+            forget_sftp_handle(ssh);
             FileErr::Other(e.to_string())
         }
     }
 }
 
-/// One SFTP session per SSH connection, opened on first use (keyed by the handle's address).
-static SFTP: Mutex<Vec<(usize, std::sync::Weak<crate::session::Connected>, Arc<russh_sftp::client::SftpSession>)>> = Mutex::new(Vec::new());
+fn sftp_io_err(ssh: &SshHandle, e: std::io::Error) -> FileErr {
+    use std::io::ErrorKind as K;
+    if matches!(e.kind(), K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted | K::UnexpectedEof) {
+        forget_sftp_handle(ssh);
+    }
+    io_err(e)
+}
 
-fn forget_sftp() {
+struct SftpSlot {
+    key: usize,
+    sid: Option<u64>,
+    weak: std::sync::Weak<crate::session::Connected>,
+    session: Arc<russh_sftp::client::SftpSession>,
+}
+
+/// One SFTP session per SSH connection, opened on first use (keyed by the handle's address).
+static SFTP: Mutex<Vec<SftpSlot>> = Mutex::new(Vec::new());
+/// Optional mapping from session id to SSH handle address so `forget_sftp_for` can target one server.
+static SESSION_KEYS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+
+/// Drops all cached agent SFTP handles.
+#[allow(dead_code)]
+pub fn forget_sftp() {
     if let Ok(mut l) = SFTP.lock() {
         l.clear();
+    }
+    if let Ok(mut m) = SESSION_KEYS.lock() {
+        m.clear();
+    }
+}
+
+/// Drops the cached agent SFTP handle for one session without disturbing other healthy servers.
+pub fn forget_sftp_for(session_id: u64) {
+    let mut keys = Vec::new();
+    if let Ok(mut m) = SESSION_KEYS.lock() {
+        m.retain(|&(sid, k)| {
+            if sid == session_id {
+                keys.push(k);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if let Ok(mut l) = SFTP.lock() {
+        l.retain(|slot| slot.weak.strong_count() > 0 && slot.sid != Some(session_id) && !keys.contains(&slot.key));
+    }
+}
+
+/// Drops only the cached agent SFTP handle belonging to `ssh`.
+fn forget_sftp_handle(ssh: &SshHandle) {
+    let key = Arc::as_ptr(ssh) as usize;
+    if let Ok(mut l) = SFTP.lock() {
+        l.retain(|slot| slot.weak.strong_count() > 0 && !(slot.key == key && slot.weak.upgrade().is_some_and(|h| Arc::ptr_eq(&h, ssh))));
+    }
+}
+
+fn tag_session(sid: u64, ssh: &SshHandle) {
+    let key = Arc::as_ptr(ssh) as usize;
+    if let Ok(mut m) = SESSION_KEYS.lock() {
+        m.retain(|&(s, _)| s != sid);
+        m.push((sid, key));
+    }
+    if let Ok(mut l) = SFTP.lock() {
+        for slot in l.iter_mut() {
+            if slot.key == key && slot.weak.upgrade().is_some_and(|h| Arc::ptr_eq(&h, ssh)) {
+                slot.sid = Some(sid);
+            }
+        }
     }
 }
 
 async fn sftp(ssh: &SshHandle) -> Result<Arc<russh_sftp::client::SftpSession>, FileErr> {
     let key = Arc::as_ptr(ssh) as usize;
     if let Ok(mut l) = SFTP.lock() {
-        l.retain(|(_, w, _)| w.strong_count() > 0);
-        if let Some((_, _, s)) = l.iter().find(|(k, w, _)| *k == key && w.upgrade().is_some_and(|h| Arc::ptr_eq(&h, ssh))) {
-            return Ok(s.clone());
+        l.retain(|slot| slot.weak.strong_count() > 0);
+        if let Some(slot) = l.iter().find(|slot| slot.key == key && slot.weak.upgrade().is_some_and(|h| Arc::ptr_eq(&h, ssh))) {
+            return Ok(slot.session.clone());
         }
     }
     let open = async {
@@ -349,10 +646,90 @@ async fn sftp(ssh: &SshHandle) -> Result<Arc<russh_sftp::client::SftpSession>, F
         russh_sftp::client::SftpSession::new(ch.into_stream()).await.map_err(|e| e.to_string())
     };
     let s = Arc::new(open.await.map_err(|e| FileErr::Other(format!("could not open SFTP on this connection: {e}")))?);
+    let sid = SESSION_KEYS.lock().ok().and_then(|m| m.iter().find(|&&(_, k)| k == key).map(|&(sid, _)| sid));
     if let Ok(mut l) = SFTP.lock() {
-        l.push((key, Arc::downgrade(ssh), s.clone()));
+        l.push(SftpSlot { key, sid, weak: Arc::downgrade(ssh), session: s.clone() });
     }
     Ok(s)
+}
+
+fn strip_win_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn normalize_local_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return strip_win_verbatim(&c);
+    }
+    // Canonicalize the deepest existing ancestor so symlinks above a missing leaf still resolve.
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(c) = std::fs::canonicalize(parent) {
+            let mut out = strip_win_verbatim(&c);
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    strip_win_verbatim(&out)
+}
+
+fn path_eq_or_within(candidate: &Path, target: &Path, is_dir: bool) -> bool {
+    let mut c_it = candidate.components();
+    for tc in target.components() {
+        let Some(cc) = c_it.next() else {
+            return false;
+        };
+        let eq = if cfg!(windows) {
+            cc.as_os_str().to_string_lossy().to_lowercase() == tc.as_os_str().to_string_lossy().to_lowercase()
+        } else {
+            cc == tc
+        };
+        if !eq {
+            return false;
+        }
+    }
+    is_dir || c_it.next().is_none()
+}
+
+/// Checks whether `path` refers to TermAI's own `vault.json` or `agent-backups/`
+/// directory. Normal user files (including `~/.ssh/config` and `.env`) are NOT blocked.
+fn is_protected_termai_path(path: &str, vault_path: &Path, backups_dir: &Path) -> bool {
+    let cand = normalize_local_path(Path::new(path));
+    let vp = normalize_local_path(vault_path);
+    let bd = normalize_local_path(backups_dir);
+    path_eq_or_within(&cand, &vp, false) || path_eq_or_within(&cand, &bd, true)
+}
+
+fn is_termai_internal_local(path: &str) -> bool {
+    let vp = crate::vault::Vault::path();
+    let prod_backups = vp.with_file_name("agent-backups");
+    let active_backups = recovery::backups_dir();
+    is_protected_termai_path(path, &vp, &prod_backups) || is_protected_termai_path(path, &vp, &active_backups)
 }
 
 /// Makes a relative SSH path absolute (SFTP resolves it against the login's home).
@@ -397,15 +774,22 @@ async fn read_bytes(host: &Host, path: &str) -> Result<Vec<u8>, FileErr> {
             Ok(bytes)
         }
         Host::Ssh(ssh) => {
+            use tokio::io::AsyncReadExt;
             let s = sftp(ssh).await?;
-            let md = s.metadata(path).await.map_err(sftp_err)?;
+            let md = s.metadata(path).await.map_err(|e| sftp_err(ssh, e))?;
             if md.permissions.is_some() && !md.is_regular() {
                 return Err(FileErr::Other("expected a regular file".into()));
             }
             if md.len() > FILE_MAX_BYTES {
                 return Err(FileErr::TooBig(md.len()));
             }
-            s.read(path).await.map_err(sftp_err)
+            let f = s.open(path).await.map_err(|e| sftp_err(ssh, e))?;
+            let mut bytes = Vec::with_capacity((md.len() as usize).min(FILE_MAX_BYTES as usize));
+            f.take(FILE_MAX_BYTES + 1).read_to_end(&mut bytes).await.map_err(|e| sftp_io_err(ssh, e))?;
+            if bytes.len() as u64 > FILE_MAX_BYTES {
+                return Err(FileErr::TooBig(bytes.len() as u64));
+            }
+            Ok(bytes)
         }
     }
 }
@@ -420,7 +804,13 @@ async fn create_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileEr
             use tokio::io::AsyncWriteExt;
             let mut f = tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(io_err)?;
             f.write_all(data).await.map_err(io_err)?;
-            f.flush().await.map_err(io_err)
+            f.flush().await.map_err(io_err)?;
+            if let Err(e) = f.sync_all().await {
+                if e.kind() != std::io::ErrorKind::Unsupported {
+                    return Err(io_err(e));
+                }
+            }
+            Ok(())
         }
         Host::Ssh(ssh) => {
             use russh_sftp::protocol::OpenFlags;
@@ -429,17 +819,17 @@ async fn create_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileEr
             let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
             let mut f = match s.open_with_flags(path, flags).await {
                 Ok(f) => f,
-                Err(e) => match sftp_err(e) {
+                Err(e) => match sftp_err(ssh, e) {
                     FileErr::NotFound => {
                         // Create the missing folders, then try again.
-                        make_folders(&s, path).await?;
-                        s.open_with_flags(path, flags).await.map_err(sftp_err)?
+                        make_folders(ssh, &s, path).await?;
+                        s.open_with_flags(path, flags).await.map_err(|e| sftp_err(ssh, e))?
                     }
                     other => return Err(other),
                 },
             };
-            f.write_all(data).await.map_err(io_err)?;
-            f.close().await.map_err(io_err)
+            f.write_all(data).await.map_err(|e| sftp_io_err(ssh, e))?;
+            f.close().await.map_err(|e| sftp_io_err(ssh, e))
         }
     }
 }
@@ -489,6 +879,9 @@ pub fn fail(sid: u64, call_id: &str, why: &str) {
 
 /// Runs a file tool in the background; the result is picked up with take_done.
 pub fn start(sid: u64, call: ToolCall, host: Host, path: String, ctx: egui::Context) {
+    if let Host::Ssh(ssh) = &host {
+        tag_session(sid, ssh);
+    }
     crate::session::runtime().spawn(async move {
         let t = Instant::now();
         let (ok, result, output) = run(&call, &host, &path).await;
@@ -509,7 +902,7 @@ pub async fn write_text(host: &Host, path: &str, content: &str) -> Result<(), St
     let data = content.as_bytes();
     match read_bytes(host, &path).await {
         Ok(old) if old == data => Ok(()),
-        Ok(old) => recovery::replace(host, &path, &old, data, "Overwrite").await,
+        Ok(old) => recovery::replace(host, &path, &old, data, "Overwrite").await.map(|_| ()),
         Err(FileErr::NotFound) => create_bytes(host, &path, data).await.map_err(|e| describe(e, &path, host, true)),
         Err(e) => Err(format!("Cannot back up {path} ({e:?}). Write cancelled.")),
     }
@@ -525,18 +918,23 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
     let path = absolute(host, path).await;
     let path = path.as_str();
     match call.name.as_str() {
-        "read_file" => match read_bytes(host, path).await {
-            Ok(b) if looks_binary(&b) => (false, format!("{path} looks like a binary file ({} bytes); it was not shown.", b.len()), String::new()),
-            Ok(b) => {
-                let text = String::from_utf8_lossy(&b);
-                let offset = call.num("offset").map(|n| n.max(1.0) as usize).unwrap_or(1);
-                let limit = call.num("limit").map(|n| n.max(1.0) as usize);
-                let body = numbered(&text, offset, limit);
-                let total = text.lines().count();
-                (true, format!("{path} ({total} lines)\n{body}"), body)
+        "read_file" => {
+            if matches!(host, Host::Local) && is_termai_internal_local(path) {
+                return (false, format!("Access to TermAI's internal data ({path}) is blocked."), String::new());
             }
-            Err(e) => (false, describe(e, path, host, false), String::new()),
-        },
+            match read_bytes(host, path).await {
+                Ok(b) if looks_binary(&b) => (false, format!("{path} looks like a binary file ({} bytes); it was not shown.", b.len()), String::new()),
+                Ok(b) => {
+                    let text = String::from_utf8_lossy(&b);
+                    let offset = call.num("offset").map(|n| n.max(1.0) as usize).unwrap_or(1);
+                    let limit = call.num("limit").map(|n| n.max(1.0) as usize);
+                    let body = numbered(&text, offset, limit);
+                    let total = text.lines().count();
+                    (true, format!("{path} ({total} lines)\n{body}"), body)
+                }
+                Err(e) => (false, describe(e, path, host, false), String::new()),
+            }
+        }
         "edit_file" => {
             let old_text = call.str("old_text");
             let new_text = call.str("new_text");
@@ -554,12 +952,17 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
             if updated == content {
                 return (true, format!("{path} already had that text; nothing changed."), String::new());
             }
-            if let Err(e) = recovery::replace(host, path, content.as_bytes(), updated.as_bytes(), "Edit").await {
-                return (false, e, String::new());
-            }
+            let warn = match recovery::replace(host, path, content.as_bytes(), updated.as_bytes(), "Edit").await {
+                Ok(w) => w,
+                Err(e) => return (false, e, String::new()),
+            };
             let diff = unified_diff(&content, &updated, DIFF_CONTEXT);
             let (add, del) = diff_stat(&diff);
-            (true, format!("Edited {path} at line {line} (+{add} −{del} lines)."), diff)
+            let mut msg = format!("Edited {path} at line {line} (+{add} −{del} lines).");
+            if let Some(w) = warn {
+                msg.push_str(&format!(" Warning: {w}"));
+            }
+            (true, msg, diff)
         }
         "write_file" => {
             if call.args["content"].is_null() {
@@ -573,12 +976,14 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
             };
             let text = old.as_deref().map(String::from_utf8_lossy);
             let content = match_line_endings(text.as_deref(), &content);
+            let mut warn = None;
             if let Some(bytes) = &old {
                 if bytes == content.as_bytes() {
                     return (true, format!("{path} already had that content."), String::new());
                 }
-                if let Err(e) = recovery::replace(host, path, bytes, content.as_bytes(), "Overwrite").await {
-                    return (false, e, String::new());
+                match recovery::replace(host, path, bytes, content.as_bytes(), "Overwrite").await {
+                    Ok(w) => warn = w,
+                    Err(e) => return (false, e, String::new()),
                 }
             } else if let Err(e) = create_bytes(host, path, content.as_bytes()).await {
                 return (false, describe(e, path, host, true), String::new());
@@ -586,7 +991,11 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
             let diff = unified_diff(text.as_deref().unwrap_or(""), &content, DIFF_CONTEXT);
             let lines = content.lines().count();
             let what = if old.is_some() { "Replaced" } else { "Created" };
-            (true, format!("{what} {path} ({lines} lines, {} bytes).", content.len()), diff)
+            let mut msg = format!("{what} {path} ({lines} lines, {} bytes).", content.len());
+            if let Some(w) = warn {
+                msg.push_str(&format!(" Warning: {w}"));
+            }
+            (true, msg, diff)
         }
         other => (false, format!("{other} is not a file tool."), String::new()),
     }
@@ -601,8 +1010,15 @@ fn file_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// (is a folder, size, Unix mode) of `path`, None when nothing is there.
-async fn stat(host: &Host, path: &str) -> Result<Option<(bool, u64, Option<u32>)>, FileErr> {
+struct StatInfo {
+    is_dir: bool,
+    is_file: bool,
+    size: u64,
+    mode: Option<u32>,
+}
+
+/// Metadata of `path`, None when nothing is there.
+async fn stat(host: &Host, path: &str) -> Result<Option<StatInfo>, FileErr> {
     match host {
         Host::Local => match tokio::fs::metadata(path).await {
             Ok(md) => {
@@ -610,7 +1026,7 @@ async fn stat(host: &Host, path: &str) -> Result<Option<(bool, u64, Option<u32>)
                 let mode = Some(std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777);
                 #[cfg(not(unix))]
                 let mode = None;
-                Ok(Some((md.is_dir(), md.len(), mode)))
+                Ok(Some(StatInfo { is_dir: md.is_dir(), is_file: md.is_file(), size: md.len(), mode }))
             }
             Err(e) => match io_err(e) {
                 FileErr::NotFound => Ok(None),
@@ -620,8 +1036,12 @@ async fn stat(host: &Host, path: &str) -> Result<Option<(bool, u64, Option<u32>)
         Host::Ssh(ssh) => {
             let s = sftp(ssh).await?;
             match s.metadata(path).await {
-                Ok(md) => Ok(Some((md.is_dir(), md.len(), md.permissions.map(|p| p & 0o7777)))),
-                Err(e) => match sftp_err(e) {
+                Ok(md) => {
+                    let is_dir = md.is_dir();
+                    let is_file = !is_dir && (md.permissions.is_none() || md.is_regular());
+                    Ok(Some(StatInfo { is_dir, is_file, size: md.len(), mode: md.permissions.map(|p| p & 0o7777) }))
+                }
+                Err(e) => match sftp_err(ssh, e) {
                     FileErr::NotFound => Ok(None),
                     other => Err(other),
                 },
@@ -630,36 +1050,101 @@ async fn stat(host: &Host, path: &str) -> Result<Option<(bool, u64, Option<u32>)
     }
 }
 
+async fn apply_mode(dst: &Host, to: &str, mode: u32) {
+    match dst {
+        Host::Ssh(ssh) => {
+            if let Ok(s) = sftp(ssh).await {
+                let mut a = russh_sftp::protocol::FileAttributes::empty();
+                a.permissions = Some(mode);
+                let _ = s.set_metadata(to, a).await;
+            }
+        }
+        Host::Local => {
+            #[cfg(unix)]
+            let _ = tokio::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(mode)).await;
+            #[cfg(not(unix))]
+            let _ = (to, mode);
+        }
+    }
+}
+
 /// Copies one file from `from` on `src` to `to` on `dst` (either may be this computer
 /// or an SSH host), streamed through TermAI. A `to` that is a folder (or ends with a
-/// slash) takes the file under its own name; missing folders are made; the Unix mode
-/// is kept where both sides have one. Returns (bytes, where it was written).
+/// slash) takes the file under its own name; missing folders are made; overwrites
+/// within the recovery limit are serialized and backed up through `recovery::replace`;
+/// the Unix mode is kept where both sides have one. Returns (bytes, where it was written).
 pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, String), String> {
-    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     if from.trim().is_empty() || to.trim().is_empty() {
         return Err("Both paths are needed.".into());
     }
     let from = absolute(src, from).await;
     let mut to = absolute(dst, to).await;
+    if matches!(src, Host::Local) && is_termai_internal_local(&from) {
+        return Err(format!("Access to TermAI's internal data ({from}) is blocked."));
+    }
     let (size, mode) = match stat(src, &from).await {
-        Ok(Some((true, _, _))) => return Err(format!("{from} is a folder. Pack it first (tar czf) and copy the archive.")),
-        Ok(Some((false, n, _))) if n > COPY_MAX_BYTES => return Err(format!("{from} is {:.1} GB, too big to copy through TermAI. Use scp or rsync between the hosts.", n as f64 / 1_073_741_824.0)),
-        Ok(Some((false, n, mode))) => (n, mode),
+        Ok(Some(info)) if info.is_dir => return Err(format!("{from} is a folder. Pack it first (tar czf) and copy the archive.")),
+        Ok(Some(info)) if !info.is_file => return Err(format!("{from} is not a regular file.")),
+        Ok(Some(info)) if info.size > COPY_MAX_BYTES => return Err(format!("{from} is {:.1} GB, too big to copy through TermAI. Use scp or rsync between the hosts.", info.size as f64 / 1_073_741_824.0)),
+        Ok(Some(info)) => (info.size, info.mode),
         Ok(None) => return Err(format!("{from} does not exist.")),
         Err(e) => return Err(describe(e, &from, src, false)),
     };
-    let into_folder = to.ends_with('/') || to.ends_with('\\') || matches!(stat(dst, &to).await, Ok(Some((true, _, _))));
+    let into_folder = to.ends_with('/') || to.ends_with('\\') || matches!(stat(dst, &to).await, Ok(Some(info)) if info.is_dir);
     if into_folder {
         let windows = matches!(dst, Host::Local) && cfg!(windows);
         to = join(&to, file_name(&from), windows);
     }
+
+    let _guard = recovery::writes(dst).lock().await;
+
+    // Open source safely (O_NONBLOCK + post-open regular-file check on Unix to prevent FIFO hangs).
     let mut reader: Box<dyn AsyncRead + Unpin + Send> = match src {
-        Host::Local => Box::new(tokio::fs::File::open(&from).await.map_err(|e| describe(io_err(e), &from, src, false))?),
+        Host::Local => {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NONBLOCK);
+            let f = opts.open(&from).await.map_err(|e| describe(io_err(e), &from, src, false))?;
+            if !f.metadata().await.map_err(|e| describe(io_err(e), &from, src, false))?.is_file() {
+                return Err(format!("{from} is not a regular file."));
+            }
+            Box::new(f)
+        }
         Host::Ssh(ssh) => {
             let s = sftp(ssh).await.map_err(|e| describe(e, &from, src, false))?;
-            Box::new(s.open(from.as_str()).await.map_err(|e| describe(sftp_err(e), &from, src, false))?)
+            Box::new(s.open(from.as_str()).await.map_err(|e| describe(sftp_err(ssh, e), &from, src, false))?)
         }
     };
+
+    // Route overwrites within the recovery limit through `recovery::replace` so cross-thread
+    // copies get encrypted backups and locked compare-and-replace semantics.
+    if size <= FILE_MAX_BYTES {
+        match read_bytes(dst, &to).await {
+            Ok(old) => {
+                let mut new = Vec::with_capacity(size as usize);
+                (&mut reader)
+                    .take(FILE_MAX_BYTES + 1)
+                    .read_to_end(&mut new)
+                    .await
+                    .map_err(|e| format!("Could not read {from}: {e}"))?;
+                if new.len() as u64 != size {
+                    return Err(format!("Only {} of {size} bytes arrived from {from} (did the file change while it was copied?).", new.len()));
+                }
+                if old != new {
+                    let _warn = recovery::replace(dst, &to, &old, &new, "Copy").await?;
+                }
+                if let Some(m) = mode {
+                    apply_mode(dst, &to, m).await;
+                }
+                return Ok((new.len() as u64, to));
+            }
+            Err(FileErr::NotFound) | Err(FileErr::TooBig(_)) => {}
+            Err(e) => return Err(describe(e, &to, dst, true)),
+        }
+    }
+
     let mut writer: Box<dyn AsyncWrite + Unpin + Send> = match dst {
         Host::Local => {
             if let Some(dir) = std::path::Path::new(&to).parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -673,10 +1158,10 @@ pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, 
             let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
             let f = match s.open_with_flags(to.as_str(), flags).await {
                 Ok(f) => f,
-                Err(e) => match sftp_err(e) {
+                Err(e) => match sftp_err(ssh, e) {
                     FileErr::NotFound => {
-                        make_folders(&s, &to).await.map_err(|e| describe(e, &to, dst, true))?;
-                        s.open_with_flags(to.as_str(), flags).await.map_err(|e| describe(sftp_err(e), &to, dst, true))?
+                        make_folders(ssh, &s, &to).await.map_err(|e| describe(e, &to, dst, true))?;
+                        s.open_with_flags(to.as_str(), flags).await.map_err(|e| describe(sftp_err(ssh, e), &to, dst, true))?
                     }
                     other => return Err(describe(other, &to, dst, true)),
                 },
@@ -693,25 +1178,13 @@ pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, 
     }
     // The mode comes along (a script stays executable); not worth failing the copy for.
     if let Some(mode) = mode {
-        match dst {
-            Host::Ssh(ssh) => {
-                if let Ok(s) = sftp(ssh).await {
-                    let mut a = russh_sftp::protocol::FileAttributes::empty();
-                    a.permissions = Some(mode);
-                    let _ = s.set_metadata(to.as_str(), a).await;
-                }
-            }
-            Host::Local => {
-                #[cfg(unix)]
-                let _ = tokio::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(mode)).await;
-            }
-        }
+        apply_mode(dst, &to, mode).await;
     }
     Ok((n, to))
 }
 
 /// Makes the folders above `path` that are missing.
-async fn make_folders(s: &russh_sftp::client::SftpSession, path: &str) -> Result<(), FileErr> {
+async fn make_folders(ssh: &SshHandle, s: &russh_sftp::client::SftpSession, path: &str) -> Result<(), FileErr> {
     let mut dir = String::new();
     let parts: Vec<&str> = path.split('/').collect();
     for p in &parts[..parts.len().saturating_sub(1)] {
@@ -724,7 +1197,7 @@ async fn make_folders(s: &russh_sftp::client::SftpSession, path: &str) -> Result
         }
         dir.push_str(p);
         if !s.try_exists(dir.as_str()).await.unwrap_or(false) {
-            s.create_dir(dir.as_str()).await.map_err(sftp_err)?;
+            s.create_dir(dir.as_str()).await.map_err(|e| sftp_err(ssh, e))?;
         }
     }
     Ok(())
@@ -739,11 +1212,42 @@ pub struct Preview {
     pub note: Option<String>,
 }
 
-static PREVIEWS: Mutex<Vec<(String, Arc<Preview>)>> = Mutex::new(Vec::new());
+struct PreviewEntry {
+    call_id: String,
+    path: String,
+    preview: Arc<Preview>,
+}
 
-/// The preview for a step, once it is ready.
+static PREVIEWS: Mutex<Vec<PreviewEntry>> = Mutex::new(Vec::new());
+
+/// The newest preview for `call_id`, once it is ready.
 pub fn preview(call_id: &str) -> Option<Arc<Preview>> {
-    PREVIEWS.lock().ok()?.iter().find(|(id, _)| id == call_id).map(|(_, p)| p.clone())
+    PREVIEWS.lock().ok()?.iter().rev().find(|e| e.call_id == call_id).map(|e| e.preview.clone())
+}
+
+/// The preview for `(call_id, path)`, avoiding collisions when multiple threads reuse short call IDs.
+pub fn preview_for(call_id: &str, path: &str) -> Option<Arc<Preview>> {
+    PREVIEWS
+        .lock()
+        .ok()?
+        .iter()
+        .rev()
+        .find(|e| e.call_id == call_id && e.path == path)
+        .map(|e| e.preview.clone())
+}
+
+fn store_preview(call_id: String, path: String, preview: Arc<Preview>) {
+    if call_id.is_empty() {
+        return;
+    }
+    if let Ok(mut l) = PREVIEWS.lock() {
+        l.retain(|e| !(e.call_id == call_id && e.path == path));
+        l.push(PreviewEntry { call_id, path, preview });
+        let n = l.len();
+        if n > 128 {
+            l.drain(..n - 128);
+        }
+    }
 }
 
 /// The diff of just the edit's own text, for while the file is being read (or when it can't be).
@@ -764,13 +1268,16 @@ pub fn request_preview(call: ToolCall, host: Host, path: String, ctx: egui::Cont
         let path = absolute(&host, &path).await;
         let current = read_bytes(&host, &path).await;
         let p = match (call.name.as_str(), current) {
-            ("edit_file", Ok(b)) => {
-                let content = String::from_utf8_lossy(&b).to_string();
-                match apply_edit(&content, &call.str("old_text"), &call.str("new_text")) {
+            ("edit_file", Ok(b)) => match String::from_utf8(b) {
+                Ok(content) => match apply_edit(&content, &call.str("old_text"), &call.str("new_text")) {
                     Ok((updated, _)) => Preview { diff: unified_diff(&content, &updated, DIFF_CONTEXT), note: None },
                     Err(m) => Preview { diff: fragment_diff(&call), note: Some(format!("This edit won't apply: {m}")) },
-                }
-            }
+                },
+                Err(_) => Preview {
+                    diff: fragment_diff(&call),
+                    note: Some(format!("{path} is not UTF-8 text, so it cannot be edited with edit_file.")),
+                },
+            },
             ("write_file", Ok(b)) => {
                 let old = String::from_utf8_lossy(&b).to_string();
                 let new = match_line_endings(Some(&old), &call.str("content"));
@@ -782,13 +1289,7 @@ pub fn request_preview(call: ToolCall, host: Host, path: String, ctx: egui::Cont
             (_, Err(e)) => Preview { diff: fragment_diff(&call), note: Some(describe(e, &path, &host, false)) },
             _ => return,
         };
-        if let Ok(mut l) = PREVIEWS.lock() {
-            l.push((call.id.clone(), Arc::new(p)));
-            let n = l.len();
-            if n > 64 {
-                l.drain(..n - 64);
-            }
-        }
+        store_preview(call.id, path, Arc::new(p));
         ctx.request_repaint();
     });
 }
@@ -920,6 +1421,146 @@ mod tests {
         let missing = dir.join("missing.txt").to_string_lossy().to_string();
         let (ok, r, _) = rt.block_on(run(&call("read_file", serde_json::json!({"path": missing})), &Host::Local, &missing));
         assert!(!ok && r.contains("does not exist"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_overwrite_creates_recovery_backup() {
+        let dir = std::env::temp_dir().join(format!("termai-copy-bak-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"new contents").unwrap();
+        std::fs::write(&dst, b"old contents").unwrap();
+        let rt = crate::session::runtime();
+        let (n, at) = rt
+            .block_on(copy(&Host::Local, src.to_str().unwrap(), &Host::Local, dst.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(std::fs::read(&at).unwrap(), b"new contents");
+        let backup = recovery::list()
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|b| b.action == "Copy" && b.path.ends_with(dst.file_name().unwrap().to_str().unwrap()))
+            .expect("copy overwrite must create an encrypted recovery backup");
+        rt.block_on(backup.restore(Host::Local)).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"old contents");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_blocks_only_termai_vault_and_backups() {
+        let root = std::env::temp_dir().join(format!("termai-guard-{}", uuid::Uuid::new_v4()));
+        let cfg_dir = root.join("termai-cfg");
+        let backups = cfg_dir.join("agent-backups");
+        let user_dir = root.join("user");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(user_dir.join(".ssh")).unwrap();
+        let vault_path = cfg_dir.join("vault.json");
+        let bak_file = backups.join("123.bak");
+        let ssh_cfg = user_dir.join(".ssh").join("config");
+        let dotenv = user_dir.join(".env");
+        std::fs::write(&vault_path, b"{}").unwrap();
+        std::fs::write(&bak_file, b"enc").unwrap();
+        std::fs::write(&ssh_cfg, b"Host foo\n").unwrap();
+        std::fs::write(&dotenv, b"PORT=3000\n").unwrap();
+
+        assert!(is_protected_termai_path(vault_path.to_str().unwrap(), &vault_path, &backups));
+        assert!(is_protected_termai_path(bak_file.to_str().unwrap(), &vault_path, &backups));
+        let traversal = backups.join("..").join("vault.json");
+        assert!(is_protected_termai_path(traversal.to_str().unwrap(), &vault_path, &backups));
+
+        // Normal user files including ~/.ssh/config and .env MUST remain readable.
+        assert!(!is_protected_termai_path(ssh_cfg.to_str().unwrap(), &vault_path, &backups));
+        assert!(!is_protected_termai_path(dotenv.to_str().unwrap(), &vault_path, &backups));
+
+        // End-to-end check on active recovery backups directory via read_file.
+        let rt = crate::session::runtime();
+        let active_bak = recovery::backups_dir().join(format!("guard-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(active_bak.parent().unwrap()).unwrap();
+        std::fs::write(&active_bak, b"secret").unwrap();
+        let call = ToolCall { id: "g".into(), name: "read_file".into(), args: serde_json::json!({}) };
+        let (ok, msg, _) = rt.block_on(run(&call, &Host::Local, active_bak.to_str().unwrap()));
+        assert!(!ok && msg.contains("blocked"), "{msg}");
+        let (ok, msg, _) = rt.block_on(run(&call, &Host::Local, dotenv.to_str().unwrap()));
+        assert!(ok && msg.contains("PORT=3000"), "{msg}");
+        let _ = std::fs::remove_file(&active_bak);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previews_avoid_collisions_and_reject_non_utf8_edit() {
+        store_preview("dup".into(), "/a.txt".into(), Arc::new(Preview { diff: "+a".into(), note: None }));
+        store_preview("dup".into(), "/b.txt".into(), Arc::new(Preview { diff: "+b".into(), note: None }));
+        assert_eq!(preview_for("dup", "/a.txt").unwrap().diff, "+a");
+        assert_eq!(preview_for("dup", "/b.txt").unwrap().diff, "+b");
+        assert_eq!(preview("dup").unwrap().diff, "+b", "preview(call_id) returns the newest entry");
+
+        // Updating the same (call_id, path) replaces the stale preview.
+        store_preview("dup".into(), "/a.txt".into(), Arc::new(Preview { diff: "+a2".into(), note: None }));
+        assert_eq!(preview_for("dup", "/a.txt").unwrap().diff, "+a2");
+
+        // Non-UTF-8 file must be flagged in request_preview just like edit_file rejects it.
+        let path = std::env::temp_dir().join(format!("termai-nonutf8-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"hello\xffworld\n").unwrap();
+        let cid = format!("nonutf8-{}", uuid::Uuid::new_v4());
+        let call = ToolCall {
+            id: cid.clone(),
+            name: "edit_file".into(),
+            args: serde_json::json!({"old_text": "hello", "new_text": "hi"}),
+        };
+        let ctx = egui::Context::default();
+        request_preview(call, Host::Local, path.to_string_lossy().into_owned(), ctx);
+        let mut got = None;
+        for _ in 0..100 {
+            if let Some(p) = preview(&cid) {
+                got = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = got.expect("preview should complete");
+        assert!(p.note.as_deref().is_some_and(|n| n.contains("not UTF-8")), "{:?}", p.note);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn myers_diff_handles_large_files_with_edits_at_both_ends() {
+        let a_owned: Vec<String> = (0..5000).map(|i| format!("line {i}")).collect();
+        let mut b_owned = a_owned.clone();
+        b_owned[2] = "LINE TWO EDITED".into();
+        b_owned[4997] = "LINE 4997 EDITED".into();
+        let a: Vec<&str> = a_owned.iter().map(String::as_str).collect();
+        let b: Vec<&str> = b_owned.iter().map(String::as_str).collect();
+        let ops = line_ops(&a, &b);
+
+        let dels = ops.iter().filter(|(o, _)| *o == Op::Del).count();
+        let adds = ops.iter().filter(|(o, _)| *o == Op::Add).count();
+        let same = ops.iter().filter(|(o, _)| *o == Op::Same).count();
+        assert_eq!((dels, adds, same), (2, 2, 4998), "must not fall back to deleting the whole middle");
+
+        // Reconstruction invariant: Same+Del == a, Same+Add == b.
+        let rec_a: Vec<&str> = ops.iter().filter(|(o, _)| *o != Op::Add).map(|(_, s)| *s).collect();
+        let rec_b: Vec<&str> = ops.iter().filter(|(o, _)| *o != Op::Del).map(|(_, s)| *s).collect();
+        assert_eq!(rec_a, a);
+        assert_eq!(rec_b, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_rejects_fifo_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("termai-fifo-copy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let dst = dir.join("out.txt");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let rt = crate::session::runtime();
+        let err = rt
+            .block_on(copy(&Host::Local, fifo.to_str().unwrap(), &Host::Local, dst.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -234,10 +234,19 @@ mod imp {
         (!path.is_empty()).then(|| std::path::PathBuf::from(path))
     }
 
+    fn same_exe(registered: &std::path::Path, current: &std::path::Path) -> bool {
+        let (Ok(a), Ok(b)) = (registered.canonicalize(), current.canonicalize()) else {
+            return false;
+        };
+        a.is_file() && (a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
+    }
+
     /// Whether Windows can start TermAI's handoff class: it is registered and its
-    /// program is there (not with the portable zip, or an install without the feature).
+    /// program matches this executable (not a portable zip, a different install, or a
+    /// hijacked LocalServer32 entry).
     fn class_registered() -> bool {
-        registered_server().is_some_and(|p| p.is_file())
+        let Ok(exe) = std::env::current_exe() else { return false };
+        registered_server().is_some_and(|p| same_exe(&p, &exe))
     }
 
     /// Whether TermAI can become the default terminal: Windows Terminal's console host
@@ -531,6 +540,7 @@ mod imp {
         signal_packet(&mut signal, &[PTY_SIGNAL_SHOWHIDE_WINDOW, 1]);
         signal_packet(&mut signal, &[PTY_SIGNAL_RESIZE_WINDOW, 120, 32]);
         let _ = ev_tx.send(SessionEvent::Connected);
+        let cmd_close = cmd_tx.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             // Output ends when the console host exits, after its last program has.
@@ -540,6 +550,9 @@ mod imp {
                     ctx.request_repaint();
                 }
             }
+            // Signal the writer thread immediately so `input` and `signal` handles close
+            // as soon as the console host exits instead of lingering until tab close.
+            let _ = cmd_close.send(SessionCmd::Close);
             let mut code = 0u32;
             let exited = client.is_some_and(|c| unsafe { GetExitCodeProcess(c.as_raw_handle(), &mut code) } != 0);
             let msg = if exited && code != 0 && code != STILL_ACTIVE as u32 {
@@ -556,11 +569,16 @@ mod imp {
             while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
                     SessionCmd::Data(d) => {
-                        let _ = input.write_all(&d);
+                        if input.write_all(&d).is_err() {
+                            break;
+                        }
                     }
                     SessionCmd::Secret(mut d) => {
-                        let _ = input.write_all(&d);
+                        let res = input.write_all(&d);
                         crate::credentials::wipe_bytes(&mut d);
+                        if res.is_err() {
+                            break;
+                        }
                     }
                     SessionCmd::Resize(c, r) => signal_packet(&mut signal, &[PTY_SIGNAL_RESIZE_WINDOW, c, r]),
                     SessionCmd::Close => break,
@@ -573,7 +591,9 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::server_path;
+        use super::{attach, pipe, same_exe, server_path};
+        use std::fs::File;
+        use std::io::Read;
         use std::path::PathBuf;
 
         #[test]
@@ -583,6 +603,40 @@ mod imp {
             assert_eq!(server_path(r"C:\TermAI\termai.exe /EMBEDDING"), Some(PathBuf::from(r"C:\TermAI\termai.exe")));
             assert_eq!(server_path(r"C:\TermAI\termai.exe"), Some(PathBuf::from(r"C:\TermAI\termai.exe")));
             assert_eq!(server_path("  "), None);
+        }
+
+        #[test]
+        fn same_exe_matches_canonical_case_insensitive_and_rejects_other_files() {
+            let dir = std::env::temp_dir().join(format!("termai-handoff-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("TermAI.exe");
+            let other = dir.join("Other.exe");
+            std::fs::write(&exe, b"exe").unwrap();
+            std::fs::write(&other, b"other").unwrap();
+            let upper = PathBuf::from(exe.to_string_lossy().to_ascii_uppercase());
+            assert!(same_exe(&exe, &exe));
+            assert!(same_exe(&upper, &exe));
+            assert!(!same_exe(&other, &exe));
+            assert!(!same_exe(&dir.join("missing.exe"), &exe));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn attach_closes_writer_handles_when_output_eofs() {
+            let (host_in, input) = pipe().unwrap();
+            let (output, host_out) = pipe().unwrap();
+            let (sig_read, sig_write) = pipe().unwrap();
+            let _handle = attach(File::from(input), File::from(output), File::from(sig_write), None);
+            // Simulate the console host exiting (closes its write end of `output`).
+            drop(host_out);
+            // Both `input` and `signal` write ends must now close promptly even while `_handle` is kept alive.
+            let mut in_rd = File::from(host_in);
+            let mut buf = Vec::new();
+            assert_eq!(in_rd.read_to_end(&mut buf).unwrap(), 0);
+            let mut sig_rd = File::from(sig_read);
+            let mut sig_buf = Vec::new();
+            // Initial show+resize packets were written; read_to_end only finishes once `signal` closes.
+            assert!(sig_rd.read_to_end(&mut sig_buf).unwrap() >= 10);
         }
     }
 }

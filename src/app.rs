@@ -243,6 +243,8 @@ pub struct AgentRun {
     pub web_search: Option<(usize, std::sync::mpsc::Receiver<ai::WebSearchDone>)>,
     pub waiting_approval: bool,
     pub running: Option<Running>,
+    /// Extra tool calls returned in the same model response, executed sequentially.
+    pub pending_calls: std::collections::VecDeque<ai::ToolCall>,
     /// Times the model was told to carry on after an in-between message.
     pub nudges: u8,
     /// The terminal text sent with every request of this goal (kept the same so the
@@ -261,7 +263,20 @@ pub struct AgentRun {
 
 impl AgentRun {
     pub fn new(screen: String) -> Self {
-        AgentRun { steps: 0, capturing: None, web_search: None, waiting_approval: false, running: None, nudges: 0, screen, cred_notes: vec![], resume_after_cred: None, cred_closed_at: -1.0, cred_result: None }
+        AgentRun {
+            steps: 0,
+            capturing: None,
+            web_search: None,
+            waiting_approval: false,
+            running: None,
+            pending_calls: std::collections::VecDeque::new(),
+            nudges: 0,
+            screen,
+            cred_notes: vec![],
+            resume_after_cred: None,
+            cred_closed_at: -1.0,
+            cred_result: None,
+        }
     }
 
     /// Returns true once when the agent should resume with a search result.
@@ -292,6 +307,15 @@ impl AgentRun {
 pub struct Suggestion {
     pub command: String,
     pub prompt: String,
+}
+
+/// A follow-up message queued while the AI or agent is working.
+#[derive(Clone)]
+pub struct QueuedMsg {
+    pub text: String,
+    pub files: Vec<crate::attach::Attachment>,
+    pub refs: Vec<crate::mentions::ThreadRef>,
+    pub agent_mode: bool,
 }
 
 pub struct Session {
@@ -330,6 +354,10 @@ pub struct Session {
     /// Threads the next message names, already looked up: a message sent while the
     /// thread was paused waits for the connection with them.
     pub chat_refs: Vec<crate::mentions::ThreadRef>,
+    /// Follow-up messages queued while the AI or agent is busy (drained in FIFO order).
+    pub chat_queue: Vec<QueuedMsg>,
+    /// Set when Stop is pressed while messages are queued so they wait for "Send next".
+    pub chat_queue_paused: bool,
     /// Attachments (by id) the running coding agent holds in its own conversation: when
     /// it can't read one, they are taken out and it restarts without them.
     pub acp_media: Vec<String>,
@@ -444,6 +472,12 @@ pub struct PasswordPrompt {
     pub save: bool,
     /// The thread to carry on once connected (History › Resume, Reconnect).
     pub resume: Option<Box<crate::threads::Saved>>,
+    /// A port-forwarding rule waiting for this connection to start.
+    pub pending_forward: Option<vault::PortForward>,
+    /// Open SFTP once this connection succeeds.
+    pub pending_sftp: bool,
+    /// Existing SFTP tab(s) from an old session id to rebind once connected.
+    pub rebind_sftp: Option<u64>,
 }
 
 pub struct App {
@@ -627,7 +661,7 @@ impl App {
             backdrop_window: crate::glass::window(cc),
             glass_applied: None,
             popup_was_open: false,
-            updater: crate::update::Updater::new(&cc.egui_ctx, !demo),
+            updater: crate::update::Updater::new(&cc.egui_ctx, !demo && !crate::policy::get().disable_updates),
         };
         app.after_update(&cc.egui_ctx);
         // What was typed on the New thread screen before TermAI last closed.
@@ -713,7 +747,7 @@ impl App {
                         s.chat.push(ChatItem::assistant("Fixed: nginx already had port 443, so I moved xo-proxy to 8443 (and upgraded it to 0.29.4). It's active and answers with HTTP 200 on https://localhost:8443/. Anything that connects to it on 443 now needs to use 8443.".into()));
                         s.chat.push(ChatItem::notice("This service doesn't accept fast mode for claude-opus-5-5, so it answered without it — an example of a long notice that has to wrap inside the panel."));
                     }
-                    s.last_usage = Some((ai::Usage { input: 1840, output: 212, reasoning: 123 }, 2.4));
+                    s.last_usage = Some((ai::Usage { input: 1840, output: 212, reasoning: 123, cached_tokens: 0 }, 2.4));
                 }
             }
             Some("connect") => app.open_demo_connect(),
@@ -898,7 +932,9 @@ impl App {
         let mut linked = false;
         match opts.ssh_url {
             Some(Ok(url)) if !demo => {
-                let host = url.find_in(&app.vault.hosts).cloned().unwrap_or_else(|| url.to_host());
+                let mut host = url.find_in(&app.vault.hosts).cloned().unwrap_or_else(|| url.to_host());
+                // External ssh:// links must not auto-run a saved host's startup snippet.
+                host.startup_snippet = None;
                 app.connect_host(host, &cc.egui_ctx);
                 linked = true;
             }
@@ -1021,12 +1057,18 @@ impl App {
     // ---------- Sessions ----------
 
     pub fn connect_host(&mut self, host: Host, ctx: &egui::Context) {
-        self.connect_host_with(host, None, ctx);
+        let _ = self.connect_host_opt(host, None, ctx);
     }
 
     /// Connects (asking for the password first when none is saved), then carries on
     /// `resume` in the new session.
     pub fn connect_host_with(&mut self, host: Host, resume: Option<Box<crate::threads::Saved>>, ctx: &egui::Context) {
+        let _ = self.connect_host_opt(host, resume, ctx);
+    }
+
+    /// Like [`connect_host_with`], returning the newly created session id (or `None`
+    /// when a password prompt was opened instead of starting a session immediately).
+    pub fn connect_host_opt(&mut self, host: Host, resume: Option<Box<crate::threads::Saved>>, ctx: &egui::Context) -> Option<u64> {
         let has_key = host.key_id.as_ref().map(|k| self.vault.keys.iter().any(|x| &x.id == k)).unwrap_or(false);
         let saved_pw = if self.demo {
             None
@@ -1047,13 +1089,22 @@ impl App {
             self.toast(ctx, msg);
         }
         if !has_key && saved_pw.is_none() && !session::agent_available() {
-            self.password_prompt = Some(PasswordPrompt { host, password: String::new(), save: true, resume });
-            return;
+            self.password_prompt = Some(PasswordPrompt {
+                host,
+                password: String::new(),
+                save: true,
+                resume,
+                pending_forward: None,
+                pending_sftp: false,
+                rebind_sftp: None,
+            });
+            return None;
         }
         let sid = self.start_ssh(host, saved_pw, ctx);
         if let Some(t) = resume {
             self.restore_thread(sid, *t, true, ctx);
         }
+        Some(sid)
     }
 
     fn ssh_target(&self, host: &Host, password: Option<String>) -> session::SshTarget {
@@ -1241,7 +1292,11 @@ impl App {
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
             let s = self.sessions.remove(pos);
             let _ = s.handle.cmd.send(SessionCmd::Close);
+            for f in self.sftps.iter().filter(|f| f.session_id == id) {
+                f.cancel_all_jobs();
+            }
             self.sftps.retain(|f| f.session_id != id);
+            crate::agent_files::forget_sftp_for(id);
             if self.active == Active::Session(id) || self.active == Active::Sftp(id) {
                 let live = |s: &&Session| s.paused.is_none();
                 let prev = self.sessions[..pos.min(self.sessions.len())].iter().rev().find(live).or_else(|| self.sessions.iter().find(live));
@@ -1298,9 +1353,48 @@ impl App {
             let tid = s.thread.id.as_ref().filter(|_| crate::threads::worth_keeping(s))?;
             Some(Box::new(crate::threads::snapshot(s, tid, s.thread.created)))
         });
+        // Preserve open SFTP panes and editor tabs across SSH reconnects.
+        let was_sftp_active = self.active == Active::Sftp(id);
+        let mut rebound_sftps = Vec::new();
+        if host.is_some() {
+            let mut i = 0;
+            while i < self.sftps.len() {
+                if self.sftps[i].session_id == id {
+                    rebound_sftps.push(self.sftps.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
         self.close_session(id);
         match host {
-            Some(host) => self.connect_host_with(host, thread, ctx),
+            Some(host) => match self.connect_host_opt(host, thread, ctx) {
+                Some(new_sid) => {
+                    if let Some(new_ssh) = self.sessions.iter().find(|s| s.id == new_sid).map(|s| s.handle.ssh.clone()) {
+                        for mut f in rebound_sftps {
+                            f.rebind_session(new_sid, new_ssh.clone());
+                            self.sftps.push(f);
+                        }
+                        if was_sftp_active && self.sftps.iter().any(|f| f.session_id == new_sid) {
+                            self.active = Active::Sftp(new_sid);
+                        }
+                    }
+                }
+                None => {
+                    if !rebound_sftps.is_empty() {
+                        for f in rebound_sftps {
+                            f.cancel_all_jobs();
+                            self.sftps.push(f);
+                        }
+                        if let Some(pp) = self.password_prompt.as_mut() {
+                            pp.rebind_sftp = Some(id);
+                        }
+                        if was_sftp_active {
+                            self.active = Active::Sftp(id);
+                        }
+                    }
+                }
+            },
             None => {
                 let sid = self.open_local(ctx);
                 if let Some(t) = thread {
@@ -1353,6 +1447,27 @@ impl App {
         }
     }
 
+    /// Opens SFTP for a saved host: reuses a connected session, or connects first
+    /// (carrying the request through the password prompt when one is needed).
+    pub fn open_sftp_for_host(&mut self, host: Host, ctx: &egui::Context) {
+        if let Some(id) = self.sessions.iter().find(|s| s.host_id.as_deref() == Some(host.id.as_str()) && s.status == Status::Connected).map(|s| s.id) {
+            self.open_sftp(id, ctx);
+            return;
+        }
+        match self.connect_host_opt(host, None, ctx) {
+            Some(id) => {
+                if !self.pending_sftp.contains(&id) {
+                    self.pending_sftp.push(id);
+                }
+            }
+            None => {
+                if let Some(pp) = self.password_prompt.as_mut() {
+                    pp.pending_sftp = true;
+                }
+            }
+        }
+    }
+
     pub fn start_forward(&mut self, rule: vault::PortForward, ctx: &egui::Context) {
         let sid = self
             .sessions
@@ -1367,9 +1482,15 @@ impl App {
                     return;
                 };
                 self.forward_status.insert(rule.id.clone(), "Connecting…".into());
-                self.connect_host(host, ctx);
-                if let Some(s) = self.sessions.last() {
-                    self.pending_forwards.push((s.id, rule));
+                match self.connect_host_opt(host, None, ctx) {
+                    Some(sid) => {
+                        self.pending_forwards.push((sid, rule));
+                    }
+                    None => {
+                        if let Some(pp) = self.password_prompt.as_mut() {
+                            pp.pending_forward = Some(rule);
+                        }
+                    }
                 }
                 self.active = Active::Vault;
             }
@@ -1439,16 +1560,24 @@ impl App {
             }
             None => ai::SessionContext { host: "no session".into(), os_hint: String::new(), shell: "a shell".into(), screen: String::new(), autonomy: self.vault.settings.ai.autonomy.clone(), threads: false },
         };
+        let ai_cfg = crate::policy::get().effective(&self.vault.settings.ai);
+        let budget = ai::model_context_budget(ai_cfg.current_model());
         let mut history = history;
-        if mode == ai::Mode::Agent {
-            // Long agent runs: compact old step output to stay within the context budget
-            // (the system prompt, tools and screen text take roughly a fixed share).
-            let fixed = (sctx.screen.len() + 8_000) / 4;
-            let c = ai::compact_history(&mut history, ai::AGENT_CONTEXT_BUDGET.saturating_sub(fixed));
+        if matches!(mode, ai::Mode::Agent | ai::Mode::Chat) {
+            // Long agent runs or chats: compact old step output / history to stay within
+            // the model's context budget (system prompt, tools and screen text take a share).
+            let fixed = (sctx.screen.len() + if mode == ai::Mode::Agent { 8_000 } else { 2_000 }) / 4;
+            let limit = budget.saturating_sub(fixed).max(2_000);
+            let c = if mode == ai::Mode::Agent {
+                ai::compact_history(&mut history, limit)
+            } else {
+                ai::compact_chat_history(&mut history, limit)
+            };
             if ai::compaction_news(sid, c) {
                 if let Some(s) = self.session_mut(sid) {
+                    let what = if mode == ai::Mode::Agent { "older step output" } else { "older conversation history" };
                     s.chat.push(ChatItem::notice(format!(
-                        "Compacted older step output to stay within the model's context (about {}k → {}k tokens).",
+                        "Compacted {what} to stay within the model's context (about {}k → {}k tokens).",
                         (c.before + fixed + 500) / 1000,
                         (c.after + fixed + 500) / 1000
                     )));
@@ -1505,7 +1634,7 @@ impl App {
         // The threads it @-mentions (the person's messages only), looked up now.
         let refs = if via.is_none() { self.take_mention_refs(sid, &text) } else { vec![] };
         let Some(s) = self.session_mut(sid) else { return };
-        if (text.trim().is_empty() && s.chat_attach.is_empty()) || s.thinking {
+        if text.trim().is_empty() && s.chat_attach.is_empty() {
             // Not sent: the mentions wait for the next try.
             s.chat_refs = refs;
             return;
@@ -1521,7 +1650,8 @@ impl App {
             return;
         }
         let acp_engine = s.agent_mode && engine != "builtin";
-        // Local commands show in the timeline but don't turn a paused run into Chat.
+        // Local commands show in the timeline and run immediately without queuing or
+        // turning a paused run into Chat.
         s.ai_hidden = false;
         let stop_for_chat = !s.agent_mode && s.agent.is_some();
         if let Some(rest) = text.trim().strip_prefix('/').filter(|_| via.is_none()) {
@@ -1531,19 +1661,67 @@ impl App {
                 return;
             }
         }
+        let Some(s) = self.session_mut(sid) else { return };
+        if via.is_some() && s.thinking {
+            return;
+        }
+        // Steering when paused waiting for approval or permission.
+        let waiting_builtin = s.agent.as_ref().is_some_and(|a| a.waiting_approval);
+        let waiting_acp = crate::ai_panel::pending_permission(s).is_some();
+        if via.is_none() && waiting_acp {
+            if let Some(c) = s.acp.as_ref() {
+                c.cancel();
+                for item in s.chat.iter_mut() {
+                    if let ItemKind::Permission { request, answered: answered @ None, .. } = &mut item.kind {
+                        c.answer_permission(request, None);
+                        *answered = Some("Cancelled".into());
+                    }
+                }
+            }
+            if s.thinking {
+                let files = std::mem::take(&mut s.chat_attach);
+                s.chat_queue.insert(0, QueuedMsg { text, files, refs, agent_mode: s.agent_mode });
+                s.chat_queue_paused = false;
+                return;
+            }
+        }
         // Switched to Chat while the built-in agent was still on a goal: that run ends
         // here, or the chat answer would be taken as its final summary.
         if stop_for_chat {
             self.stop_agent(sid);
+        } else if via.is_none() && !waiting_builtin && (s.thinking || s.agent.is_some()) {
+            // Busy (Chat thinking, built-in Agent working, or ACP agent working):
+            // queue the follow-up instead of dropping it.
+            let files = std::mem::take(&mut s.chat_attach);
+            s.chat_queue.push(QueuedMsg { text, files, refs, agent_mode: s.agent_mode });
+            s.chat_queue_paused = false;
+            return;
         }
         let Some(s) = self.session_mut(sid) else { return };
+        s.chat_queue_paused = false;
+        let files = std::mem::take(&mut s.chat_attach);
+        self.dispatch_chat_message(sid, text, via, files, refs, engine, ctx);
+    }
+
+    /// Dispatches a message directly into ACP or the built-in AI.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_chat_message(
+        &mut self,
+        sid: u64,
+        text: String,
+        via: Option<crate::crosstalk::Peer>,
+        files: Vec<crate::attach::Attachment>,
+        refs: Vec<crate::mentions::ThreadRef>,
+        engine: String,
+        ctx: &egui::Context,
+    ) {
+        let Some(s) = self.session_mut(sid) else { return };
+        let acp_engine = s.agent_mode && engine != "builtin";
         // Chat with the built-in AI while a coding agent's session is open: the agent
         // gets these turns with its next prompt (send_acp).
         if !acp_engine && s.acp.is_some() && s.acp_prompted && s.acp_gap.is_none() {
             s.acp_gap = Some(s.chat.len());
         }
-        // What was attached goes with this message.
-        let files = std::mem::take(&mut s.chat_attach);
         if acp_engine {
             self.send_acp(sid, text, engine, via, files, refs, None, ctx);
             return;
@@ -1572,7 +1750,164 @@ impl App {
         self.ask_ai(sid, mode, hist, AiPurpose::Chat, ctx);
     }
 
-    /// Handles /clear, /model, /effort, /fast, /mode, /plan, /export, /help. False when it isn't one of ours.
+    /// Sends one previously queued message, restoring its mode, attachments and mentions.
+    pub(crate) fn send_queued_msg(&mut self, sid: u64, msg: QueuedMsg, ctx: &egui::Context) {
+        let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
+        let Some(s) = self.session_mut(sid) else { return };
+        s.ai_hidden = false;
+        s.agent_mode = msg.agent_mode;
+        self.dispatch_chat_message(sid, msg.text, None, msg.files, msg.refs, engine, ctx);
+    }
+
+    /// Auto-drains the next queued follow-up message for any session that is now idle.
+    pub(crate) fn drain_chat_queues(&mut self, ctx: &egui::Context) {
+        let ready: Vec<(u64, QueuedMsg)> = self
+            .sessions
+            .iter_mut()
+            .filter(|s| {
+                !s.thinking
+                    && s.agent.is_none()
+                    && s.paused.is_none()
+                    && s.cred.is_none()
+                    && !s.chat_queue_paused
+                    && !s.chat_queue.is_empty()
+                    && crate::ai_panel::pending_permission(s).is_none()
+            })
+            .map(|s| (s.id, s.chat_queue.remove(0)))
+            .collect();
+        for (sid, msg) in ready {
+            self.send_queued_msg(sid, msg, ctx);
+        }
+    }
+
+    /// Clears all queued follow-up messages for a session.
+    pub fn clear_chat_queue(&mut self, sid: u64) {
+        if let Some(s) = self.session_mut(sid) {
+            s.chat_queue.clear();
+            s.chat_queue_paused = false;
+        }
+    }
+
+    /// Removes one queued follow-up message by index.
+    pub fn queue_remove(&mut self, sid: u64, idx: usize) {
+        if let Some(s) = self.session_mut(sid) {
+            if idx < s.chat_queue.len() {
+                s.chat_queue.remove(idx);
+                if s.chat_queue.is_empty() {
+                    s.chat_queue_paused = false;
+                }
+            }
+        }
+    }
+
+    /// Moves a queued follow-up message one slot earlier in the queue.
+    pub fn queue_move_up(&mut self, sid: u64, idx: usize) {
+        if let Some(s) = self.session_mut(sid) {
+            if idx > 0 && idx < s.chat_queue.len() {
+                s.chat_queue.swap(idx, idx - 1);
+            }
+        }
+    }
+
+    /// Pulls a queued follow-up message back into the composer for editing.
+    pub fn queue_edit(&mut self, sid: u64, idx: usize) {
+        if let Some(s) = self.session_mut(sid) {
+            if idx >= s.chat_queue.len() {
+                return;
+            }
+            let q = s.chat_queue.remove(idx);
+            if s.chat_queue.is_empty() {
+                s.chat_queue_paused = false;
+            }
+            if s.chat_input.trim().is_empty() {
+                s.chat_input = q.text;
+            } else if !q.text.trim().is_empty() {
+                let existing = std::mem::take(&mut s.chat_input);
+                s.chat_input = format!("{}\n{existing}", q.text);
+            }
+            s.chat_attach.extend(q.files);
+            s.chat_refs.extend(q.refs);
+            crate::ai_bar::focus_composer(s);
+        }
+    }
+
+    /// Resumes a paused queue and drains immediately if the session is idle.
+    pub fn queue_send_now(&mut self, sid: u64, ctx: &egui::Context) {
+        if let Some(s) = self.session_mut(sid) {
+            s.chat_queue_paused = false;
+        }
+        self.drain_chat_queues(ctx);
+    }
+
+    /// Compacts older conversation turns/outputs in `s.chat` (moving older entries to
+    /// `chat_archive` so they remain visible in the timeline) while inserting a concise
+    /// context note for the model. Returns `(before_tokens, after_tokens)` when compacted.
+    pub(crate) fn compact_session_chat(s: &mut Session) -> Option<(usize, usize)> {
+        let mut hist = Self::chat_history(s);
+        let c = ai::force_compact(&mut hist);
+        if !c.happened() {
+            return None;
+        }
+        // Apply any trimmed/folded tool results back onto remaining Step items.
+        let mut results_by_id: HashMap<String, String> = HashMap::new();
+        for m in &hist {
+            if let Some(id) = &m.tool_id {
+                results_by_id.insert(id.clone(), m.text.clone());
+            }
+        }
+        if s.chat.len() > ai::COMPACT_KEEP_RECENT {
+            let split = s.chat.len() - ai::COMPACT_KEEP_RECENT;
+            let now = s.term.anchor_now();
+            let older: Vec<ChatItem> = s.chat.drain(..split).collect();
+            let mut summary_lines = Vec::new();
+            for mut item in older {
+                match &item.kind {
+                    ItemKind::Message => {
+                        let who = if item.role == Role::User { "User" } else { "Assistant" };
+                        let first = item.text.lines().next().unwrap_or("").trim();
+                        if !first.is_empty() {
+                            let preview: String = first.chars().take(120).collect();
+                            summary_lines.push(format!("- {who}: {preview}"));
+                        }
+                    }
+                    ItemKind::Step(st) => {
+                        let res = st.result.as_deref().and_then(|r| r.lines().next()).unwrap_or("").trim();
+                        summary_lines.push(format!("- {} {} → {res}", st.call.name, one_line(&st.subject(), 80)));
+                    }
+                    ItemKind::Nudge => {
+                        if !item.text.trim().is_empty() {
+                            summary_lines.push(item.text.trim().to_string());
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                item.anchor = item.anchor.or(Some(now));
+                s.chat_archive.push(item);
+            }
+            if !summary_lines.is_empty() {
+                let n = summary_lines.len();
+                let kept: Vec<String> = summary_lines.into_iter().skip(n.saturating_sub(60)).collect();
+                let mut note = ChatItem::of(ItemKind::Nudge);
+                note.role = Role::User;
+                note.text = format!("[Earlier conversation was compacted to save context. {n} earlier items:]\n{}", kept.join("\n"));
+                s.chat.insert(0, note);
+            }
+        }
+        for item in &mut s.chat {
+            if let ItemKind::Step(st) = &mut item.kind {
+                if let Some(compacted) = results_by_id.get(&st.call.id) {
+                    if compacted.len() < st.result.as_ref().map_or(0, String::len) {
+                        st.result = Some(compacted.clone());
+                    }
+                }
+            }
+        }
+        let after = ai::estimate_tokens(&Self::chat_history(s));
+        Some((c.before, after))
+    }
+
+    /// Handles /clear, /compact, /model, /effort, /fast, /mode, /plan, /export, /help. False when it isn't one of ours.
     fn builtin_slash(&mut self, sid: u64, name: &str, arg: &str, ctx: &egui::Context) -> bool {
         let note = |app: &mut App, t: String| {
             if let Some(s) = app.session_mut(sid) {
@@ -1580,7 +1915,24 @@ impl App {
             }
         };
         match name {
-            "clear" | "new" => self.new_chat(sid),
+            "clear" | "new" => {
+                self.new_chat(sid);
+                self.clear_chat_queue(sid);
+            }
+            "compact" => {
+                let res = self.session_mut(sid).and_then(Self::compact_session_chat);
+                match res {
+                    Some((before, after)) => note(
+                        self,
+                        format!(
+                            "Compacted older conversation history (about {}k → {}k tokens).",
+                            (before + 500) / 1000,
+                            (after + 500) / 1000
+                        ),
+                    ),
+                    None => note(self, "Nothing to compact yet (conversation is already short).".into()),
+                }
+            }
             "export" => self.export_session_transcript(sid, ctx),
             "model" => {
                 if let Some(m) = crate::policy::get().model.as_deref() {
@@ -1637,7 +1989,7 @@ impl App {
             }
             "help" | "?" => note(
                 self,
-                "Commands: /clear · /cmd <task> · /model <name> · /effort <auto|low|medium|high|xhigh|max> · /fast [on|off] · /mode <ask|read_only|safe|full|plan> · /plan · /explain · /export. A coding agent's own commands are listed when you type /."
+                "Commands: /clear · /compact · /cmd <task> · /model <name> · /effort <auto|low|medium|high|xhigh|max> · /fast [on|off] · /mode <ask|read_only|safe|full|plan> · /plan · /explain · /export. A coding agent's own commands are listed when you type /."
                     .into(),
             ),
             "cmd" | "command" => {
@@ -1779,8 +2131,14 @@ impl App {
         self.run_command(sid, &cmd);
     }
 
-    /// Carries the built-in agent on: everything so far goes back to the model.
+    /// Carries the built-in agent on: runs the next queued tool call from the same model
+    /// response if any remain, otherwise sends everything so far back to the model.
     pub(crate) fn agent_continue(&mut self, sid: u64, ctx: &egui::Context) {
+        let next_call = self.session_mut(sid).and_then(|s| s.agent.as_mut()).and_then(|a| a.pending_calls.pop_front());
+        if let Some(call) = next_call {
+            self.agent_act(sid, String::new(), call, ctx);
+            return;
+        }
         let Some(s) = self.session_mut(sid) else { return };
         if s.agent.is_none() {
             return;
@@ -1793,6 +2151,21 @@ impl App {
     /// Takes one tool call from the built-in agent: runs it, asks for the person's OK,
     /// or answers straight away.
     pub(crate) fn agent_act(&mut self, sid: u64, note: String, call: ai::ToolCall, ctx: &egui::Context) {
+        if let Some(err) = call.parse_error() {
+            let err = err.to_string();
+            let Some(s) = self.session_mut(sid) else { return };
+            if let Some(a) = s.agent.as_mut() {
+                a.pending_calls.clear();
+            }
+            let mut step = Step::new(call);
+            step.state = StepState::Failed;
+            step.result = Some(format!("Tool arguments were not valid JSON ({err}). Retry the tool call with valid JSON arguments."));
+            let mut item = ChatItem::of(ItemKind::Step(Box::new(step)));
+            item.text = note;
+            s.chat.push(item);
+            self.agent_continue(sid, ctx);
+            return;
+        }
         enum Next {
             Now(StepState, String),
             Approve,
@@ -1834,7 +2207,7 @@ impl App {
             // The thread tools (crosstalk.rs): looking never asks; acting follows Permissions.
             t if crate::crosstalk::only_reads(t) => Next::Start,
             "run_in_thread" if !call.str("command").trim().is_empty() && !st.may_auto_run(&call.str("command")) => Next::Approve,
-            "send_to_thread" if call.str("key").is_empty() && !call.str("text").is_empty() && st.autonomy == "ask" => Next::Approve,
+            "send_to_thread" if call.str("key").is_empty() && !call.str("text").is_empty() && matches!(st.autonomy.as_str(), "ask" | "read_only" | "plan") => Next::Approve,
             "run_in_threads" if !call.str("command").trim().is_empty() && !st.may_auto_run(&call.str("command")) => Next::Approve,
             // Writing a file on another host: as write_file here.
             "copy_between_threads" if !ai::file_tool_may_auto_run(&st, "write_file") => Next::Approve,
@@ -1854,7 +2227,7 @@ impl App {
                     Next::Now(StepState::Failed, "Nothing was sent: give text or a key.".into())
                 } else if !key.is_empty() && key_bytes(&key).is_none() {
                     Next::Now(StepState::Failed, format!("Unknown key {key}. Keys: ctrl_c, ctrl_d, ctrl_z, enter, escape, tab, up, down, q, y, n, space."))
-                } else if key.is_empty() && st.autonomy == "ask" {
+                } else if key.is_empty() && matches!(st.autonomy.as_str(), "ask" | "read_only" | "plan") {
                     Next::Approve
                 } else {
                     Next::Start
@@ -1902,6 +2275,11 @@ impl App {
         item.text = note;
         match next {
             Next::Now(state, result) => {
+                if state == StepState::Failed {
+                    if let Some(a) = s.agent.as_mut() {
+                        a.pending_calls.clear();
+                    }
+                }
                 step.state = state;
                 step.result = Some(result);
                 item.kind = ItemKind::Step(Box::new(step));
@@ -2077,6 +2455,7 @@ impl App {
         }
         if let Some(a) = s.agent.as_mut() {
             a.waiting_approval = false;
+            a.pending_calls.clear();
         }
         self.agent_continue(sid, ctx);
     }
@@ -2205,8 +2584,10 @@ impl App {
                             s.chat.push(ChatItem::assistant(a.text));
                             return;
                         };
-                        if let Some(call) = a.calls.into_iter().next() {
-                            // The agent keeps working: one tool call at a time.
+                        let mut calls = a.calls.into_iter();
+                        if let Some(call) = calls.next() {
+                            // Execute tool calls from the same response sequentially without dropping any.
+                            agent.pending_calls.extend(calls);
                             self.agent_act(sid, a.text, call, ctx);
                             return;
                         }
@@ -2270,6 +2651,11 @@ impl App {
                 st.secs = d.secs;
                 st.output = if d.ok { d.output } else { d.result.clone() };
                 st.result = Some(d.result);
+                if !d.ok {
+                    if let Some(a) = s.agent.as_mut() {
+                        a.pending_calls.clear();
+                    }
+                }
                 if s.agent.is_some() && !report.contains(&s.id) {
                     report.push(s.id);
                 }
@@ -2378,6 +2764,9 @@ impl App {
                 st.secs = elapsed;
                 st.output = clip_middle(if full_screen { screen.trim_end() } else { new_output.trim() }, 20_000);
                 st.result = Some(header);
+                if st.state == StepState::Failed {
+                    agent.pending_calls.clear();
+                }
             }
             report.push(s.id);
         }
@@ -2430,8 +2819,9 @@ impl App {
             }
         }
         out.push_str(&format!("\n(total {:.0} s{})\n", now - opened, if busy { ", TIMED OUT" } else { "" }));
+        let redacted = crate::credentials::redact_known_tokens(&crate::credentials::redact(&out));
         if let Some(t) = self.agent_test.take() {
-            let _ = std::fs::write(&t.log, out);
+            let _ = vault::write_private(&t.log, redacted.as_bytes());
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -2530,6 +2920,7 @@ impl App {
         self.cred_tick(ctx);
         self.agent_tick(ctx);
         self.cross_tick(ctx);
+        self.drain_chat_queues(ctx);
         let no_ai = crate::policy::get().disable_ai;
         for s in &mut self.sessions {
             crate::ai_timeline::anchor_items(s);
@@ -2680,7 +3071,9 @@ impl App {
                         if crate::chrome::palette_button(ui).clicked() {
                             self.palette = Some((String::new(), 0));
                         }
-                        self.update_chip(ui);
+                        if !crate::policy::get().disable_updates {
+                            self.update_chip(ui);
+                        }
                         self.zoom_chip(ui);
                     });
                 });
@@ -2760,7 +3153,8 @@ impl App {
 
     fn modals(&mut self, ctx: &egui::Context) {
         // Password.
-        let mut go: Option<(Host, String, bool, Option<Box<crate::threads::Saved>>)> = None;
+        let pw_id = egui::Id::unique("password_prompt_field");
+        let mut submit = false;
         let mut cancel = false;
         if let Some(pp) = self.password_prompt.as_mut() {
             egui::Window::new("password")
@@ -2781,7 +3175,7 @@ impl App {
                     });
                     ui.add_space(10.0);
                     style::field_label(ui, "Password");
-                    let r = ui.add(style::field(&mut pp.password, "").password(true).desired_width(f32::INFINITY));
+                    let r = ui.add(style::field(&mut pp.password, "").id(pw_id).password(true).desired_width(f32::INFINITY));
                     r.request_focus();
                     ui.add_space(4.0);
                     style::toggle(ui, &mut pp.save, "Save in the system's credential store");
@@ -2792,25 +3186,65 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if btn(Kind::Primary, "Connect").icon(Icon::Plug).ui(ui).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                                go = Some((pp.host.clone(), pp.password.clone(), pp.save, pp.resume.take()));
+                                submit = true;
                             }
                         });
                     });
                 });
         }
-        if cancel {
-            self.password_prompt = None;
+        if cancel || submit {
+            if let Some(mut st) = egui::TextEdit::load_state(ctx, pw_id) {
+                st.clear_undoer();
+                st.store(ctx, pw_id);
+            }
         }
-        if let Some((host, pw, save, resume)) = go {
-            self.password_prompt = None;
-            if save && !self.demo && self.vault.hosts.iter().any(|h| h.id == host.id) {
-                if let Err(e) = vault::secret_set(&format!("host:{}", host.id), &pw) {
-                    self.toast(ctx, format!("Password not saved: {e}"));
+        if cancel {
+            if let Some(mut pp) = self.password_prompt.take() {
+                crate::credentials::wipe(&mut pp.password);
+                if let Some(rule) = pp.pending_forward {
+                    self.forward_status.insert(rule.id, "Cancelled".into());
+                }
+                if let Some(old_id) = pp.rebind_sftp {
+                    for f in self.sftps.iter().filter(|f| f.session_id == old_id) {
+                        f.cancel_all_jobs();
+                    }
+                    self.sftps.retain(|f| f.session_id != old_id);
+                    if self.active == Active::Sftp(old_id) {
+                        self.active = Active::NewThread;
+                    }
                 }
             }
-            let sid = self.start_ssh(host, Some(pw), ctx);
-            if let Some(t) = resume {
-                self.restore_thread(sid, *t, true, ctx);
+        } else if submit {
+            if let Some(mut pp) = self.password_prompt.take() {
+                let pw = std::mem::take(&mut pp.password);
+                crate::credentials::wipe(&mut pp.password);
+                if pp.save && !self.demo && self.vault.hosts.iter().any(|h| h.id == pp.host.id) {
+                    if let Err(e) = vault::secret_set(&format!("host:{}", pp.host.id), &pw) {
+                        self.toast(ctx, format!("Password not saved: {e}"));
+                    }
+                }
+                let sid = self.start_ssh(pp.host, Some(pw), ctx);
+                if let Some(t) = pp.resume {
+                    self.restore_thread(sid, *t, true, ctx);
+                }
+                if let Some(rule) = pp.pending_forward {
+                    self.pending_forwards.push((sid, rule));
+                    self.active = Active::Vault;
+                }
+                if pp.pending_sftp && !self.pending_sftp.contains(&sid) {
+                    self.pending_sftp.push(sid);
+                }
+                if let Some(old_id) = pp.rebind_sftp {
+                    let was_sftp = self.active == Active::Sftp(old_id);
+                    if let Some(new_ssh) = self.sessions.iter().find(|s| s.id == sid).map(|s| s.handle.ssh.clone()) {
+                        for f in self.sftps.iter_mut().filter(|f| f.session_id == old_id) {
+                            f.rebind_session(sid, new_ssh.clone());
+                        }
+                        if was_sftp {
+                            self.active = Active::Sftp(sid);
+                        }
+                    }
+                }
             }
         }
 
@@ -3465,6 +3899,200 @@ mod agent_transition_tests {
         assert_eq!(s.chat.len(), 1);
         assert!(s.chat[0].text.contains("output"));
     }
+
+    #[test]
+    fn message_queue_queues_drains_fifo_pauses_on_stop_and_edits() {
+        let (mut app, sid, ctx) = session_with_agent();
+        // Built-in agent busy: follow-ups queue instead of dropping.
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.agent_mode = true;
+            s.thinking = true;
+            s.chat_refs.push(crate::mentions::ThreadRef { thread: "t1".into(), title: "srv".into(), note: "note".into() });
+        }
+        app.send_chat(sid, "first follow-up".into(), &ctx);
+        app.send_chat(sid, "second follow-up".into(), &ctx);
+        app.send_chat(sid, "third follow-up".into(), &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert_eq!(s.chat_queue.len(), 3);
+            assert_eq!(s.chat_queue[0].text, "first follow-up");
+            assert_eq!(s.chat_queue[1].text, "second follow-up");
+            assert_eq!(s.chat_queue[2].text, "third follow-up");
+            assert!(!s.chat_queue_paused);
+        }
+
+        // Local slash commands still run immediately even while thinking.
+        app.send_chat(sid, "/help".into(), &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert_eq!(s.chat_queue.len(), 3);
+            assert!(matches!(s.chat.last().unwrap().kind, ItemKind::Notice));
+        }
+
+        // Move up, remove, and edit queue operations.
+        app.queue_move_up(sid, 2);
+        assert_eq!(app.session_mut(sid).unwrap().chat_queue[1].text, "third follow-up");
+        app.queue_remove(sid, 1);
+        assert_eq!(app.session_mut(sid).unwrap().chat_queue.len(), 2);
+        app.queue_edit(sid, 1);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert_eq!(s.chat_queue.len(), 1);
+            assert_eq!(s.chat_input, "second follow-up");
+            assert!(s.term.view.ai_mode);
+        }
+        // Re-queue edited item so we have 2 items in FIFO order.
+        let edited = std::mem::take(&mut app.session_mut(sid).unwrap().chat_input);
+        app.send_chat(sid, edited, &ctx);
+        assert_eq!(app.session_mut(sid).unwrap().chat_queue.len(), 2);
+
+        // Clicking Stop preserves queued messages and pauses auto-drain.
+        app.stop_agent(sid);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(!s.thinking && s.agent.is_none());
+            assert_eq!(s.chat_queue.len(), 2);
+            assert!(s.chat_queue_paused);
+        }
+        // Draining while paused must NOT auto-fire.
+        app.drain_chat_queues(&ctx);
+        assert_eq!(app.session_mut(sid).unwrap().chat_queue.len(), 2);
+
+        // "Send next" unpauses and fires item 0 in FIFO order.
+        app.queue_send_now(sid, &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(!s.chat_queue_paused);
+            assert!(s.thinking);
+            assert_eq!(s.chat_queue.len(), 1);
+            assert_eq!(s.chat.last().unwrap().text, "first follow-up");
+        }
+
+        // Completing the turn automatically drains item 1 via drain_chat_queues.
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.thinking = false;
+            s.agent = None;
+        }
+        app.drain_chat_queues(&ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(s.thinking);
+            assert!(s.chat_queue.is_empty());
+            assert_eq!(s.chat.last().unwrap().text, "second follow-up");
+        }
+    }
+
+    #[test]
+    fn message_queue_preserves_waiting_approval_steering() {
+        let (mut app, sid, ctx) = session_with_agent();
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.agent_mode = true;
+            s.thinking = false;
+            s.agent.as_mut().unwrap().waiting_approval = true;
+        }
+        app.send_chat(sid, "try a different approach".into(), &ctx);
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.chat_queue.is_empty(), "steering while waiting for approval should send immediately");
+        assert!(s.thinking);
+        assert_eq!(s.chat.last().unwrap().text, "try a different approach");
+    }
+
+    #[test]
+    fn parse_error_and_multi_tool_calls_handled_cleanly() {
+        let (mut app, sid, ctx) = session_with_agent();
+        app.session_mut(sid).unwrap().agent_mode = true;
+        // Malformed tool JSON yields a clear retry result instead of "No command was given".
+        let bad = ai::ToolCall {
+            id: "bad1".into(),
+            name: "run_command".into(),
+            args: serde_json::json!({"_parse_error": "unexpected EOF"}),
+        };
+        app.agent_act(sid, String::new(), bad, &ctx);
+        let s = app.session_mut(sid).unwrap();
+        let ItemKind::Step(st) = &s.chat.last().unwrap().kind else { panic!("expected step") };
+        assert_eq!(st.state, StepState::Failed);
+        assert!(st.result.as_deref().unwrap_or("").contains("not valid JSON"));
+
+        // Multiple tool calls from one reply are queued onto AgentRun::pending_calls.
+        app.ai_jobs.insert(77, (sid, AiPurpose::Chat));
+        let c2 = ai::ToolCall { id: "c2".into(), name: "run_command".into(), args: serde_json::json!({"command": "echo 2"}) };
+        let c3 = ai::ToolCall { id: "c3".into(), name: "run_command".into(), args: serde_json::json!({"command": "echo 3"}) };
+        // Use read_only + send_input approval so the agent stays active and we can inspect pending_calls.
+        app.vault.settings.ai.autonomy = "read_only".into();
+        let reply = ai::Reply {
+            ticket: 77,
+            result: Ok(ai::Answer {
+                calls: vec![
+                    ai::ToolCall { id: "s1".into(), name: "send_input".into(), args: serde_json::json!({"text": "yes"}) },
+                    c2,
+                    c3,
+                ],
+                ..Default::default()
+            }),
+        };
+        app.handle_ai_reply(reply, &ctx);
+        let s = app.session_mut(sid).unwrap();
+        let a = s.agent.as_ref().unwrap();
+        assert!(a.waiting_approval, "send_input in read_only mode must ask for approval");
+        assert_eq!(a.pending_calls.len(), 2, "extra tool calls must not be silently dropped");
+    }
+
+    #[test]
+    fn start_forward_never_attaches_to_unrelated_session() {
+        let (mut app, unrelated_sid, ctx) = session_with_agent();
+        let h = Host { id: "host-fw".into(), label: "fw-host".into(), address: "192.0.2.55".into(), ..Default::default() };
+        app.vault.hosts.push(h);
+        let rule = vault::PortForward { id: "pf1".into(), host_id: "host-fw".into(), ..Default::default() };
+        app.start_forward(rule, &ctx);
+        // Must NEVER attach to the unrelated existing session.
+        assert!(app.pending_forwards.iter().all(|(sid, _)| *sid != unrelated_sid));
+        if let Some(pp) = app.password_prompt.as_ref() {
+            assert_eq!(pp.pending_forward.as_ref().map(|r| r.id.as_str()), Some("pf1"));
+            assert!(app.pending_forwards.is_empty());
+        } else {
+            assert_eq!(app.pending_forwards.len(), 1);
+            assert_ne!(app.pending_forwards[0].0, unrelated_sid);
+        }
+    }
+
+    #[test]
+    fn known_hosts_replaces_only_matching_algorithm() {
+        let (mut app, sid, ctx) = session_with_agent();
+        app.vault.known_hosts.push(KnownHost { host: "srv.example".into(), port: 22, algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:old-ed".into() });
+        app.vault.known_hosts.push(KnownHost { host: "srv.example".into(), port: 22, algorithm: "rsa-sha2-256".into(), fingerprint: "SHA256:keep-rsa".into() });
+        app.host_keys.push((
+            sid,
+            HostKeyPrompt {
+                host: "srv.example".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: "SHA256:new-ed".into(),
+                previous: Some("SHA256:old-ed".into()),
+                reply: None,
+            },
+        ));
+        app.answer_host_key(sid, Some(true), &ctx);
+        assert_eq!(app.vault.known_hosts.len(), 2);
+        assert!(app.vault.known_hosts.iter().any(|k| k.algorithm == "rsa-sha2-256" && k.fingerprint == "SHA256:keep-rsa"));
+        assert!(app.vault.known_hosts.iter().any(|k| k.algorithm == "ssh-ed25519" && k.fingerprint == "SHA256:new-ed"));
+    }
+
+    #[test]
+    fn compact_session_chat_shrinks_history_and_archives_older_turns() {
+        let (mut app, sid, _ctx) = session_with_agent();
+        let s = app.session_mut(sid).unwrap();
+        for i in 0..10 {
+            s.chat.push(ChatItem::user(format!("question {i}: {}", "details ".repeat(40))));
+            s.chat.push(ChatItem::assistant(format!("answer {i}: {}", "output ".repeat(40))));
+        }
+        let (before, after) = App::compact_session_chat(s).expect("should compact long chat");
+        assert!(after < before, "compacted tokens ({after}) should be less than before ({before})");
+        assert!(!s.chat_archive.is_empty(), "older turns should be archived so timeline stays intact");
+        assert!(matches!(s.chat[0].kind, ItemKind::Nudge));
+    }
 }
 
 #[cfg(test)]
@@ -3587,6 +4215,8 @@ impl Session {
             chat_attach: vec![],
             chat_mentions: vec![],
             chat_refs: vec![],
+            chat_queue: vec![],
+            chat_queue_paused: false,
             acp_media: vec![],
             acp_errors: 0,
             agent_mode: false,
@@ -3646,7 +4276,9 @@ impl eframe::App for App {
         crate::glass::paint_tint(ui.painter(), ctx.content_rect());
         self.poll(&ctx);
         crate::pages::activity::poll(self, &ctx);
-        self.update_tick(&ctx);
+        if !crate::policy::get().disable_updates {
+            self.update_tick(&ctx);
+        }
         self.host_icon_tick(&ctx);
         self.shortcuts(&ctx);
         self.top_bar(ui);
@@ -3690,10 +4322,15 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for f in &self.sftps {
+            f.cancel_all_jobs();
+        }
         for id in self.sessions.iter().map(|s| s.id).collect::<Vec<_>>() {
             self.save_thread_if_changed(id);
+            crate::agent_files::forget_sftp_for(id);
         }
         self.flush_drafts();
+        crate::threads::flush_disk_writes();
         if !self.demo && self.dirty_at.is_some() {
             let _ = self.vault.save();
         }
@@ -3701,12 +4338,14 @@ impl eframe::App for App {
             let _ = s.handle.cmd.send(SessionCmd::Close);
         }
         // After everything is saved: restart into the update, or put it in place for next time.
-        if self.updater.relaunch {
-            if let Some(how) = &self.updater.install {
-                crate::update::relaunch(how);
+        if !crate::policy::get().disable_updates {
+            if self.updater.relaunch {
+                if let Some(how) = &self.updater.install {
+                    crate::update::relaunch(how);
+                }
+            } else if self.vault.settings.update_on_quit && !self.updater.release.as_ref().is_some_and(|r| r.key() == self.vault.settings.update_skip) {
+                self.updater.install_on_quit();
             }
-        } else if self.vault.settings.update_on_quit && !self.updater.release.as_ref().is_some_and(|r| r.key() == self.vault.settings.update_skip) {
-            self.updater.install_on_quit();
         }
     }
 }
@@ -3752,6 +4391,25 @@ pub fn is_codex_agent(agent_id: &str, command: &str) -> bool {
     agent_id == "codex" || command.contains("codex-acp")
 }
 
+/// Whether `OPENAI_API_KEY` should be forwarded when `acp_pass_keys` is enabled.
+/// Known non-OpenAI agents (Claude Code, Gemini CLI) are skipped; Codex and custom
+/// agents still receive it.
+pub fn acp_wants_openai_key(agent_id: &str, command: &str, program: &str) -> bool {
+    if is_claude_agent(agent_id, command) {
+        return false;
+    }
+    let id = agent_id.to_ascii_lowercase();
+    let cmd = command.to_ascii_lowercase();
+    let prog = program.to_ascii_lowercase();
+    if id == "claude" || id == "gemini" || id.starts_with("claude-") || id.starts_with("gemini-") {
+        return false;
+    }
+    if prog.contains("claude") || prog.contains("gemini") || cmd.contains("gemini") {
+        return false;
+    }
+    true
+}
+
 /// Builds a `CODEX_CONFIG` JSON override enabling live web search for Codex in Full auto
 /// and Auto-run safe modes (merging into any existing JSON object without overwriting an
 /// explicit `web_search` choice).
@@ -3775,24 +4433,43 @@ pub fn codex_web_search_config(autonomy: &str, existing: Option<&str>) -> Option
 
 /// Whether an ACP permission request should be approved automatically for the current
 /// Permissions setting.
-pub fn acp_permission_auto_allow(ai: &vault::AiSettings, tool: &str, command: &str, web: bool) -> bool {
-    match (tool, ai.autonomy.as_str()) {
+pub fn acp_permission_auto_allow(ai: &vault::AiSettings, tool: &str, kind: &str, command: &str, web: bool) -> bool {
+    match tool {
         // Following or stopping a command it was already allowed to start.
-        ("command_output" | "stop_command", _) => true,
+        "command_output" | "stop_command" => return true,
         // Asking the person for a password in TermAI's own secure card.
-        (t, _) if crate::acp::is_cred_tool(t) => true,
+        t if crate::acp::is_cred_tool(t) => return true,
         // Looking at the other threads changes nothing.
-        (t, _) if crate::crosstalk::only_reads(t) => true,
+        t if crate::crosstalk::only_reads(t) => return true,
         // Closing a thread it opened itself; a copy writes a file, as write_file does.
-        ("close_thread", _) => true,
-        ("copy_between_threads", _) => ai::file_tool_may_auto_run(ai, "write_file"),
+        "close_thread" => return true,
+        "copy_between_threads" => return ai::file_tool_may_auto_run(ai, "write_file"),
         // TermAI's file tools: as for the built-in agent (reads count as read-only commands).
-        (t, _) if crate::agent_files::is_file_tool(t) => ai::file_tool_may_auto_run(ai, t),
-        // Web search / fetch: automatic in Full auto and Auto-run safe; asks otherwise.
-        (_, a) if web => matches!(a, "full" | "safe"),
-        (_, "full") => true,
-        (_, "safe") => command.is_empty() || !ai::is_dangerous(command),
-        _ => !command.is_empty() && ai.may_auto_run(command),
+        t if crate::agent_files::is_file_tool(t) => return ai::file_tool_may_auto_run(ai, t),
+        _ => {}
+    }
+    match ai.autonomy.as_str() {
+        "full" => true,
+        "safe" => {
+            if web || matches!(kind, "read" | "search" | "think" | "fetch") {
+                true
+            } else if kind == "execute" {
+                !command.is_empty() && !ai::is_dangerous(command)
+            } else {
+                !ai::is_dangerous(command)
+            }
+        }
+        "read_only" => {
+            if web {
+                false
+            } else if matches!(kind, "read" | "search" | "think") {
+                true
+            } else {
+                !command.is_empty() && ai::is_read_only(command)
+            }
+        }
+        "ask" | "plan" => false,
+        _ => !web && !command.is_empty() && ai.may_auto_run(command),
     }
 }
 
@@ -3847,9 +4524,57 @@ mod acp_start_meta_tests {
         for (mode, want) in [("full", true), ("safe", true), ("read_only", false), ("ask", false), ("plan", false)] {
             ai.autonomy = mode.into();
             // Even a query containing "rm -rf" auto-runs in safe/full, and a query starting with "ls" still asks in read_only.
-            assert_eq!(acp_permission_auto_allow(&ai, "", "how to recover from rm -rf", true), want, "{mode}");
-            assert_eq!(acp_permission_auto_allow(&ai, "", "ls -la flags linux", true), want, "{mode}");
+            assert_eq!(acp_permission_auto_allow(&ai, "", "search", "how to recover from rm -rf", true), want, "{mode}");
+            assert_eq!(acp_permission_auto_allow(&ai, "", "search", "ls -la flags linux", true), want, "{mode}");
         }
+    }
+
+    #[test]
+    fn acp_permission_modes_stay_smooth_and_safe() {
+        // Full auto: NEVER prompts for anything.
+        let mut ai = vault::AiSettings { autonomy: "full".into(), ..Default::default() };
+        assert!(acp_permission_auto_allow(&ai, "", "execute", "rm -rf /tmp/x", false));
+        assert!(acp_permission_auto_allow(&ai, "", "execute", "", false));
+        assert!(acp_permission_auto_allow(&ai, "", "edit", "", false));
+        assert!(acp_permission_auto_allow(&ai, "write_file", "edit", "", false));
+
+        // Safe: smooth for read/search/think/fetch, non-execute tools, and safe execute commands;
+        // only asks for destructive or opaque execute commands.
+        ai.autonomy = "safe".into();
+        for kind in ["read", "search", "think", "fetch"] {
+            assert!(acp_permission_auto_allow(&ai, "", kind, "", false), "safe {kind}");
+        }
+        assert!(acp_permission_auto_allow(&ai, "", "edit", "", false));
+        assert!(acp_permission_auto_allow(&ai, "", "", "", false));
+        assert!(acp_permission_auto_allow(&ai, "", "execute", "bash -c 'echo ok'", false));
+        assert!(acp_permission_auto_allow(&ai, "", "execute", "ls -la", false));
+        assert!(!acp_permission_auto_allow(&ai, "", "execute", "rm -rf /", false));
+        assert!(!acp_permission_auto_allow(&ai, "", "execute", "", false));
+
+        // Read-only: allows read/search/think and read-only commands, asks for writes/web.
+        ai.autonomy = "read_only".into();
+        assert!(acp_permission_auto_allow(&ai, "", "read", "", false));
+        assert!(acp_permission_auto_allow(&ai, "", "execute", "ls -la", false));
+        assert!(!acp_permission_auto_allow(&ai, "", "execute", "touch a", false));
+        assert!(!acp_permission_auto_allow(&ai, "", "edit", "", false));
+
+        // Ask & Plan: always ask for generic tools.
+        for mode in ["ask", "plan"] {
+            ai.autonomy = mode.into();
+            assert!(!acp_permission_auto_allow(&ai, "", "read", "", false), "{mode}");
+            assert!(!acp_permission_auto_allow(&ai, "", "execute", "ls", false), "{mode}");
+        }
+    }
+
+    #[test]
+    fn openai_key_scoped_away_from_non_openai_agents() {
+        assert!(!acp_wants_openai_key("claude-code", "", "claude-agent-acp"));
+        assert!(!acp_wants_openai_key("claude", "", "node"));
+        assert!(!acp_wants_openai_key("gemini", "", "gemini"));
+        assert!(!acp_wants_openai_key("custom", "npx @google/gemini-cli", "npx"));
+        assert!(!acp_wants_openai_key("custom", "", "claude.exe"));
+        assert!(acp_wants_openai_key("codex", "", "codex-acp"));
+        assert!(acp_wants_openai_key("custom-agent", "my-acp-agent", "my-acp-agent"));
     }
 }
 
@@ -3963,7 +4688,7 @@ impl App {
         let Some(pos) = self.host_keys.iter().position(|(s, _)| *s == sid) else { return };
         let (_, mut p) = self.host_keys.remove(pos);
         if decision == Some(true) {
-            self.vault.known_hosts.retain(|k| !(k.host.eq_ignore_ascii_case(&p.host) && k.port == p.port));
+            self.vault.known_hosts.retain(|k| !(k.host.eq_ignore_ascii_case(&p.host) && k.port == p.port && k.algorithm.eq_ignore_ascii_case(&p.algorithm)));
             self.vault.known_hosts.push(KnownHost { host: p.host.clone(), port: p.port, algorithm: p.algorithm.clone(), fingerprint: p.fingerprint.clone() });
             self.mark_dirty(ctx);
         }
@@ -4073,8 +4798,10 @@ impl App {
                 None => return Err("Connect the session first; the agent works through the SSH connection.".into()),
             }
         };
+        let launch = crate::agent_detect::resolve(agent)?;
+        let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let mut env = vec![];
-        if pass_keys {
+        if pass_keys && acp_wants_openai_key(&agent.id, &agent.command, prog) {
             if let Some(k) = ai::api_key() {
                 env.push(("OPENAI_API_KEY".to_string(), k));
             }
@@ -4085,7 +4812,6 @@ impl App {
                 env.push(("CODEX_CONFIG".to_string(), cfg));
             }
         }
-        let launch = crate::agent_detect::resolve(agent)?;
         let c = crate::acp::AcpClient::spawn(launch, env, target, ctx.clone())?;
         c.set_start_meta(meta);
         // Claude Code's own tools act on this PC (switched off over SSH, acp_start_meta):
@@ -4439,7 +5165,7 @@ impl App {
                         }
                         s.acp_open_msg = false;
                     }
-                    E::Permission { request, title, command, options, tool, file, web } => {
+                    E::Permission { request, title, command, options, tool, kind, file, web } => {
                         let full = ai_settings.autonomy == "full";
                         // Full auto takes whatever allows it (preferring "always", so the agent stops asking);
                         // the other settings allow just this once.
@@ -4457,7 +5183,7 @@ impl App {
                                 .or_else(|| options.iter().find(|o| o.kind != "allow_always" && (o.kind.starts_with("allow") || o.name.to_lowercase().starts_with("allow"))))
                                 .map(|o| o.id.clone())
                         };
-                        let ok = acp_permission_auto_allow(&ai_settings, &tool, &command, web);
+                        let ok = acp_permission_auto_allow(&ai_settings, &tool, &kind, &command, web);
                         if ok && allow.is_some() {
                             if let Some(c) = s.acp.as_ref() {
                                 c.answer_permission(&request, allow.as_deref());
@@ -4591,6 +5317,9 @@ impl App {
         s.cred_store.clear();
         s.agent = None;
         s.thinking = false;
+        if !s.chat_queue.is_empty() {
+            s.chat_queue_paused = true;
+        }
         // Steps left open get an answer the model can read later.
         for item in s.chat.iter_mut() {
             if let ItemKind::Step(st) = &mut item.kind {

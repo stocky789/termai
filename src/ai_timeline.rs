@@ -832,7 +832,8 @@ fn approve_unseen(s: &Session, acts: &mut Vec<Act>) {
     let Some(i) = crate::ai_bar::pending_approval(s) else { return };
     match &s.chat[i].kind {
         ItemKind::Step(st) if st.state == StepState::Approval => {
-            let risky = st.call.name == "run_command" && crate::danger::assess(&st.subject()).is_some_and(|d| d.severity.needs_confirm());
+            let risky = matches!(st.call.name.as_str(), "run_command" | "run_in_thread" | "run_in_threads")
+                && crate::danger::assess(&st.subject()).is_some_and(|d| d.severity.needs_confirm());
             if !risky {
                 acts.push(Act::StepRun(i));
             }
@@ -869,5 +870,36 @@ mod tests {
         let a = entrance(Some(now - std::time::Duration::from_millis(200)), 0);
         let b = entrance(Some(now - std::time::Duration::from_millis(200)), 1);
         assert!(a > b);
+    }
+
+    #[test]
+    fn approve_unseen_blocks_destructive_cross_thread_commands() {
+        use crate::ai::ToolCall;
+        use crate::app::{ChatItem, Step};
+        use serde_json::json;
+
+        for tool in ["run_command", "run_in_thread", "run_in_threads"] {
+            let mut s = Session::new(1, "box".into(), None, String::new(), false, crate::app::dead_handle(), 100);
+            let mut a1 = crate::app::AgentRun::new(String::new());
+            a1.waiting_approval = true;
+            s.agent = Some(a1);
+            let mut st = Step::new(ToolCall { id: "c1".into(), name: tool.into(), args: json!({"command": "rm -rf /"}) });
+            st.state = StepState::Approval;
+            s.chat.push(ChatItem::of(ItemKind::Step(Box::new(st))));
+            let mut acts = vec![];
+            approve_unseen(&s, &mut acts);
+            assert!(acts.is_empty(), "destructive {tool} must not be blindly approved by off-screen Enter");
+
+            let mut s_ok = Session::new(2, "box".into(), None, String::new(), false, crate::app::dead_handle(), 100);
+            let mut a2 = crate::app::AgentRun::new(String::new());
+            a2.waiting_approval = true;
+            s_ok.agent = Some(a2);
+            let mut st_ok = Step::new(ToolCall { id: "c2".into(), name: tool.into(), args: json!({"command": "ls -la"}) });
+            st_ok.state = StepState::Approval;
+            s_ok.chat.push(ChatItem::of(ItemKind::Step(Box::new(st_ok))));
+            let mut acts_ok = vec![];
+            approve_unseen(&s_ok, &mut acts_ok);
+            assert_eq!(acts_ok.len(), 1, "benign waiting {tool} should approve on Enter");
+        }
     }
 }

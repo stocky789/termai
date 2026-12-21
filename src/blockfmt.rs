@@ -58,6 +58,123 @@ pub struct Table {
 const MAX_ROWS: usize = 400;
 const GAP: usize = 3;
 
+/// Terminal display width of a single Unicode scalar value (0 for control/combining,
+/// 2 for CJK / fullwidth / emoji, 1 otherwise).
+pub(crate) fn char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp < 0x20 || (0x7f..=0x9f).contains(&cp) {
+        return 0;
+    }
+    if cp < 0x7f {
+        return 1;
+    }
+    // Combining marks, zero-width controls, and variation selectors.
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth and emoji blocks.
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Terminal display width of `s` in cells.
+pub(crate) fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+/// Whether a `sudo` flag takes a separate argument in the next word.
+fn sudo_flag_takes_value(flag: &str) -> bool {
+    if matches!(
+        flag,
+        "-u" | "--user"
+            | "-g" | "--group"
+            | "-h" | "--host"
+            | "-p" | "--prompt"
+            | "-r" | "--role"
+            | "-t" | "--type"
+            | "-C" | "--close-from"
+            | "-D" | "--chdir"
+            | "-R" | "--chroot"
+            | "-T" | "--command-timeout"
+            | "-U" | "--other-user"
+    ) {
+        return true;
+    }
+    // Combined short flags like `-Eu` where the final letter takes a value.
+    flag.starts_with('-')
+        && !flag.starts_with("--")
+        && !flag.contains('=')
+        && flag.len() > 2
+        && flag
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, 'u' | 'g' | 'h' | 'p' | 'r' | 't' | 'C' | 'D' | 'R' | 'T' | 'U'))
+}
+
 /// The kind of table a command prints, for the commands this knows.
 fn recognize(cmd: &str) -> Option<Kind> {
     let cmd = cmd.trim();
@@ -68,8 +185,18 @@ fn recognize(cmd: &str) -> Option<Kind> {
     let mut w: Vec<&str> = cmd.split_whitespace().collect();
     if w.first() == Some(&"sudo") {
         w.remove(0);
-        while w.first().is_some_and(|x| x.starts_with('-')) {
+        while let Some(&flag) = w.first() {
+            if flag == "--" {
+                w.remove(0);
+                break;
+            }
+            if !flag.starts_with('-') {
+                break;
+            }
             w.remove(0);
+            if sudo_flag_takes_value(flag) && !w.is_empty() {
+                w.remove(0);
+            }
         }
     }
     // Custom formats and id-only output aren't the default table.
@@ -122,22 +249,47 @@ pub fn parse(cmd: &str, text: &str) -> Option<Table> {
     if starts.len() < 2 || starts[0] != 0 {
         return None;
     }
-    let cut = |chars: &[char], i: usize| -> String {
+    let cut_head = |chars: &[char], i: usize| -> String {
         let a = starts[i].min(chars.len());
         let b = starts.get(i + 1).copied().unwrap_or(chars.len()).min(chars.len());
         chars[a..b].iter().collect::<String>().trim().to_string()
     };
-    let names: Vec<String> = (0..starts.len()).map(|i| cut(&hc, i)).collect();
+    let names: Vec<String> = (0..starts.len()).map(|i| cut_head(&hc, i)).collect();
     let mut rows = vec![];
     for l in body {
-        let c: Vec<char> = l.chars().collect();
+        let mut cells: Vec<(usize, usize, char)> = Vec::new();
+        let mut col = 0usize;
+        for ch in l.chars() {
+            let w = char_width(ch);
+            cells.push((col, w, ch));
+            col += w;
+        }
+        let total_w = col;
         // Each column must start on a column boundary: the cell before it is blank.
         for &s in &starts[1..] {
-            if s < c.len() && c[s - 1] != ' ' {
-                return None;
+            if s < total_w {
+                let prev = cells.iter().find(|&&(c0, w, _)| c0 < s && s - 1 < c0 + w.max(1));
+                if let Some(&(_, _, ch)) = prev {
+                    if ch != ' ' {
+                        return None;
+                    }
+                }
             }
         }
-        rows.push((0..starts.len()).map(|i| cut(&c, i)).collect());
+        let row = (0..starts.len())
+            .map(|i| {
+                let a = starts[i];
+                let b = starts.get(i + 1).copied().unwrap_or(usize::MAX);
+                cells
+                    .iter()
+                    .filter(|&&(c0, _, _)| c0 >= a && c0 < b)
+                    .map(|&(_, _, ch)| ch)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        rows.push(row);
     }
     Some(Table { kind, head: names, rows, lead })
 }
@@ -186,7 +338,7 @@ impl Table {
             })
             .collect();
         let id_head = if self.col(&["SERVICE"]).is_some() { "SERVICE" } else { "ID" };
-        let width = |f: &dyn Fn(&C) -> &str, head: &str, cap: usize| list.iter().map(|c| f(c).chars().count()).chain([head.len()]).max().unwrap_or(0).min(cap);
+        let width = |f: &dyn Fn(&C) -> &str, head: &str, cap: usize| list.iter().map(|c| display_width(f(c))).chain([display_width(head)]).max().unwrap_or(0).min(cap);
         let x0 = 2; // the dot
         let wn = width(&|c| &c.name, "NAME", 32);
         let ws = width(&|c| &c.status, "STATUS", 30);
@@ -233,8 +385,10 @@ impl Table {
                 l.segs.push(seg(ci, clip(&c.image, ci, wi), Tone::Dim, false));
             }
             if ports_fit {
-                l.segs.push(seg(cp, clip(&c.ports, cp, wp), Tone::Fg, false));
-                if id_fits {
+                if cp < cols && !c.ports.is_empty() {
+                    l.segs.push(seg(cp, clip(&c.ports, cp, wp), Tone::Fg, false));
+                }
+                if id_fits && cd < cols {
                     l.segs.push(seg(cd, clip(&c.id, cd, wd), Tone::Dim, false));
                 }
             }
@@ -252,12 +406,12 @@ impl Table {
 
     fn generic(&self, cols: usize) -> Vec<TLine> {
         let n = self.head.len();
-        let mut w: Vec<usize> = (0..n).map(|i| self.rows.iter().map(|r| r[i].chars().count()).chain([self.head[i].len()]).max().unwrap_or(0)).collect();
+        let mut w: Vec<usize> = (0..n).map(|i| self.rows.iter().map(|r| display_width(&r[i])).chain([display_width(&self.head[i])]).max().unwrap_or(0)).collect();
         // Narrow the widest columns until the table fits (never below 8 or the heading).
         let total = |w: &[usize]| w.iter().sum::<usize>() + GAP * (n - 1);
         while total(&w) > cols {
             let (i, &m) = w.iter().enumerate().max_by_key(|(_, v)| **v).unwrap();
-            let floor = self.head[i].len().max(8);
+            let floor = display_width(&self.head[i]).max(8);
             if m <= floor {
                 break;
             }
@@ -329,16 +483,27 @@ fn compact_ports(p: &str) -> String {
     out.join(", ")
 }
 
-/// `s` in at most `w` characters (cut with an ellipsis).
+/// `s` in at most `w` display columns (cut with an ellipsis).
 fn fit(s: &str, w: usize) -> String {
-    let n = s.chars().count();
-    if n <= w {
+    if display_width(s) <= w {
         return s.to_string();
     }
     if w == 0 {
         return String::new();
     }
-    s.chars().take(w - 1).collect::<String>() + "…"
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = w - 1;
+    for ch in s.chars() {
+        let cw = char_width(ch);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -355,6 +520,12 @@ a1b2c3d4e5f6   gitlab/gitlab-ce:latest   \"/assets/wrapper\"        2 hours ago 
         assert_eq!(recognize("docker ps -a"), Some(Kind::Containers));
         assert_eq!(recognize("sudo docker ps"), Some(Kind::Containers));
         assert_eq!(recognize("sudo -E docker container ls --all"), Some(Kind::Containers));
+        assert_eq!(recognize("sudo -u root docker ps"), Some(Kind::Containers));
+        assert_eq!(recognize("sudo --user root docker ps -a"), Some(Kind::Containers));
+        assert_eq!(recognize("sudo --user=root docker images"), Some(Kind::Generic));
+        assert_eq!(recognize("sudo -Eu deploy docker compose ps"), Some(Kind::Containers));
+        assert_eq!(recognize("sudo -g docker -u root kubectl get pods"), Some(Kind::Generic));
+        assert_eq!(recognize("sudo -- docker ps"), Some(Kind::Containers));
         assert_eq!(recognize("docker compose ps"), Some(Kind::Containers));
         assert_eq!(recognize("sudo docker-compose ps"), Some(Kind::Containers));
         assert_eq!(recognize("docker images"), Some(Kind::Generic));
@@ -417,5 +588,28 @@ worker-5f6c7d-abcde      0/1     CrashLoopBackOff   12         1h
         let l = t.layout(100, 3);
         assert_eq!(l[1].segs[2].tone, Tone::Ok);
         assert_eq!(l[2].segs[2].tone, Tone::Bad);
+    }
+
+    #[test]
+    fn unicode_display_width_and_fit() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("日本語"), 6);
+        assert_eq!(display_width("🚀ok"), 4);
+        assert_eq!(display_width("e\u{0301}"), 1);
+        assert_eq!(fit("日本語テスト", 5), "日本…");
+        assert!(display_width(&fit("日本語テスト", 5)) <= 5);
+        assert_eq!(fit("🚀ab", 3), "🚀…");
+        assert!(display_width(&fit("🚀ab", 3)) <= 3);
+        // Table with CJK names aligns by display columns and never exceeds `cols`.
+        let cjk = "NAME          STATUS      IMAGE\n\
+                   日本語アプリ  Up 2 hours  nginx:latest\n\
+                   🚀web         Running     redis:7\n";
+        let t = parse("docker ps", cjk).expect("cjk table");
+        assert_eq!(t.rows[0][0], "日本語アプリ");
+        assert_eq!(t.rows[0][1], "Up 2 hours");
+        assert_eq!(t.rows[1][0], "🚀web");
+        let l = t.layout(32, 3);
+        assert_eq!(l.len(), 3);
+        assert!(l.iter().flat_map(|r| &r.segs).all(|s| s.col + display_width(&s.text) <= 32));
     }
 }

@@ -49,9 +49,16 @@ pub struct DangerInfo {
 /// The one caption used everywhere a dangerous command is shown (DG-3).
 pub const CAPTION: &str = "This command can delete or change things. Check it before running.";
 
+/// Maximum nesting depth when unwrapping shell wrappers or command substitutions.
+const MAX_WRAP_DEPTH: u8 = 5;
+
 /// Assesses a command line. Returns the most severe finding, or `None` if nothing
 /// risky was spotted.
 pub fn assess(cmd: &str) -> Option<DangerInfo> {
+    assess_inner(cmd, 0)
+}
+
+fn assess_inner(cmd: &str, depth: u8) -> Option<DangerInfo> {
     let mut best: Option<DangerInfo> = None;
     let mut add = |d: DangerInfo| {
         if best.as_ref().is_none_or(|b| d.severity > b.severity) {
@@ -70,8 +77,22 @@ pub fn assess(cmd: &str) -> Option<DangerInfo> {
     let pipelines = parse(cmd);
     for pipe in &pipelines {
         for (i, sc) in pipe.iter().enumerate() {
-            if let Some(d) = check_simple(cmd, sc) {
+            if let Some(d) = check_simple(cmd, sc, depth) {
                 add(d);
+            }
+            if depth < MAX_WRAP_DEPTH {
+                for extra in &sc.extra_cmds {
+                    if let Some(mut d) = assess_inner(extra, depth + 1) {
+                        d.span = Some(span_all(sc));
+                        add(d);
+                    }
+                }
+                if let Some(inner) = unwrap_wrapper(sc) {
+                    if let Some(mut d) = assess_inner(&inner, depth + 1) {
+                        d.span = Some(span_all(sc));
+                        add(d);
+                    }
+                }
             }
             // curl … | sh
             if i > 0 && is_shell(&sc.prog) && pipe[..i].iter().any(|p| is_fetcher(&p.prog)) {
@@ -80,6 +101,14 @@ pub fn assess(cmd: &str) -> Option<DangerInfo> {
                     reason: "Runs a script downloaded from the internet".into(),
                     span: Some(pipe[0].start..sc.end),
                 });
+            }
+        }
+    }
+    if depth < MAX_WRAP_DEPTH {
+        for (sub, span) in extract_double_quoted_substitutions(cmd) {
+            if let Some(mut d) = assess_inner(&sub, depth + 1) {
+                d.span = Some(span);
+                add(d);
             }
         }
     }
@@ -120,6 +149,8 @@ struct Simple {
     args: Vec<Word>,
     redirects: Vec<Redirect>,
     sudo: bool,
+    /// Additional embedded command strings (e.g. `env -S "…"`).
+    extra_cmds: Vec<String>,
     /// Byte range of the program word.
     start: usize,
     prog_end: usize,
@@ -306,11 +337,197 @@ fn basename(w: &str) -> &str {
     w.strip_suffix(".exe").unwrap_or(w)
 }
 
+/// Extracts `$(…)` and `` `…` `` command substitutions embedded inside double-quoted
+/// strings, returning each inner command string together with its byte range in `s`.
+/// Single-quoted strings and escaped `\$` / `` \` `` are ignored (matching POSIX shells).
+fn extract_double_quoted_substitutions(s: &str) -> Vec<(String, Range<usize>)> {
+    let b: Vec<char> = s.chars().collect();
+    let mut off: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    off.push(s.len());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            '\\' => {
+                i += 2;
+            }
+            '\'' => {
+                i += 1;
+                while i < b.len() && b[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                while i < b.len() && b[i] != '"' {
+                    if b[i] == '\\' && i + 1 < b.len() {
+                        i += 2;
+                    } else if b[i] == '$' && b.get(i + 1) == Some(&'(') {
+                        let start_byte = off[i];
+                        let inner_start = off[i + 2];
+                        let mut j = i + 2;
+                        let mut depth = 1usize;
+                        while j < b.len() && depth > 0 {
+                            match b[j] {
+                                '\\' if j + 1 < b.len() => j += 2,
+                                '\'' => {
+                                    j += 1;
+                                    while j < b.len() && b[j] != '\'' {
+                                        j += 1;
+                                    }
+                                    j += 1;
+                                }
+                                '"' => {
+                                    j += 1;
+                                    while j < b.len() && b[j] != '"' {
+                                        if b[j] == '\\' && j + 1 < b.len() {
+                                            j += 2;
+                                        } else {
+                                            j += 1;
+                                        }
+                                    }
+                                    j += 1;
+                                }
+                                '(' => {
+                                    depth += 1;
+                                    j += 1;
+                                }
+                                ')' => {
+                                    depth -= 1;
+                                    j += 1;
+                                }
+                                _ => j += 1,
+                            }
+                        }
+                        let inner_end = if depth == 0 { off[j - 1] } else { off[j.min(b.len())] };
+                        let end_byte = off[j.min(b.len())];
+                        if inner_end > inner_start {
+                            out.push((s[inner_start..inner_end].to_string(), start_byte..end_byte));
+                        }
+                        i = j;
+                    } else if b[i] == '`' {
+                        let start_byte = off[i];
+                        let mut j = i + 1;
+                        let mut inner = String::new();
+                        while j < b.len() && b[j] != '`' {
+                            if b[j] == '\\' && j + 1 < b.len() && matches!(b[j + 1], '$' | '`' | '\\' | '"') {
+                                inner.push(b[j + 1]);
+                                j += 2;
+                            } else {
+                                inner.push(b[j]);
+                                j += 1;
+                            }
+                        }
+                        let end_idx = (j + 1).min(b.len());
+                        if !inner.trim().is_empty() {
+                            out.push((inner, start_byte..off[end_idx]));
+                        }
+                        i = end_idx;
+                    } else {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// If `sc` is a shell/interpreter wrapper (`bash -c`, `sh -c`, `zsh -c`, `dash -c`,
+/// `eval`, `su -c`, `pwsh -c`), returns the inner command string to inspect.
+/// Never marks the wrapper itself as dangerous.
+fn unwrap_wrapper(sc: &Simple) -> Option<String> {
+    let pl = sc.prog.to_ascii_lowercase();
+    match pl.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" => {
+            let mut has_c = false;
+            let mut i = 0;
+            while i < sc.args.len() {
+                let t = sc.args[i].text.as_str();
+                if t == "--" {
+                    i += 1;
+                    break;
+                }
+                if t == "-o" || t == "+o" {
+                    i += 2;
+                    continue;
+                }
+                if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 {
+                    if t[1..].contains('c') {
+                        has_c = true;
+                    }
+                    i += 1;
+                } else if t.starts_with("--") {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if has_c {
+                sc.args.get(i).map(|w| w.text.clone()).filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        }
+        "pwsh" | "powershell" => {
+            let mut i = 0;
+            while i < sc.args.len() {
+                let t = sc.args[i].text.to_ascii_lowercase();
+                let is_cmd_flag = (t.starts_with("-c") && "-command".starts_with(&t)) || t == "--command";
+                if is_cmd_flag {
+                    let mut rest = &sc.args[i + 1..];
+                    if rest.first().is_some_and(|w| w.text == "--") {
+                        rest = &rest[1..];
+                    }
+                    let joined = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                    return (!joined.trim().is_empty()).then_some(joined);
+                }
+                i += 1;
+            }
+            None
+        }
+        "su" => {
+            let mut i = 0;
+            while i < sc.args.len() {
+                let t = sc.args[i].text.as_str();
+                if t == "--" {
+                    break;
+                }
+                if let Some(val) = t.strip_prefix("--command=") {
+                    return (!val.trim().is_empty()).then(|| val.to_string());
+                }
+                if t == "-c" || t == "--command" || (t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t.ends_with('c')) {
+                    return sc.args.get(i + 1).map(|w| w.text.clone()).filter(|s| !s.trim().is_empty());
+                }
+                if matches!(t, "-s" | "--shell" | "-g" | "--group" | "-G" | "--supp-group" | "-w" | "--whitelist-environment") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            None
+        }
+        "eval" => {
+            let mut rest = sc.args.as_slice();
+            if rest.first().is_some_and(|w| w.text == "--") {
+                rest = &rest[1..];
+            }
+            let joined = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            (!joined.trim().is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
 /// Strips sudo / doas / env / VAR=x / nohup / time / nice / exec / command /
-/// xargs prefixes and builds the simple command.
+/// stdbuf / timeout / xargs prefixes and builds the simple command.
 fn simple(words: Vec<Word>, redirects: Vec<Redirect>) -> Option<Simple> {
     let mut i = 0;
     let mut sudo = false;
+    let mut extra_cmds = Vec::new();
     while i < words.len() {
         let w = words[i].text.as_str();
         let b = basename(w);
@@ -319,48 +536,142 @@ fn simple(words: Vec<Word>, redirects: Vec<Redirect>) -> Option<Simple> {
         } else if b == "sudo" || b == "doas" || b == "run0" {
             sudo = true;
             i += 1;
-            // sudo's own options; -u/-g/-C/-p/-h take a value.
+            // sudo's own options that take a value.
             while i < words.len() && words[i].text.starts_with('-') {
                 let f = words[i].text.as_str();
                 i += 1;
-                if matches!(f, "-u" | "-g" | "-C" | "-p" | "-h" | "-U" | "-r" | "-t" | "--user" | "--group") {
-                    i += 1;
-                }
                 if f == "--" {
                     break;
+                }
+                if matches!(
+                    f,
+                    "-u" | "-g"
+                        | "-C"
+                        | "-p"
+                        | "-h"
+                        | "-U"
+                        | "-r"
+                        | "-t"
+                        | "-D"
+                        | "-R"
+                        | "-T"
+                        | "--user"
+                        | "--group"
+                        | "--chdir"
+                        | "--chroot"
+                        | "--command-timeout"
+                        | "--host"
+                        | "--prompt"
+                        | "--close-from"
+                        | "--other-user"
+                        | "--role"
+                        | "--type"
+                ) {
+                    i += 1;
                 }
             }
         } else if b == "env" {
             i += 1;
-            while i < words.len() && (words[i].text.starts_with('-') || is_assignment(&words[i].text)) {
-                i += 1;
+            while i < words.len() {
+                let f = words[i].text.as_str();
+                if f == "--" {
+                    i += 1;
+                    break;
+                } else if let Some(val) = f.strip_prefix("--split-string=") {
+                    if !val.trim().is_empty() {
+                        extra_cmds.push(val.to_string());
+                    }
+                    i += 1;
+                } else if f.starts_with('-') {
+                    i += 1;
+                    if matches!(f, "-S" | "--split-string") {
+                        if let Some(arg) = words.get(i) {
+                            if !arg.text.trim().is_empty() {
+                                extra_cmds.push(arg.text.clone());
+                            }
+                        }
+                        i += 1;
+                    } else if matches!(f, "-u" | "--unset" | "-C" | "--chdir" | "--block-signal" | "--default-signal" | "--ignore-signal") {
+                        i += 1;
+                    }
+                } else if is_assignment(f) {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
-        } else if matches!(b, "nohup" | "time" | "exec" | "command" | "builtin" | "stdbuf" | "ionice") {
+        } else if b == "stdbuf" {
             i += 1;
             while i < words.len() && words[i].text.starts_with('-') {
+                let f = words[i].text.as_str();
                 i += 1;
+                if f == "--" {
+                    break;
+                }
+                if matches!(f, "-i" | "--input" | "-o" | "--output" | "-e" | "--error") {
+                    i += 1;
+                }
+            }
+        } else if matches!(b, "nohup" | "time" | "exec" | "command" | "builtin" | "ionice") {
+            i += 1;
+            while i < words.len() && words[i].text.starts_with('-') {
+                let f = words[i].text.as_str();
+                i += 1;
+                if f == "--" {
+                    break;
+                }
             }
         } else if b == "nice" {
             i += 1;
             while i < words.len() && words[i].text.starts_with('-') {
-                let f = words[i].text.clone();
+                let f = words[i].text.as_str();
                 i += 1;
-                if f == "-n" {
+                if f == "--" {
+                    break;
+                }
+                if matches!(f, "-n" | "--adjustment") {
                     i += 1;
                 }
             }
         } else if b == "timeout" {
             i += 1;
             while i < words.len() && words[i].text.starts_with('-') {
+                let f = words[i].text.as_str();
                 i += 1;
+                if f == "--" {
+                    break;
+                }
+                if matches!(f, "-k" | "--kill-after" | "-s" | "--signal") {
+                    i += 1;
+                }
             }
             i += 1; // duration
         } else if b == "xargs" {
             i += 1;
             while i < words.len() && words[i].text.starts_with('-') {
-                let f = words[i].text.clone();
+                let f = words[i].text.as_str();
                 i += 1;
-                if matches!(f.as_str(), "-I" | "-n" | "-P" | "-d" | "-L" | "-s" | "-E") {
+                if f == "--" {
+                    break;
+                }
+                if matches!(
+                    f,
+                    "-I" | "-n"
+                        | "-P"
+                        | "-d"
+                        | "-L"
+                        | "-s"
+                        | "-E"
+                        | "-a"
+                        | "--arg-file"
+                        | "--max-args"
+                        | "--replace"
+                        | "--max-procs"
+                        | "--delimiter"
+                        | "--max-lines"
+                        | "--max-chars"
+                        | "--eof"
+                ) {
                     i += 1;
                 }
             }
@@ -369,17 +680,17 @@ fn simple(words: Vec<Word>, redirects: Vec<Redirect>) -> Option<Simple> {
         }
     }
     if i >= words.len() {
-        if redirects.is_empty() {
+        if redirects.is_empty() && extra_cmds.is_empty() {
             return None;
         }
-        // A bare redirect such as `> /dev/sda`.
-        let start = redirects[0].range.start;
-        let end = redirects.last().map(|r| r.range.end).unwrap_or(start);
-        return Some(Simple { prog: String::new(), args: vec![], redirects, sudo, start, prog_end: start, end });
+        // A bare redirect such as `> /dev/sda`, or `env -S "rm -rf /"`.
+        let start = redirects.first().map(|r| r.range.start).or_else(|| words.first().map(|w| w.range.start)).unwrap_or(0);
+        let end = redirects.last().map(|r| r.range.end).or_else(|| words.last().map(|w| w.range.end)).unwrap_or(start);
+        return Some(Simple { prog: String::new(), args: vec![], redirects, sudo, extra_cmds, start, prog_end: start, end });
     }
     let start = words[i].range.start;
     let end = words.last().map(|w| w.range.end).unwrap_or(start).max(redirects.iter().map(|r| r.range.end).max().unwrap_or(0));
-    Some(Simple { prog: basename(&words[i].text).to_string(), args: words[i + 1..].to_vec(), redirects, sudo, start, prog_end: words[i].range.end, end })
+    Some(Simple { prog: basename(&words[i].text).to_string(), args: words[i + 1..].to_vec(), redirects, sudo, extra_cmds, start, prog_end: words[i].range.end, end })
 }
 
 fn is_assignment(w: &str) -> bool {
@@ -401,21 +712,109 @@ fn is_fetcher(p: &str) -> bool {
 
 // ---------------------------------------------------------------- rules
 
+/// Normalizes path separators, trailing wildcards, Windows drive casing, and `.`/`..`
+/// segments so traversal tricks like `/tmp/..` or `c:\windows` are recognised.
+fn normalize_path(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "~" || trimmed == "$HOME" || trimmed == "${HOME}" {
+        return trimmed.to_string();
+    }
+    let s = trimmed.replace('\\', "/");
+    let s = s.trim_end_matches('*');
+    let bytes = s.as_bytes();
+    let win_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(s[..2].to_ascii_lowercase())
+    } else {
+        None
+    };
+    let (rooted, rest) = if win_drive.is_some() {
+        (true, &s[2..])
+    } else if let Some(r) = s.strip_prefix('/') {
+        (true, r)
+    } else {
+        (false, s)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if let Some(drv) = win_drive {
+        if parts.is_empty() {
+            drv
+        } else {
+            format!("{drv}/{}", parts.join("/").to_ascii_lowercase())
+        }
+    } else if rooted {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
 /// Paths whose loss breaks the system (or the user's home).
 fn is_critical_path(p: &str) -> bool {
-    let t = p.trim_end_matches('*').trim_end_matches('/');
-    if t.is_empty() || t == "~" || t == "$HOME" || t == "${HOME}" || t == "." || t == ".." || t == "/." {
+    let norm = normalize_path(p);
+    if norm.is_empty() || matches!(norm.as_str(), "/" | "~" | "$HOME" | "${HOME}" | "." | "..") {
         return true;
     }
     const TOP: &[&str] = &[
-        "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/sbin", "/sys", "/usr", "/var", "/srv",
-        "C:", "c:", "C:\\Windows", "C:\\Users",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/root",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+        "/srv",
+        "c:",
+        "c:/windows",
+        "c:/windows/system32",
+        "c:/users",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
     ];
-    TOP.contains(&t)
+    TOP.contains(&norm.as_str())
+}
+
+/// Specific files whose deletion or overwrite can lock out access or break the host.
+fn is_critical_file(p: &str) -> bool {
+    let norm = normalize_path(p);
+    matches!(
+        norm.as_str(),
+        "/etc/passwd" | "/etc/shadow" | "/etc/sudoers" | "/etc/group" | "/etc/gshadow" | "/etc/fstab"
+    ) || norm.ends_with("/.ssh/authorized_keys")
 }
 
 fn is_system_path(p: &str) -> bool {
-    ["/etc/", "/boot/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/sys/", "/proc/"].iter().any(|d| p.starts_with(d))
+    let norm = normalize_path(p);
+    ["/etc/", "/boot/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/sys/", "/proc/"].iter().any(|d| norm.starts_with(d))
 }
 
 fn is_null_sink(p: &str) -> bool {
@@ -423,7 +822,8 @@ fn is_null_sink(p: &str) -> bool {
 }
 
 fn is_disk_device(p: &str) -> bool {
-    let Some(d) = p.strip_prefix("/dev/") else { return false };
+    let norm = normalize_path(p);
+    let Some(d) = norm.strip_prefix("/dev/") else { return false };
     ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "mapper/", "loop"].iter().any(|x| d.starts_with(x))
 }
 
@@ -482,7 +882,7 @@ fn list(ops: &[String]) -> String {
     }
 }
 
-fn check_simple(src: &str, sc: &Simple) -> Option<DangerInfo> {
+fn check_simple(src: &str, sc: &Simple, depth: u8) -> Option<DangerInfo> {
     let mut best: Option<DangerInfo> = None;
     let mut add = |d: Option<DangerInfo>| {
         if let Some(d) = d {
@@ -503,7 +903,7 @@ fn check_simple(src: &str, sc: &Simple) -> Option<DangerInfo> {
             }
         }
     }
-    add(check_program(sc));
+    add(check_program(sc, depth));
     // Anything else run with sudo that isn't plainly read-only: a privileged write.
     if best.is_none() && sc.sudo && !sc.prog.is_empty() {
         // The command's own words (redirections judged separately; /dev/null is harmless).
@@ -538,7 +938,7 @@ fn written_path(sc: &Simple) -> Option<String> {
     }
 }
 
-fn check_program(sc: &Simple) -> Option<DangerInfo> {
+fn check_program(sc: &Simple, depth: u8) -> Option<DangerInfo> {
     let p = sc.prog.as_str();
     let pl = p.to_ascii_lowercase();
     let f = flags(&sc.args);
@@ -554,6 +954,13 @@ fn check_program(sc: &Simple) -> Option<DangerInfo> {
             let crit: Vec<String> = f.operands.iter().filter(|o| is_critical_path(o)).cloned().collect();
             if rec && !crit.is_empty() {
                 return mk(Severity::Critical, format!("Recursively deletes {}", list(&crit)), span);
+            }
+            let crit_files: Vec<String> = f.operands.iter().filter(|o| is_critical_file(o)).cloned().collect();
+            if !crit_files.is_empty() {
+                return mk(Severity::High, format!("Deletes the critical system file {}", list(&crit_files)), span);
+            }
+            if !crit.is_empty() {
+                return mk(Severity::High, format!("Deletes {}", list(&crit)), span);
             }
             if rec && force {
                 return mk(Severity::High, format!("Recursively force-deletes {}", list(&f.operands)).trim_end().to_string(), span);
@@ -702,10 +1109,87 @@ fn check_program(sc: &Simple) -> Option<DangerInfo> {
                 None
             }
         }
-        "find" if sc.args.iter().any(|a| a.text == "-delete") => {
+        "find" => {
             let root = f.operands.first().cloned().unwrap_or_default();
-            let sev = if is_critical_path(&root) { Severity::Critical } else { Severity::High };
-            mk(sev, format!("Deletes every file find matches{}", if root.is_empty() { String::new() } else { format!(" under {root}") }), span_all(sc))
+            if sc.args.iter().any(|a| a.text == "-delete") {
+                let sev = if !root.is_empty() && is_critical_path(&root) { Severity::Critical } else { Severity::High };
+                return mk(sev, format!("Deletes every file find matches{}", if root.is_empty() { String::new() } else { format!(" under {root}") }), span_all(sc));
+            }
+            let mut best: Option<DangerInfo> = None;
+            let mut idx = 0;
+            while idx < sc.args.len() {
+                if matches!(sc.args[idx].text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let start = idx + 1;
+                    let mut end = start;
+                    while end < sc.args.len() && !matches!(sc.args[end].text.as_str(), ";" | "+") {
+                        end += 1;
+                    }
+                    if start < end {
+                        let sub_prog = basename(&sc.args[start].text).to_ascii_lowercase();
+                        let found = if matches!(sub_prog.as_str(), "rm" | "shred" | "unlink" | "wipefs") {
+                            let sev = if !root.is_empty() && is_critical_path(&root) { Severity::Critical } else { Severity::High };
+                            mk(sev, format!("Deletes matched files via find -exec {sub_prog}"), span_all(sc))
+                        } else if depth < MAX_WRAP_DEPTH {
+                            let sub_cmd = sc.args[start..end].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                            assess_inner(&sub_cmd, depth + 1).map(|mut d| {
+                                d.span = Some(span_all(sc));
+                                d
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(d) = found {
+                            if best.as_ref().is_none_or(|b| d.severity > b.severity) {
+                                best = Some(d);
+                            }
+                        }
+                    }
+                    idx = end + 1;
+                } else {
+                    idx += 1;
+                }
+            }
+            best
+        }
+        "rsync" if has_long(&f, &["delete", "delete-before", "delete-during", "delete-delay", "delete-after", "delete-excluded", "del", "remove-source-files"]) => {
+            let dest = f.operands.last().cloned().unwrap_or_default();
+            let sev = if !dest.is_empty() && is_critical_path(&dest) { Severity::Critical } else { Severity::High };
+            mk(sev, format!("Syncs with --delete (removes files in {})", if dest.is_empty() { "destination" } else { dest.as_str() }), span_all(sc))
+        }
+        "tee" => {
+            let mut best: Option<DangerInfo> = None;
+            for o in &f.operands {
+                let norm = normalize_path(o);
+                let found = if is_disk_device(o) {
+                    mk(Severity::Critical, format!("Writes directly to the disk device {o}"), span_all(sc))
+                } else if norm.starts_with("/dev/") && !is_null_sink(&norm) {
+                    mk(Severity::High, format!("Writes directly to device {o}"), span_all(sc))
+                } else if is_critical_file(o) {
+                    mk(Severity::High, format!("Overwrites the critical system file {o}"), span_all(sc))
+                } else {
+                    None
+                };
+                if let Some(d) = found {
+                    if best.as_ref().is_none_or(|b| d.severity > b.severity) {
+                        best = Some(d);
+                    }
+                }
+            }
+            best
+        }
+        "ip" => {
+            let words: Vec<String> = sc.args.iter().filter(|a| !a.text.starts_with('-')).map(|a| a.text.to_ascii_lowercase()).collect();
+            let obj = words.first().map(String::as_str).unwrap_or("");
+            let act = words.get(1).map(String::as_str).unwrap_or("");
+            if matches!(obj, "route" | "r" | "ro") && act == "flush" {
+                mk(Severity::High, "Flushes the routing table (may cut off network access)", span_all(sc))
+            } else if matches!(obj, "addr" | "address" | "a") && act == "flush" {
+                mk(Severity::High, "Flushes IP addresses from an interface (may cut off network access)", span_all(sc))
+            } else if matches!(obj, "link" | "l") && act == "set" && words[2..].iter().any(|w| w == "down") {
+                mk(Severity::High, "Brings a network interface down (may cut off remote access)", span_all(sc))
+            } else {
+                None
+            }
         }
         "apt" | "apt-get" | "yum" | "dnf" | "zypper" | "pacman" => {
             let rm = matches!(sub.as_str(), "remove" | "purge" | "autoremove" | "erase") || (pl == "pacman" && f.short.contains('R'));
@@ -735,6 +1219,10 @@ fn check_program(sc: &Simple) -> Option<DangerInfo> {
         "format-volume" | "clear-disk" | "initialize-disk" | "remove-partition" | "diskpart" => mk(Severity::Critical, "Erases a disk or volume", span),
         "format" if f.operands.iter().any(|o| o.len() == 2 && o.ends_with(':')) => mk(Severity::Critical, "Formats a drive", span),
         "stop-computer" | "restart-computer" => mk(Severity::High, "Shuts down or restarts the machine", span),
+        "vssadmin" if f.operands.len() >= 2 && f.operands[0].eq_ignore_ascii_case("delete") && f.operands[1].eq_ignore_ascii_case("shadows") => {
+            mk(Severity::Critical, "Deletes Windows Volume Shadow Copies", span_all(sc))
+        }
+        "reg" if sub == "delete" => mk(Severity::High, format!("Deletes Windows registry entry {}", list(&f.operands[1.min(f.operands.len())..])).trim_end().to_string(), span_all(sc)),
         _ => None,
     }
 }
@@ -955,5 +1443,117 @@ mod tests {
         let c = "cd /srv && sudo rm -rf old";
         let d = assess(c).unwrap();
         assert_eq!(&c[d.span.unwrap()], "rm -rf");
+    }
+
+    #[test]
+    fn shell_wrappers_inspect_inner_without_false_positives() {
+        // Benign inner commands MUST return None (never annoy safe mode!).
+        for benign in [
+            r#"bash -c "ls -la""#,
+            r#"bash -c "echo hi""#,
+            r#"sh -c "df -h && free -m""#,
+            r#"zsh -lc "git status""#,
+            r#"dash -c "cat /etc/hosts""#,
+            r#"eval "echo hello""#,
+            r#"su - deploy -c "ls -la""#,
+            r#"pwsh -c "Get-ChildItem""#,
+            r#"bash -c 'sh -c "echo nested ok"'"#,
+        ] {
+            assert_eq!(assess(benign), None, "false positive on benign wrapper: {benign}");
+        }
+
+        // Destructive inner commands MUST be caught.
+        for bad in [
+            r#"bash -c "rm -rf /""#,
+            r#"sh -c "rm -rf /""#,
+            r#"zsh -lc "rm -rf /""#,
+            r#"dash -e -c "rm -rf /""#,
+            r#"eval "rm -rf /""#,
+            r#"su -c "rm -rf /""#,
+            r#"su - root -c "rm -rf /""#,
+            r#"su --command="rm -rf /""#,
+            r#"pwsh -c "Remove-Item -Recurse C:/Windows""#,
+            r#"bash -c 'sh -c "eval \"rm -rf /\""'"#,
+        ] {
+            let d = assess(bad).unwrap_or_else(|| panic!("missed wrapped danger: {bad}"));
+            assert_eq!(d.severity, Severity::Critical, "{bad}: {d:?}");
+            if let Some(sp) = d.span {
+                assert!(bad.is_char_boundary(sp.start) && bad.is_char_boundary(sp.end) && sp.end <= bad.len(), "{bad}: {sp:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn command_substitutions_inside_double_quotes() {
+        // Benign substitutions MUST stay None.
+        assert_eq!(assess(r#"echo "$(date)""#), None);
+        assert_eq!(assess("echo \"`hostname`\""), None);
+        assert_eq!(assess(r#"echo '$(rm -rf /)'"#), None);
+        assert_eq!(assess(r#"echo "\$(rm -rf /)""#), None);
+
+        // Destructive substitutions inside double quotes MUST be caught.
+        assert_eq!(sev(r#"echo "$(rm -rf /)""#), Some(Severity::Critical));
+        assert_eq!(sev("echo \"`rm -rf /`\""), Some(Severity::Critical));
+        assert_eq!(sev(r#"echo "prefix $(rm -rf /var/lib/x) suffix""#), Some(Severity::High));
+        assert_eq!(sev(r#"echo "$(echo "$(rm -rf /)")""#), Some(Severity::Critical));
+    }
+
+    #[test]
+    fn prefix_flag_arguments_cannot_bypass() {
+        assert_eq!(sev("sudo -D /tmp rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("sudo --chdir /tmp rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("sudo -R /mnt rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("sudo -T 30 rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("env -u HOME rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("env -C /tmp rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev(r#"env -S "rm -rf /""#), Some(Severity::Critical));
+        assert_eq!(sev(r#"env -S "FOO=1" rm -rf /"#), Some(Severity::Critical));
+        assert_eq!(sev("timeout -k 5 10 rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("timeout -s KILL 10 rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("stdbuf -i 0 -o 0 -e L rm -rf /"), Some(Severity::Critical));
+        assert_eq!(sev("xargs -a list.txt rm -rf"), Some(Severity::High));
+        assert_eq!(sev("xargs --max-args 1 rm -rf"), Some(Severity::High));
+        assert_eq!(sev("xargs --replace {} rm -rf {}"), Some(Severity::High));
+        // Benign prefixed commands stay None.
+        assert_eq!(assess("env -u FOO ls -la"), None);
+        assert_eq!(assess("timeout -k 5 10 echo ok"), None);
+        assert_eq!(assess("stdbuf -o L grep error /var/log/syslog"), None);
+        assert_eq!(assess("xargs -a list.txt echo"), None);
+    }
+
+    #[test]
+    fn newly_added_destructive_operations_and_path_normalization() {
+        // Non-recursive rm on critical system files.
+        for c in ["rm /etc/passwd", "rm /etc/shadow", "rm /etc/sudoers", "rm ~/.ssh/authorized_keys", "rm /tmp/../etc/passwd"] {
+            assert_eq!(sev(c), Some(Severity::High), "{c}");
+        }
+        // Path normalization & case-insensitive Windows critical paths.
+        assert_eq!(sev("rm -rf /tmp/.."), Some(Severity::Critical));
+        assert_eq!(sev("rm -rf /etc/foo/.."), Some(Severity::Critical));
+        assert_eq!(sev("Remove-Item -Recurse c:\\windows"), Some(Severity::Critical));
+        assert_eq!(sev("Remove-Item -Recurse C:/Windows"), Some(Severity::Critical));
+        assert_eq!(sev("Remove-Item -Recurse C:/Windows/System32/.."), Some(Severity::Critical));
+        // rsync --delete vs normal rsync.
+        assert_eq!(sev("rsync -av --delete src/ dst/"), Some(Severity::High));
+        assert_eq!(sev("rsync -av --delete src/ /etc"), Some(Severity::Critical));
+        assert_eq!(assess("rsync -av src/ dst/"), None);
+        // find -exec rm vs benign find -exec.
+        assert_eq!(sev(r"find /tmp -name '*.log' -exec rm {} \;"), Some(Severity::High));
+        assert_eq!(sev("find / -exec rm -rf {} +"), Some(Severity::Critical));
+        assert_eq!(assess(r"find . -name '*.rs' -exec grep foo {} +"), None);
+        // tee to /dev/... or /etc/sudoers vs /dev/null.
+        assert_eq!(sev("echo x | tee /dev/sda"), Some(Severity::Critical));
+        assert_eq!(sev("echo x | tee /dev/mem"), Some(Severity::High));
+        assert_eq!(sev("echo 'ALL ALL=(ALL) NOPASSWD:ALL' | tee /etc/sudoers"), Some(Severity::High));
+        assert_eq!(assess("echo x | tee /dev/null"), None);
+        // ip route flush / ip link set ... down vs read-only ip.
+        assert_eq!(sev("ip route flush table main"), Some(Severity::High));
+        assert_eq!(sev("ip link set eth0 down"), Some(Severity::High));
+        assert_eq!(assess("ip route show"), None);
+        assert_eq!(assess("ip link show eth0"), None);
+        // Windows vssadmin & reg delete vs reg query.
+        assert_eq!(sev("vssadmin delete shadows /all /quiet"), Some(Severity::Critical));
+        assert_eq!(sev(r"reg delete HKLM\Software\Test /f"), Some(Severity::High));
+        assert_eq!(assess(r"reg query HKLM\Software\Test"), None);
     }
 }

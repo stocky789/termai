@@ -24,8 +24,14 @@ $mf = Join-Path $env:TEMP "termai-latest-$PID.json"
 Invoke-WebRequest -UseBasicParsing "https://github.com/$Repo/releases/latest/download/latest.json" -OutFile $mf
 $m = Get-Content -Raw -Encoding UTF8 $mf | ConvertFrom-Json
 Remove-Item $mf -Force
-$a = $m.assets.'windows-x86_64-exe'
-if (-not $a) { throw "The newest release ($($m.version)) has no Windows program." }
+$arch = $null
+try {
+    $arch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+} catch {}
+$isArm64 = ($arch -eq 'Arm64') -or ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') -or ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64')
+$assetKey = if ($isArm64) { 'windows-aarch64-exe' } else { 'windows-x86_64-exe' }
+$a = $m.assets.$assetKey
+if (-not $a) { throw "The newest release ($($m.version)) has no Windows program for $assetKey." }
 
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $tmp = Join-Path $Dir 'termai.exe.download'
@@ -37,13 +43,32 @@ if ($hash -ne $a.sha256.ToLower()) {
     throw 'The download is damaged (SHA-256 mismatch). Try again.'
 }
 
-# A running TermAI can be renamed but not overwritten; it removes the .old file on its next start.
+# A running TermAI can be renamed but not overwritten; it removes the .old* files on its next start.
+$movedOld = $null
 if (Test-Path $Exe) {
-    $old = "$Exe.old"
-    Remove-Item $old -Force -ErrorAction SilentlyContinue
-    Rename-Item $Exe $old
+    $candidates = @("$Exe.old") + (1..99 | ForEach-Object { "$Exe.old.$_" })
+    $old = $null
+    foreach ($cand in $candidates) {
+        if (Test-Path $cand) {
+            Remove-Item $cand -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path $cand)) {
+            $old = $cand
+            break
+        }
+    }
+    if (-not $old) { $old = "$Exe.old.$PID" }
+    Rename-Item -Path $Exe -NewName (Split-Path -Leaf $old)
+    $movedOld = $old
 }
-Move-Item $tmp $Exe -Force
+try {
+    Move-Item $tmp $Exe -Force
+} catch {
+    if ($movedOld -and -not (Test-Path $Exe)) {
+        Rename-Item -Path $movedOld -NewName (Split-Path -Leaf $Exe) -ErrorAction SilentlyContinue
+    }
+    throw
+}
 
 # Start menu shortcut.
 $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)

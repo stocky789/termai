@@ -219,6 +219,9 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, acts: &mut Vec
                     if small_icon(ui, Icon::Download, "Export transcript: the conversation, tool calls, errors and terminal output as a Markdown file (/export)").clicked() {
                         acts.push(TAct::ExportTranscript);
                     }
+                    if !connecting && small_icon(ui, Icon::Search, "Find in output (Ctrl+F)").clicked() {
+                        s.term.open_search();
+                    }
                     themes_button(ui, env, acts);
                     if let Some(sel) = s.term.selection_text().filter(|_| !connecting) {
                         // Only with a selection (ST-3).
@@ -347,10 +350,10 @@ fn themes_button(ui: &mut egui::Ui, env: &TermEnv, acts: &mut Vec<TAct>) {
         st::menu_header(ui, "Terminal theme");
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
-                for t in term::themes() {
+                for t in term::themes_slice() {
                     let sel = env.theme.name == t.name;
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
-                    theme_swatch(ui.painter(), rect, &t, sel, resp.hovered());
+                    theme_swatch(ui.painter(), rect, t, sel, resp.hovered());
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         acts.push(TAct::SetTheme(t.name.to_string()));
                     }
@@ -437,8 +440,17 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
                 m.surrender_focus(i);
             }
         });
-    } else if ctx.memory(|m| m.focused().is_none()) && !ctx.any_popup_open() {
+    } else if ctx.memory(|m| m.focused().is_none()) && !ctx.any_popup_open() && !s.term.search_open {
         ctx.memory_mut(|m| m.request_focus(if editor_on { ed_id } else { term_id }));
+    }
+    if env.keys {
+        let open_find = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F)
+                || (!alt && i.consume_key(Modifiers::CTRL, Key::F))
+        });
+        if open_find {
+            s.term.open_search();
+        }
     }
     // Shell hooks on every SSH host (wants_blocks): once the first prompt has settled
     // (a prompt that doesn't look like a shell's gets longer, in case it is still
@@ -544,10 +556,13 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
     let enter_approve = crate::ai_bar::enter_approves(&ctx, s);
     crate::ai_timeline::paint(ui, s, info, &segs, &out.cards, out.clip.unwrap_or(term_rect), enter_approve, aacts);
     if let Some(resp) = out.response.as_ref() {
-        if resp.secondary_clicked() {
-            s.term.view.menu_block = out.hovered_block.or(s.term.blocks.iter().rev().find(|b| b.finished).map(|b| b.id));
+        let allow_menu = !s.term.mouse_reporting() || ui.input(|i| i.modifiers.shift);
+        if allow_menu {
+            if resp.secondary_clicked() {
+                s.term.view.menu_block = out.hovered_block.or(s.term.blocks.iter().rev().find(|b| b.finished).map(|b| b.id));
+            }
+            context_menu(resp, s, acts);
         }
-        context_menu(resp, s, acts);
     }
     if let Status::Connecting(m) = &s.status {
         // A quiet status pill instead of text over the grid (TE-11).
@@ -616,6 +631,10 @@ fn context_menu(resp: &egui::Response, s: &mut Session, acts: &mut Vec<TAct>) {
         }
         if st::menu_item(ui, Some(Icon::Grid), "Select all", "", false).clicked() {
             s.term.select_all();
+            ui.close();
+        }
+        if st::menu_item(ui, Some(Icon::Search), "Find…", "Ctrl+F", false).clicked() {
+            s.term.open_search();
             ui.close();
         }
         if let Some(b) = block {
@@ -1432,12 +1451,9 @@ impl App {
         } else if !nested && (s.term.shell.as_deref() == Some("pwsh") || (s.is_local && cfg!(windows))) {
             // A local PowerShell started with its own arguments: load the hooks file,
             // then move up over the echoed line and clear it.
-            let Some(dir) = crate::shell_integration::integration_dir() else { return };
-            let p = dir.join("termai.ps1");
-            if std::fs::write(&p, crate::shell_integration::PS_HOOKS).is_err() {
-                return;
-            }
-            vec![format!(" . '{}'; [Console]::Write(\"$([char]27)[1A`r$([char]27)[J\")", p.display())]
+            let Some(p) = crate::shell_integration::write_hook_file("termai.ps1", crate::shell_integration::PS_HOOKS) else { return };
+            let escaped = crate::shell_integration::ps_single_quote(&p.display().to_string());
+            vec![format!(" . '{escaped}'; [Console]::Write(\"$([char]27)[1A`r$([char]27)[J\")")]
         } else {
             vec![crate::shell_integration::bootstrap_line(col, s.term.cols)]
         };

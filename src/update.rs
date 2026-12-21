@@ -186,7 +186,9 @@ pub enum Install {
 
 impl Install {
     pub fn detect() -> Install {
-        if !official() || !cfg!(target_arch = "x86_64") {
+        let supported = cfg!(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))
+            || cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        if !official() || !supported {
             return Install::Manual;
         }
         let Ok(exe) = std::env::current_exe() else { return Install::Manual };
@@ -212,6 +214,7 @@ impl Install {
     pub fn asset_key(&self) -> Option<&'static str> {
         Some(match self {
             Install::Manual => return None,
+            Install::Binary(_) if cfg!(all(windows, target_arch = "aarch64")) => "windows-aarch64-exe",
             Install::Binary(_) if cfg!(windows) => "windows-x86_64-exe",
             Install::Binary(_) => "linux-x86_64-bin",
             Install::AppImage(_) => "linux-x86_64-appimage",
@@ -357,7 +360,7 @@ pub fn fetch_latest(src: &Source) -> Result<Release, String> {
 
 /// Where downloads wait to be installed: a per-user folder (`~/.cache/termai/update`,
 /// `%LOCALAPPDATA%\termai\update`, `~/Library/Caches/termai/update`), never a shared one.
-fn stage_dir() -> PathBuf {
+pub fn stage_dir() -> PathBuf {
     match directories::BaseDirs::new() {
         Some(d) => d.cache_dir().join("termai").join("update"),
         #[cfg(unix)]
@@ -555,15 +558,68 @@ fn quit_failure_file() -> Option<PathBuf> {
 
 /// Puts `src` in place of `dst` (the running program or AppImage).
 pub fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    replace_file_old(src, dst).map(|_| ())
+    replace_file_inner(src, dst, None).map(|_| ())
+}
+
+fn is_valid_sha256(hex: &str) -> bool {
+    let s = hex.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn paths_same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        ca == cb || ca.to_string_lossy().eq_ignore_ascii_case(&cb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        ca == cb
+    }
 }
 
 /// [`replace_file`]; on Windows also returns where the old program was moved to.
-fn replace_file_old(src: &Path, dst: &Path) -> std::io::Result<Option<PathBuf>> {
+/// When `expected_sha256` is given, `src` is opened once and streamed into the temporary
+/// `.new` file while computing SHA-256 so the bytes verified are the exact bytes swapped in.
+fn replace_file_inner(src: &Path, dst: &Path, expected_sha256: Option<&str>) -> std::io::Result<Option<PathBuf>> {
     let name = dst.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().to_string();
     let new = dst.with_file_name(format!(".{name}.new"));
     let _ = std::fs::remove_file(&new);
-    std::fs::copy(src, &new)?;
+    if let Some(want) = expected_sha256 {
+        let want = want.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&want) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid sha256"));
+        }
+        let mut rd = std::fs::File::open(src)?;
+        let mut wr = std::fs::OpenOptions::new().write(true).create_new(true).open(&new)?;
+        let copy_res = (|| -> std::io::Result<()> {
+            let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = rd.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+                wr.write_all(&buf[..n])?;
+            }
+            wr.sync_all()?;
+            let got = data_encoding::HEXLOWER.encode(h.finish().as_ref());
+            if got != want {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "SHA-256 mismatch"));
+            }
+            Ok(())
+        })();
+        drop(wr);
+        if let Err(e) = copy_res {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
+    } else {
+        std::fs::copy(src, &new)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -602,12 +658,22 @@ fn replace_file_old(src: &Path, dst: &Path) -> std::io::Result<Option<PathBuf>> 
     }
 }
 
-/// The elevated `--apply-update` helper's swap. Removes earlier `.old` copies first and has
-/// Windows delete the new one at the next restart, since the unelevated program can't remove
-/// it from a protected folder.
-fn apply_update(src: &Path, dst: &Path) -> bool {
+/// The elevated `--apply-update` helper's swap. Refuses any target other than the running
+/// executable and verifies `src`'s SHA-256 inside the elevated process while copying it into
+/// place, closing both the arbitrary-overwrite and UAC TOCTOU windows. Removes earlier `.old`
+/// copies first and has Windows delete the new one at the next restart, since the unelevated
+/// program can't remove it from a protected folder.
+fn apply_update(src: &Path, dst: &Path, expected_sha256: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    apply_update_for(src, dst, expected_sha256, &exe)
+}
+
+fn apply_update_for(src: &Path, dst: &Path, expected_sha256: &str, current_exe: &Path) -> bool {
+    if !is_valid_sha256(expected_sha256) || !paths_same_file(dst, current_exe) {
+        return false;
+    }
     remove_old_copies(dst);
-    match replace_file_old(src, dst) {
+    match replace_file_inner(src, dst, Some(expected_sha256)) {
         Ok(old) => {
             if let Some(old) = old {
                 if std::fs::remove_file(&old).is_err() {
@@ -640,9 +706,11 @@ fn delete_at_reboot(_: &Path) {}
 
 fn install(how: &Install, staged: &Path, rel: &Release) -> Result<(), String> {
     // Checked again right before use, as the file may go to the package manager as root.
+    let mut expected_sha = String::new();
     if !matches!(how, Install::Manual) {
         let a = how.asset_key().and_then(|k| rel.assets.get(k)).ok_or("The release has no file for this install.")?;
         verify_staged(staged, a)?;
+        expected_sha = a.sha256.trim().to_ascii_lowercase();
     }
     match how {
         Install::Manual => Err("This copy of TermAI can't update itself.".into()),
@@ -653,7 +721,7 @@ fn install(how: &Install, staged: &Path, rel: &Release) -> Result<(), String> {
             }
             // Admin rights only help when the folder itself is closed to this user, not when a
             // file in it is busy.
-            Err(_) if !dst.parent().is_none_or(dir_writable) => elevated_replace(staged, dst).inspect(|_| after_windows_update(&rel.version)),
+            Err(_) if !dst.parent().is_none_or(dir_writable) => elevated_replace(staged, dst, &expected_sha).inspect(|_| after_windows_update(&rel.version)),
             Err(e) => Err(format!("Can't replace {}: {e}", dst.display())),
         },
         Install::Package(pm, _) => install_package(*pm, staged, rel.rebuild()),
@@ -662,16 +730,21 @@ fn install(how: &Install, staged: &Path, rel: &Release) -> Result<(), String> {
 
 /// Runs this program elevated to do the swap (`--apply-update`), one UAC prompt.
 #[cfg(windows)]
-fn elevated_replace(src: &Path, dst: &Path) -> Result<(), String> {
+fn elevated_replace(src: &Path, dst: &Path, expected_sha256: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256(&sha) {
+        return Err("The update's expected SHA-256 is invalid.".into());
+    }
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
     // Start-Process joins the arguments with spaces, so each one is quoted.
     let script = format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList @('--apply-update','\"{}\"','\"{}\"') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+        "$p = Start-Process -FilePath '{}' -ArgumentList @('--apply-update','\"{}\"','\"{}\"','{}') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
         q(&exe),
         q(src),
-        q(dst)
+        q(dst),
+        sha
     );
     let st = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -686,7 +759,7 @@ fn elevated_replace(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn elevated_replace(src: &Path, dst: &Path) -> Result<(), String> {
+fn elevated_replace(src: &Path, dst: &Path, _expected_sha256: &str) -> Result<(), String> {
     if !on_path("pkexec") {
         return Err(format!("{} isn't writable and pkexec isn't installed.", dst.parent().unwrap_or(dst).display()));
     }
@@ -760,13 +833,17 @@ pub fn relaunch(how: &Install) {
     let _ = cmd.spawn();
 }
 
-/// At start, before anything else: the elevated `--apply-update <src> <dst>` helper (returns
-/// its exit code), and removing what the last update left behind.
+/// At start, before anything else: the elevated `--apply-update <src> <dst> <sha256>` helper
+/// (returns its exit code), and removing what the last update left behind.
 pub fn startup() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--apply-update") && args.len() == 4 {
-        let unq = |s: &str| PathBuf::from(s.trim_matches('"'));
-        return Some(if apply_update(&unq(&args[2]), &unq(&args[3])) { 0 } else { 1 });
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        if args.len() == 5 {
+            let unq = |s: &str| PathBuf::from(s.trim_matches('"'));
+            let sha = args[4].trim_matches('"');
+            return Some(if apply_update(&unq(&args[2]), &unq(&args[3]), sha) { 0 } else { 1 });
+        }
+        return Some(1);
     }
     if let Ok(exe) = std::env::current_exe() {
         remove_old_copies(&exe.canonicalize().unwrap_or(exe));
@@ -844,6 +921,7 @@ pub struct Updater {
 
 impl Updater {
     pub fn new(ctx: &egui::Context, enabled: bool) -> Self {
+        let enabled = enabled && !crate::policy::get().disable_updates;
         let mut u = Self::with(ctx, enabled, Source::default());
         // "Install when TermAI closes" failed last time.
         if let Some(p) = quit_failure_file() {
@@ -1102,23 +1180,39 @@ impl Updater {
         });
     }
 
-    /// While quitting with "Install when TermAI closes": replaces the program file now (no
-    /// package manager, no prompt) so the next start runs the new version.
+    /// While quitting with "Install when TermAI closes": verifies the staged file's SHA-256
+    /// again and replaces the program file now (no package manager, no prompt) so the next
+    /// start runs the new version.
     pub fn install_on_quit(&mut self) {
         let (Some(how), Some(staged), Some(rel)) = (self.install.as_ref(), self.staged.as_ref(), self.release.as_ref()) else { return };
         if self.relaunch || !how.self_replace() || self.busy != Busy::No || !staged.is_file() {
+            return;
+        }
+        let write_fail = |msg: String| {
+            if let Some(p) = quit_failure_file() {
+                let _ = p.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::write(p, msg);
+            }
+        };
+        let Some(a) = how.asset_key().and_then(|k| rel.assets.get(k)) else {
+            let _ = std::fs::remove_file(staged);
+            let msg = format!("TermAI {} wasn't installed on close: the release has no file for this install.", rel.version);
+            self.staged = None;
+            write_fail(msg);
+            return;
+        };
+        if let Err(e) = verify_staged(staged, a) {
+            let _ = std::fs::remove_file(staged);
+            let msg = format!("TermAI {} wasn't installed on close: {e}", rel.version);
+            self.staged = None;
+            write_fail(msg);
             return;
         }
         if let Some(dst) = how.path() {
             match replace_file(staged, dst) {
                 Ok(()) => after_windows_update(&rel.version),
                 // Shown on the next start.
-                Err(e) => {
-                    if let Some(p) = quit_failure_file() {
-                        let _ = p.parent().map(std::fs::create_dir_all);
-                        let _ = std::fs::write(p, format!("TermAI {} wasn't installed on close: {e}", rel.version));
-                    }
-                }
+                Err(e) => write_fail(format!("TermAI {} wasn't installed on close: {e}", rel.version)),
             }
         }
     }
@@ -1135,7 +1229,7 @@ impl Updater {
     pub fn demo(&mut self, state: &str) {
         self.install = Some(Install::Binary(PathBuf::from(if cfg!(windows) { r"C:\Users\you\AppData\Local\Programs\TermAI\termai.exe" } else { "/home/you/.local/bin/termai" })));
         let mut assets = HashMap::new();
-        for k in ["windows-x86_64-exe", "linux-x86_64-bin"] {
+        for k in ["windows-x86_64-exe", "windows-aarch64-exe", "linux-x86_64-bin"] {
             assets.insert(k.to_string(), Asset { name: "termai".into(), url: String::new(), sha256: String::new(), size: 18_400_000 });
         }
         self.release = Some(Release {
@@ -1270,7 +1364,7 @@ mod tests {
         let base = serve(files.clone());
         let manifest = |file: &str| {
             let asset = format!(r#"{{"name":"{file}","url":"{base}/{file}","sha256":"{sha}","size":{}}}"#, program.len());
-            format!(r#"{{"version":"99.0.0","build":7,"notes":"- New","assets":{{"windows-x86_64-exe":{asset},"linux-x86_64-bin":{asset}}}}}"#)
+            format!(r#"{{"version":"99.0.0","build":7,"notes":"- New","assets":{{"windows-x86_64-exe":{asset},"windows-aarch64-exe":{asset},"linux-x86_64-bin":{asset}}}}}"#)
         };
         for (name, file) in [("good", format!("termai-e2e-{pid}")), ("bad", format!("bad-{pid}"))] {
             let m = manifest(&file);
@@ -1331,6 +1425,75 @@ mod tests {
         std::fs::write(&dst, b"old").unwrap();
         replace_file(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn apply_update_verifies_target_and_sha256() {
+        let d = std::env::temp_dir().join(format!("termai-apply-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("staged.bin");
+        let exe = d.join("termai.exe");
+        let other = d.join("other.exe");
+        let payload = b"verified-update-payload";
+        let sha = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, payload).as_ref());
+        let bad_sha = "0".repeat(64);
+        std::fs::write(&src, payload).unwrap();
+        std::fs::write(&exe, b"original-exe").unwrap();
+        std::fs::write(&other, b"innocent-file").unwrap();
+
+        // Refuses overwriting a file other than the running executable.
+        assert!(!apply_update_for(&src, &other, &sha, &exe));
+        assert_eq!(std::fs::read(&other).unwrap(), b"innocent-file");
+
+        // Refuses invalid or mismatched SHA-256 digests.
+        assert!(!apply_update_for(&src, &exe, "not-a-hash", &exe));
+        assert!(!apply_update_for(&src, &exe, &bad_sha, &exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"original-exe");
+
+        // Succeeds when dst canonicalizes to current_exe and src matches sha256.
+        assert!(apply_update_for(&src, &exe, &sha, &exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn install_on_quit_refuses_tampered_staged_file() {
+        let d = std::env::temp_dir().join(format!("termai-quit-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("termai.exe");
+        let staged = d.join("staged.exe");
+        let good = b"good-release";
+        let sha = data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, good).as_ref());
+        std::fs::write(&exe, b"old-exe").unwrap();
+        std::fs::write(&staged, b"tampered-release").unwrap();
+
+        let how = Install::Binary(exe.clone());
+        let mut assets = HashMap::new();
+        if let Some(k) = how.asset_key() {
+            assets.insert(k.to_string(), Asset { name: "staged.exe".into(), url: String::new(), sha256: sha.clone(), size: good.len() as u64 });
+        }
+        let ctx = egui::Context::default();
+        let mut u = Updater::with(&ctx, false, Source::default());
+        u.install = Some(how);
+        u.staged = Some(staged.clone());
+        u.release = Some(Release { version: "99.0.0".into(), build: 1, date: String::new(), notes: String::new(), url: String::new(), assets });
+
+        // Tampered file is refused and removed; exe is untouched.
+        u.install_on_quit();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-exe");
+        assert!(!staged.exists());
+        assert!(u.staged.is_none());
+
+        // Valid staged file installs cleanly on quit.
+        std::fs::write(&staged, good).unwrap();
+        u.staged = Some(staged.clone());
+        u.install_on_quit();
+        assert_eq!(std::fs::read(&exe).unwrap(), good);
+
+        if let Some(p) = quit_failure_file() {
+            let _ = std::fs::remove_file(p);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

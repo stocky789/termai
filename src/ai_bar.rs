@@ -164,7 +164,10 @@ pub fn bar_status(ui: &mut egui::Ui, s: &Session, max_w: f32, acts: &mut Vec<Act
         // input) puts the keyboard in the secure card.
         let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
         style::paint_icon(ui.painter(), r, Icon::Key, style::ACCENT_FG);
-        let t = format!("{text}  ·  Enter to type it securely");
+        let mut t = format!("{text}  ·  Enter to type it securely");
+        if !s.chat_queue.is_empty() {
+            t = format!("{t}  ·  {} queued", s.chat_queue.len());
+        }
         let w = (max_w - 70.0).max(40.0);
         let resp = ui.add(egui::Label::new(RichText::new(style::elide(ui, &t, style::ui_font(style::TS_MICRO), w)).size(style::TS_MICRO).color(style::ACCENT_FG)).sense(Sense::click()));
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show the secure prompt").clicked() {
@@ -188,6 +191,9 @@ pub fn bar_status(ui: &mut egui::Ui, s: &Session, max_w: f32, acts: &mut Vec<Act
     if let Some(e) = busy_secs(&ctx, s, now).filter(|_| !waiting) {
         t = format!("{t}  ·  {}", elapsed_label(e));
     }
+    if !s.chat_queue.is_empty() {
+        t = format!("{t}  ·  {} queued", s.chat_queue.len());
+    }
     let w = (max_w - 70.0).max(40.0);
     ui.label(RichText::new(style::elide(ui, &t, style::ui_font(style::TS_MICRO), w)).size(style::TS_MICRO).color(if waiting { style::WARNING } else { style::TEXT_SECONDARY }));
     if busy(s) && quiet_link(ui, "Stop", "Stop the AI").clicked() {
@@ -209,6 +215,123 @@ fn quiet_link(ui: &mut egui::Ui, text: &str, tip: &str) -> egui::Response {
     }
     ui.painter().galley_with_override_text_color(rect.min + vec2(6.0, 3.0), g, style::mix(style::TEXT_SECONDARY, style::TEXT_PRIMARY, t));
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact icon-only action button inside a queued-message pill.
+fn queue_icon_btn(ui: &mut egui::Ui, icon: Icon, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+    let t = style::hover_t(ui, &resp);
+    if t > 0.0 {
+        ui.painter().rect_filled(rect, CornerRadius::same(style::R_XS), style::BG_HOVER.gamma_multiply(t));
+    }
+    let col = style::mix(style::TEXT_TERTIARY, style::TEXT_PRIMARY, t);
+    style::paint_icon(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(12.0, 12.0)), icon, col);
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Sleek queued-messages tray shown inside the composer above attachments and the input
+/// whenever follow-up messages are waiting to be sent.
+fn queued_tray(ui: &mut egui::Ui, s: &Session, id: u64, is_busy: bool, acts: &mut Vec<Act>) {
+    if s.chat_queue.is_empty() {
+        return;
+    }
+    let count = s.chat_queue.len();
+    let paused = s.chat_queue_paused;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+        let accent = if paused { style::WARNING } else { style::AI_FG };
+        ui.painter().circle_filled(dot_rect.center(), 3.0, accent);
+        let title = if paused {
+            format!("Queued ({count}) · Paused")
+        } else {
+            format!("Queued ({count})")
+        };
+        let col = if paused { style::WARNING } else { style::TEXT_SECONDARY };
+        ui.label(RichText::new(title).font(style::sb(style::TS_MICRO)).color(col));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if quiet_link(ui, "Clear", "Clear all queued messages").clicked() {
+                acts.push(Act::QueueClear);
+            }
+            if paused && !is_busy && quiet_link(ui, "Send next", "Send the next queued message now").clicked() {
+                acts.push(Act::QueueSendNow);
+            }
+        });
+    });
+
+    let draw_rows = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (i, q) in s.chat_queue.iter().enumerate() {
+            egui::Frame::new()
+                .fill(style::bg_elevated())
+                .stroke(Stroke::new(1.0, style::border_subtle()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin { left: 8, right: 6, top: 4, bottom: 4 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let badge_bg = if paused { style::warning_soft() } else { style::ai_soft_bg() };
+                        let badge_fg = if paused { style::WARNING } else { style::AI_FG };
+                        let (brect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        ui.painter().rect_filled(brect, CornerRadius::same(4), badge_bg);
+                        ui.painter().text(brect.center(), egui::Align2::CENTER_CENTER, (i + 1).to_string(), style::sb(style::TS_MICRO), badge_fg);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if queue_icon_btn(ui, Icon::Close, "Remove from queue").clicked() {
+                                acts.push(Act::QueueRemove(i));
+                            }
+                            if quiet_link(ui, "Edit", "Move back to input to edit").clicked() {
+                                acts.push(Act::QueueEdit(i));
+                            }
+                            if i > 0 && queue_icon_btn(ui, Icon::Up, "Move up in queue").clicked() {
+                                acts.push(Act::QueueMoveUp(i));
+                            }
+                            if !q.files.is_empty() {
+                                let n = q.files.len();
+                                let chip_tip = if n == 1 { "1 attachment".to_string() } else { format!("{n} attachments") };
+                                egui::Frame::new()
+                                    .fill(style::bg_overlay())
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let (ir, _) = ui.allocate_exact_size(vec2(10.0, 12.0), Sense::hover());
+                                        style::paint_icon(ui.painter(), egui::Rect::from_center_size(ir.center(), vec2(10.0, 10.0)), Icon::Attach, style::TEXT_SECONDARY);
+                                        ui.label(RichText::new(n.to_string()).size(style::TS_MICRO).color(style::TEXT_SECONDARY));
+                                    })
+                                    .response
+                                    .on_hover_text(chip_tip);
+                            }
+                            let avail = (ui.available_width() - 4.0).max(24.0);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let raw = q.text.trim();
+                                let one_line_preview = if raw.is_empty() {
+                                    "(attachment)".to_string()
+                                } else {
+                                    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                                };
+                                let shown = style::elide(ui, &one_line_preview, style::ui_font(style::TS_SMALL), avail);
+                                let lbl = ui.add(egui::Label::new(RichText::new(shown).size(style::TS_SMALL).color(style::TEXT_PRIMARY)).sense(Sense::hover()));
+                                if !raw.is_empty() {
+                                    lbl.on_hover_text(raw);
+                                }
+                            });
+                        });
+                    });
+                });
+        }
+    };
+
+    if count > 3 {
+        egui::ScrollArea::vertical().id_salt(("chat_queue", id)).max_height(104.0).show(ui, |ui| {
+            draw_rows(ui, acts);
+        });
+    } else {
+        draw_rows(ui, acts);
+    }
 }
 
 /// New chat and the ⋯ menu on the bar's top line (AI mode; right-to-left layout).
@@ -273,13 +396,17 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
             format!("Chat  ·  sees the recent output of {}", s.title)
         };
         crate::termview::bar_strip(ui, s, true, &strip, None, acts);
+        let is_busy = busy(s);
         let hint = if waiting {
             "Enter to approve, or type to steer the agent"
+        } else if is_busy {
+            "Queue a follow-up message (Enter)…"
         } else if s.agent_mode {
             "Give the agent a goal, or type / for commands"
         } else {
             "Ask about this session, or type / for commands"
         };
+        queued_tray(ui, s, id, is_busy, acts);
         crate::attach::strip(ui, &mut s.chat_attach);
         let r = ui.add(
             egui::TextEdit::multiline(&mut s.chat_input)
@@ -311,17 +438,24 @@ pub fn composer(ui: &mut egui::Ui, s: &mut Session, info: &PanelInfo, input_bg: 
                 s.chat_input.pop();
             }
         }
-        let busy = busy(s);
         ui.horizontal(|ui| {
             ui.set_height(style::H_CONTROL);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = style::SP_4;
-                if busy {
+                let can = !s.chat_input.trim().is_empty() || !s.chat_attach.is_empty();
+                if is_busy {
                     if ap::round_btn(ui, Icon::Stop, false, "Stop the AI").clicked() {
                         acts.push(Act::StopAgent);
                     }
+                    let tip = if waiting {
+                        "Steer the agent (Enter)"
+                    } else {
+                        "Queue follow-up (Enter)"
+                    };
+                    if ap::round_btn(ui, Icon::Send, can, tip).clicked() && can {
+                        acts.push(Act::SendChat);
+                    }
                 } else {
-                    let can = !s.chat_input.trim().is_empty() || !s.chat_attach.is_empty();
                     let tip = if s.agent_mode { "Start the agent (Enter)" } else { "Send (Enter)" };
                     if ap::round_btn(ui, Icon::Send, can, tip).clicked() && can {
                         acts.push(Act::SendChat);
