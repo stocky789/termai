@@ -167,15 +167,31 @@ fn paint_mark(p: &egui::Painter, c: egui::Pos2, mark: Mark, now: f64) {
     }
 }
 
+/// Hover button shown on the right edge of a sidebar row (in place of its age note).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowAction {
+    icon: Icon,
+    tip: &'static str,
+}
+
+fn row_action(key: &Key, archived: bool) -> RowAction {
+    match key {
+        Key::Live(_) => RowAction { icon: Icon::Close, tip: "Close and archive this thread" },
+        Key::Saved(_) if archived => RowAction { icon: Icon::Vault, tip: "Unarchive this thread" },
+        Key::Saved(_) => RowAction { icon: Icon::Vault, tip: "Archive this thread" },
+    }
+}
+
 /// A thread row: mark, title and (when there is one) the line under it, the short
-/// note at the right; the selected one raised with an accent bar. `closable`: a close
-/// button while hovered (in place of the note). Returns (row, close clicked).
-fn thread_row(ui: &mut egui::Ui, r: &Row, closable: bool, reserve: f32, now: f64) -> (egui::Response, bool) {
+/// note at the right; the selected one raised with an accent bar. `action`: a hover
+/// button on the right (in place of the note). Returns (row, action clicked).
+fn thread_row(ui: &mut egui::Ui, r: &Row, action: Option<RowAction>, reserve: f32, now: f64) -> (egui::Response, bool) {
     let two = !r.sub.is_empty();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if two { ROW_H2 } else { ROW_H }), Sense::click());
-    let t = style::hover_t(ui, &resp);
-    let inside = ui.rect_contains_pointer(rect);
+    let hot = resp.hovered() || ui.rect_contains_pointer(rect);
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hover_t"), hot, style::ANIM_HOVER);
     let cr = CornerRadius::same(style::R_SM);
+    let show_action = action.is_some() && hot;
     {
         let p = ui.painter();
         if r.checked {
@@ -198,7 +214,7 @@ fn thread_row(ui: &mut egui::Ui, r: &Row, closable: bool, reserve: f32, now: f64
         let x = rect.left() + 28.0;
         let sf = style::ui_font(style::TS_SMALL);
         let mut right = rect.right() - reserve - 8.0;
-        if closable && inside {
+        if show_action {
             right -= 22.0;
         } else if !r.meta.is_empty() {
             let g = p.layout_no_wrap(r.meta.clone(), sf.clone(), style::TEXT_TERTIARY);
@@ -209,30 +225,30 @@ fn thread_row(ui: &mut egui::Ui, r: &Row, closable: bool, reserve: f32, now: f64
         let fg = if r.selected { style::TEXT_PRIMARY } else { style::mix(style::TEXT_SECONDARY, style::TEXT_PRIMARY, t.max(0.6)) };
         p.text(pos2(x, ty), egui::Align2::LEFT_CENTER, style::elide(ui, &r.title, tf.clone(), right - x), tf, fg);
         if two {
-            let w = rect.right() - reserve - 8.0 - x;
-            p.text(pos2(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, style::elide(ui, &r.sub, sf.clone(), w), sf, style::TEXT_TERTIARY);
+            let sub_right = rect.right() - reserve - 8.0 - if show_action { 22.0 } else { 0.0 };
+            p.text(pos2(x, rect.top() + 28.0), egui::Align2::LEFT_CENTER, style::elide(ui, &r.sub, sf.clone(), sub_right - x), sf, style::TEXT_TERTIARY);
         }
     }
     if matches!(r.mark, Mark::Busy | Mark::Remote) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
-    let mut closed = false;
-    if closable && inside {
+    let mut act_clicked = false;
+    if let (Some(act), true) = (action, show_action) {
         let cr_rect = Rect::from_center_size(pos2(rect.right() - 15.0, rect.center().y), vec2(20.0, 20.0));
-        let cresp = ui.interact(cr_rect, resp.id.with("close"), Sense::click());
+        let cresp = ui.interact(cr_rect, resp.id.with("action"), Sense::click());
         let p = ui.painter();
         if cresp.hovered() {
             p.rect_filled(cr_rect, CornerRadius::same(style::R_XS), style::BG_ACTIVE);
         }
-        style::paint_icon(p, cr_rect.shrink(4.0), Icon::Close, if cresp.hovered() { style::TEXT_PRIMARY } else { style::TEXT_SECONDARY });
-        // The SFTP "Files" sub-row closes just the browser; a thread row closes and archives.
-        closed = cresp.on_hover_text(if r.title == "Files" { "Close file browser" } else { "Close and archive this thread" }).clicked();
+        let shrink = if act.icon == Icon::Close { 4.0 } else { 3.0 };
+        style::paint_icon(p, cr_rect.shrink(shrink), act.icon, if cresp.hovered() { style::TEXT_PRIMARY } else { style::TEXT_SECONDARY });
+        act_clicked = cresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(act.tip).clicked();
     }
     style::focus_ring(ui, &resp, rect, style::R_SM);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Link, true, r.selected, &r.title));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = if r.tip.is_empty() { resp } else { resp.on_hover_text(&r.tip) };
-    (resp, closed)
+    (resp, act_clicked)
 }
 
 /// The row being renamed: a text field in its place.
@@ -391,11 +407,11 @@ impl App {
                     }
                     for (row, files) in &live {
                         let Key::Live(sid) = row.key else { continue };
-                        self.list_row(ui, row, true, &[], now, &mut nav);
+                        self.list_row(ui, row, &[], now, &mut nav);
                         if *files {
                             let r = Row { key: row.key.clone(), title: "Files".into(), sub: String::new(), meta: String::new(), mark: Mark::Dot(style::TEXT_TERTIARY), selected: self.active == Active::Sftp(sid), checked: false, tip: "Browsing files with SFTP".into() };
                             ui.indent(("files", sid), |ui| {
-                                let (resp, closed) = thread_row(ui, &r, true, 0.0, now);
+                                let (resp, closed) = thread_row(ui, &r, Some(RowAction { icon: Icon::Close, tip: "Close file browser" }), 0.0, now);
                                 if closed {
                                     nav = Some(Nav::CloseFiles(sid));
                                 } else if resp.clicked() {
@@ -414,7 +430,7 @@ impl App {
                             group_header(ui, g);
                         }
                         let row = saved_row(m, now_s, shown_paused.as_deref() == Some(m.id.as_str()), self.thread_sel.contains(&m.id));
-                        self.list_row(ui, &row, false, &order, now, &mut nav);
+                        self.list_row(ui, &row, &order, now, &mut nav);
                     }
                     let n = order.len();
                     if live.is_empty() && n == 0 {
@@ -433,115 +449,122 @@ impl App {
     }
 
     /// One list row with its rename field, menu and clicks.
-    fn list_row(&self, ui: &mut egui::Ui, row: &Row, live: bool, order: &[String], now: f64, nav: &mut Option<Nav>) {
-        if let Some((key, buf)) = &self.thread_rename {
-            if *key == row.key {
-                let mut b = buf.clone();
-                rename_row(ui, key, &mut b, nav);
-                if nav.is_none() && b != *buf {
-                    *nav = Some(Nav::Rename(key.clone(), b));
+    fn list_row(&self, ui: &mut egui::Ui, row: &Row, order: &[String], now: f64, nav: &mut Option<Nav>) {
+        ui.push_id(&row.key, |ui| {
+            if let Some((key, buf)) = &self.thread_rename {
+                if *key == row.key {
+                    let mut b = buf.clone();
+                    rename_row(ui, key, &mut b, nav);
+                    if nav.is_none() && b != *buf {
+                        *nav = Some(Nav::Rename(key.clone(), b));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        let (resp, closed) = thread_row(ui, row, live, 0.0, now);
-        match &row.key {
-            Key::Live(sid) => {
-                let sid = *sid;
-                if closed || resp.middle_clicked() {
-                    *nav = Some(Nav::ArchiveLive(sid));
-                } else if resp.clicked() {
-                    *nav = Some(Nav::Show(Active::Session(sid)));
-                }
-                let s = self.sessions.iter().find(|s| s.id == sid);
-                let ssh = s.is_some_and(|s| !s.is_local && s.status == Status::Connected);
-                let can_reconnect = s.is_some_and(|s| (s.is_local && !s.handoff) || s.host_id.is_some());
-                let title = row.title.clone();
-                style::context_menu(&resp, |ui| {
-                    ui.set_min_width(220.0);
-                    if style::menu_item(ui, Some(Icon::Edit), "Rename…", "", false).clicked() {
-                        *nav = Some(Nav::Rename(row.key.clone(), title.clone()));
-                    }
-                    if style::menu_item_ex(ui, Some(Icon::Refresh), "Reconnect", "", false, can_reconnect).clicked() {
-                        *nav = Some(Nav::Reconnect(sid));
-                    }
-                    if ssh && style::menu_item(ui, Some(Icon::Folder), "Browse files (SFTP)", "Ctrl+Shift+S", false).clicked() {
-                        *nav = Some(Nav::Files(sid));
-                    }
-                    style::menu_separator(ui);
-                    if style::menu_item(ui, Some(Icon::Vault), "Close and archive", "", false).clicked() {
+            let archived = match &row.key {
+                Key::Saved(id) => self.threads.get(id).is_some_and(|m| m.archived),
+                Key::Live(_) => false,
+            };
+            let (resp, act_clicked) = thread_row(ui, row, Some(row_action(&row.key, archived)), 0.0, now);
+            match &row.key {
+                Key::Live(sid) => {
+                    let sid = *sid;
+                    if act_clicked || resp.middle_clicked() {
                         *nav = Some(Nav::ArchiveLive(sid));
+                    } else if resp.clicked() {
+                        *nav = Some(Nav::Show(Active::Session(sid)));
                     }
-                    if style::menu_item(ui, Some(Icon::Close), "Close and pause", "Ctrl+Shift+W", false).clicked() {
-                        *nav = Some(Nav::Close(sid));
-                    }
-                });
-            }
-            Key::Saved(id) => {
-                if resp.clicked() {
-                    let m = ui.input(|i| i.modifiers);
-                    *nav = Some(if m.shift && self.thread_anchor.is_some() {
-                        // From the last picked row to this one, in the list's order.
-                        let a = self.thread_anchor.as_ref().and_then(|x| order.iter().position(|o| o == x));
-                        let b = order.iter().position(|o| o == id);
-                        match (a, b) {
-                            (Some(a), Some(b)) => Nav::SetSel(order[a.min(b)..=a.max(b)].to_vec()),
-                            _ => Nav::Toggle(id.clone()),
+                    let s = self.sessions.iter().find(|s| s.id == sid);
+                    let ssh = s.is_some_and(|s| !s.is_local && s.status == Status::Connected);
+                    let can_reconnect = s.is_some_and(|s| (s.is_local && !s.handoff) || s.host_id.is_some());
+                    let title = row.title.clone();
+                    style::context_menu(&resp, |ui| {
+                        ui.set_min_width(220.0);
+                        if style::menu_item(ui, Some(Icon::Edit), "Rename…", "", false).clicked() {
+                            *nav = Some(Nav::Rename(row.key.clone(), title.clone()));
                         }
-                    } else if m.command {
-                        Nav::Toggle(id.clone())
-                    } else {
-                        Nav::ShowSaved(id.clone())
-                    });
-                } else if resp.double_clicked() {
-                    *nav = Some(Nav::Resume(id.clone()));
-                }
-                let archived = self.threads.get(id).is_some_and(|m| m.archived);
-                let bulk = row.checked && self.thread_sel.len() > 1;
-                let sel = &self.thread_sel;
-                style::context_menu(&resp, |ui| {
-                    ui.set_min_width(220.0);
-                    if bulk {
-                        let n = sel.len();
-                        let all_archived = sel.iter().all(|x| self.threads.get(x).is_some_and(|m| m.archived));
-                        let label = if all_archived { format!("Unarchive {n} threads") } else { format!("Archive {n} threads") };
-                        if style::menu_item(ui, Some(Icon::Vault), &label, "", false).clicked() {
-                            *nav = Some(Nav::Archive(sel.clone(), !all_archived));
+                        if style::menu_item_ex(ui, Some(Icon::Refresh), "Reconnect", "", false, can_reconnect).clicked() {
+                            *nav = Some(Nav::Reconnect(sid));
                         }
-                        if style::menu_item(ui, Some(Icon::Close), "Clear selection", "Esc", false).clicked() {
-                            *nav = Some(Nav::ClearSel);
+                        if ssh && style::menu_item(ui, Some(Icon::Folder), "Browse files (SFTP)", "Ctrl+Shift+S", false).clicked() {
+                            *nav = Some(Nav::Files(sid));
                         }
                         style::menu_separator(ui);
-                        if style::menu_item(ui, Some(Icon::Trash), &format!("Delete {n} threads…"), "", true).clicked() {
-                            *nav = Some(Nav::Delete(sel.clone(), format!("{n} threads")));
+                        if style::menu_item(ui, Some(Icon::Vault), "Close and archive", "", false).clicked() {
+                            *nav = Some(Nav::ArchiveLive(sid));
                         }
-                        return;
-                    }
-                    if style::menu_item(ui, Some(Icon::Play), "Resume (reconnect)", "", false).clicked() {
+                        if style::menu_item(ui, Some(Icon::Close), "Close and pause", "Ctrl+Shift+W", false).clicked() {
+                            *nav = Some(Nav::Close(sid));
+                        }
+                    });
+                }
+                Key::Saved(id) => {
+                    if act_clicked || (!archived && resp.middle_clicked()) {
+                        *nav = Some(Nav::Archive(vec![id.clone()], !archived));
+                    } else if resp.clicked() {
+                        let m = ui.input(|i| i.modifiers);
+                        *nav = Some(if m.shift && self.thread_anchor.is_some() {
+                            // From the last picked row to this one, in the list's order.
+                            let a = self.thread_anchor.as_ref().and_then(|x| order.iter().position(|o| o == x));
+                            let b = order.iter().position(|o| o == id);
+                            match (a, b) {
+                                (Some(a), Some(b)) => Nav::SetSel(order[a.min(b)..=a.max(b)].to_vec()),
+                                _ => Nav::Toggle(id.clone()),
+                            }
+                        } else if m.command {
+                            Nav::Toggle(id.clone())
+                        } else {
+                            Nav::ShowSaved(id.clone())
+                        });
+                    } else if resp.double_clicked() {
                         *nav = Some(Nav::Resume(id.clone()));
                     }
-                    if style::menu_item(ui, Some(Icon::Edit), "Rename…", "", false).clicked() {
-                        *nav = Some(Nav::Rename(row.key.clone(), row.title.clone()));
-                    }
-                    if style::menu_item(ui, Some(Icon::Copy), "Copy as Markdown", "", false).clicked() {
-                        *nav = Some(Nav::Copy(id.clone()));
-                    }
-                    if style::menu_item(ui, Some(Icon::Download), "Export transcript…", "", false).clicked() {
-                        *nav = Some(Nav::Export(id.clone()));
-                    }
-                    if style::menu_item(ui, Some(Icon::Vault), if archived { "Unarchive" } else { "Archive" }, "", false).clicked() {
-                        *nav = Some(Nav::Archive(vec![id.clone()], !archived));
-                    }
-                    if style::menu_item(ui, Some(Icon::Check), if row.checked { "Deselect" } else { "Select" }, "Ctrl+click", false).clicked() {
-                        *nav = Some(Nav::Toggle(id.clone()));
-                    }
-                    style::menu_separator(ui);
-                    if style::menu_item(ui, Some(Icon::Trash), "Delete…", "", true).clicked() {
-                        *nav = Some(Nav::Delete(vec![id.clone()], format!("\u{201c}{}\u{201d}", row.title)));
-                    }
-                });
+                    let bulk = row.checked && self.thread_sel.len() > 1;
+                    let sel = &self.thread_sel;
+                    style::context_menu(&resp, |ui| {
+                        ui.set_min_width(220.0);
+                        if bulk {
+                            let n = sel.len();
+                            let all_archived = sel.iter().all(|x| self.threads.get(x).is_some_and(|m| m.archived));
+                            let label = if all_archived { format!("Unarchive {n} threads") } else { format!("Archive {n} threads") };
+                            if style::menu_item(ui, Some(Icon::Vault), &label, "", false).clicked() {
+                                *nav = Some(Nav::Archive(sel.clone(), !all_archived));
+                            }
+                            if style::menu_item(ui, Some(Icon::Close), "Clear selection", "Esc", false).clicked() {
+                                *nav = Some(Nav::ClearSel);
+                            }
+                            style::menu_separator(ui);
+                            if style::menu_item(ui, Some(Icon::Trash), &format!("Delete {n} threads…"), "", true).clicked() {
+                                *nav = Some(Nav::Delete(sel.clone(), format!("{n} threads")));
+                            }
+                            return;
+                        }
+                        if style::menu_item(ui, Some(Icon::Play), "Resume (reconnect)", "", false).clicked() {
+                            *nav = Some(Nav::Resume(id.clone()));
+                        }
+                        if style::menu_item(ui, Some(Icon::Edit), "Rename…", "", false).clicked() {
+                            *nav = Some(Nav::Rename(row.key.clone(), row.title.clone()));
+                        }
+                        if style::menu_item(ui, Some(Icon::Copy), "Copy as Markdown", "", false).clicked() {
+                            *nav = Some(Nav::Copy(id.clone()));
+                        }
+                        if style::menu_item(ui, Some(Icon::Download), "Export transcript…", "", false).clicked() {
+                            *nav = Some(Nav::Export(id.clone()));
+                        }
+                        if style::menu_item(ui, Some(Icon::Vault), if archived { "Unarchive" } else { "Archive" }, "", false).clicked() {
+                            *nav = Some(Nav::Archive(vec![id.clone()], !archived));
+                        }
+                        if style::menu_item(ui, Some(Icon::Check), if row.checked { "Deselect" } else { "Select" }, "Ctrl+click", false).clicked() {
+                            *nav = Some(Nav::Toggle(id.clone()));
+                        }
+                        style::menu_separator(ui);
+                        if style::menu_item(ui, Some(Icon::Trash), "Delete…", "", true).clicked() {
+                            *nav = Some(Nav::Delete(vec![id.clone()], format!("\u{201c}{}\u{201d}", row.title)));
+                        }
+                    });
+                }
             }
-        }
+        });
     }
 
     /// The saved thread shown paused right now (it is highlighted in the lists).
@@ -637,7 +660,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 2.0;
             for m in order.iter().filter_map(|x| self.threads.get(x)) {
                 let row = saved_row(m, now_s, shown_paused.as_deref() == Some(m.id.as_str()), self.thread_sel.contains(&m.id));
-                self.list_row(ui, &row, false, &order, now, nav);
+                self.list_row(ui, &row, &order, now, nav);
             }
         });
     }
@@ -953,7 +976,7 @@ impl App {
                                     if !m.preview.is_empty() {
                                         row.sub = format!("{} · {}", row.sub, m.preview);
                                     }
-                                    let (resp, _) = thread_row(ui, &row, false, 104.0, 0.0);
+                                    let (resp, _) = thread_row(ui, &row, None, 104.0, 0.0);
                                     let r = Rect::from_min_max(pos2(resp.rect.right() - 104.0, resp.rect.top()), pos2(resp.rect.right() - 8.0, resp.rect.bottom()));
                                     let mut a = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
                                     if btn(Kind::Secondary, "Resume").icon(Icon::Play).small().ui(&mut a).clicked() {
@@ -1142,7 +1165,7 @@ pub(crate) fn reconnect_button(ui: &mut egui::Ui, sid: u64, small: bool, choices
 
 #[cfg(test)]
 mod tests {
-    use super::parse_address;
+    use super::*;
 
     #[test]
     fn parses_reconnect_addresses() {
@@ -1155,5 +1178,76 @@ mod tests {
         for bad in ["", "  ", "a b", "host:", "host:0", "host:99999", ":22", "[]:22", "[::1]x"] {
             assert_eq!(p(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sidebar_row_actions_cover_live_saved_and_archived() {
+        assert_eq!(row_action(&Key::Live(1), false), RowAction { icon: Icon::Close, tip: "Close and archive this thread" });
+        assert_eq!(row_action(&Key::Saved("t1".into()), false), RowAction { icon: Icon::Vault, tip: "Archive this thread" });
+        assert_eq!(row_action(&Key::Saved("t1".into()), true), RowAction { icon: Icon::Vault, tip: "Unarchive this thread" });
+    }
+
+    #[test]
+    fn saved_row_hover_button_can_be_clicked_without_selecting_row() {
+        let ctx = egui::Context::default();
+        let row = Row {
+            key: Key::Saved("t1".into()),
+            title: "ping google.com -t".into(),
+            sub: "Local · powershell".into(),
+            meta: "10h".into(),
+            mark: Mark::Paused,
+            selected: false,
+            checked: false,
+            tip: "Local · shell only · 10h ago".into(),
+        };
+        let action = Some(row_action(&row.key, false));
+        let mut row_rect = Rect::NOTHING;
+
+        let run = |events: Vec<egui::Event>, row_rect: &mut Rect| -> (bool, bool) {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(264.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            input.time = Some(1.0);
+            let mut clicked_row = false;
+            let mut clicked_act = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::left("test_sidebar").exact_size(264.0).show(ui, |ui| {
+                    let (resp, act) = thread_row(ui, &row, action, 0.0, 1.0);
+                    *row_rect = resp.rect;
+                    clicked_row = resp.clicked();
+                    clicked_act = act;
+                });
+            });
+            out.textures_delta.clear();
+            (clicked_row, clicked_act)
+        };
+
+        // Frame 1: lay out row.
+        let _ = run(vec![], &mut row_rect);
+        let btn_pos = pos2(row_rect.right() - 15.0, row_rect.center().y);
+
+        // Frame 2: hover over the row's action button area so it appears.
+        let (r, a) = run(vec![egui::Event::PointerMoved(btn_pos)], &mut row_rect);
+        assert!(!r && !a);
+
+        // Frame 3: press and release on the action button.
+        let _ = run(
+            vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton { pos: btn_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            &mut row_rect,
+        );
+        let (r, a) = run(
+            vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton { pos: btn_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+            &mut row_rect,
+        );
+        assert!(a, "clicking the right-edge hover button on a saved row should trigger its archive action");
+        assert!(!r, "clicking the action button should not also count as clicking the row");
     }
 }
