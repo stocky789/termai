@@ -21,6 +21,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.4.0] - 2026-12-21
+
 ### Minor Feature
 
 - Type **@** in the AI input to mention another thread. A list of your threads shows up, most recently used first, and you can pick one with the arrow keys and Enter. The AI gets a short summary of that thread and can read the whole thing if it needs more. On the New thread screen the same list also shows your hosts.
