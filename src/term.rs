@@ -483,6 +483,12 @@ pub struct Block {
     /// Folded to one header row. None follows the default (AI blocks fold, the
     /// person's own commands don't); Some is what the person (or the AI panel) chose.
     pub collapsed: Option<bool>,
+    /// The output as a table (docker ps, kubectl get, …; blockfmt.rs) and the row
+    /// its text starts on.
+    pub table: Option<std::sync::Arc<crate::blockfmt::Table>>,
+    table_first: i64,
+    /// The person asked for the program's own output instead of the table.
+    pub raw: bool,
 }
 
 impl Block {
@@ -505,6 +511,9 @@ impl Block {
             output_text_lines: 0,
             dismissed: false,
             collapsed: None,
+            table: None,
+            table_first: 0,
+            raw: false,
         }
     }
     /// Whether the block is drawn folded: one header row instead of its prompt,
@@ -539,9 +548,10 @@ impl Block {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
     Block(u64),
-    /// The row, and how many times the screen had been cleared then (a later
-    /// clear wipes the rows it was on).
-    Row(i64, u32),
+    /// The row, how many times the screen had been cleared then (a later clear
+    /// wipes the rows it was on), and how many times the history had been rewrapped
+    /// to a new width (the row's text may have moved since).
+    Row(i64, u32, u32),
 }
 
 /// An AI card the caller draws into the timeline (ai_timeline.rs): `rows` view lines
@@ -627,6 +637,20 @@ pub struct Terminal {
     pub next_is_ai: bool,
     /// Rows from here on are hidden while TermAI's hooks are typed in (cleared at the next prompt).
     pub hide_from: Option<(i64, f64)>,
+    /// The lowest row of the live screen holding anything (absolute), worked out after
+    /// each chunk of output. A program that moves the cursor up to redraw its progress
+    /// lines (docker pull, compose up) leaves its rows below the cursor: the running
+    /// block still ends there, so the view doesn't jump at every redraw.
+    ink_abs: i64,
+    /// The width the view wants, waiting to settle before the history is rewrapped
+    /// to it (cols, rows, since).
+    pending_size: Option<(u16, u16, f64)>,
+    /// The grid has had a real size from the view.
+    sized: bool,
+    /// How many times the history was rewrapped to a new width, and the latest
+    /// rewraps (for anchors taken before them).
+    rewrapped: u32,
+    rewraps: std::collections::VecDeque<Rewrap>,
     /// Pinned input editor and other per-session view state (see termview.rs).
     pub view: crate::termview::ViewState,
 }
@@ -654,6 +678,107 @@ const TAIL_ROWS: i64 = 4;
 /// The smallest grid a rect resizes the terminal to (smaller rects keep the last size).
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 3;
+/// Seconds a new width must hold before the history is rewrapped to it.
+const RESIZE_SETTLE: f64 = 0.12;
+
+/// One rewrap of the history to a new width (`Terminal::rewrap`): where each old
+/// row's text went.
+#[derive(Clone, Debug)]
+struct Rewrap {
+    /// The old absolute row of `starts[0]`.
+    first: i64,
+    /// Per old row from `first`: the new row its line starts on, and the row's offset
+    /// in that line (in cells).
+    starts: Vec<(i64, u32)>,
+    /// The new width and the old one.
+    cols: i64,
+    old_cols: u16,
+    /// How far rows after the rewritten ones moved.
+    shift: i64,
+}
+
+impl Rewrap {
+    /// The new place of old cell (`a`, `col`).
+    fn cell(&self, a: i64, col: u16) -> (i64, u16) {
+        if a < self.first {
+            return (a, col);
+        }
+        match self.starts.get((a - self.first) as usize) {
+            Some(&(start, off)) => {
+                let o = off as i64 + col as i64;
+                (start + o / self.cols, (o % self.cols) as u16)
+            }
+            None => (a + self.shift, (col as i64).min(self.cols - 1) as u16),
+        }
+    }
+    /// The new row of old row `a`'s first cell.
+    fn row(&self, a: i64) -> i64 {
+        self.cell(a, 0).0
+    }
+    /// The last new row old row `a`'s text reaches (what follows the row follows this).
+    fn row_last(&self, a: i64) -> i64 {
+        if a < self.first {
+            return a;
+        }
+        let wraps_on = self.starts.get((a + 1 - self.first) as usize).is_some_and(|n| n.1 > 0);
+        if wraps_on {
+            // Its line goes on: the row's own last cell.
+            self.cell(a, self.old_cols.saturating_sub(1)).0
+        } else {
+            // The row ends its line: up to the row before the next line starts.
+            self.row(a).max(self.row(a + 1) - 1)
+        }
+    }
+}
+
+/// Writes one row's cells as text with SGR attributes (`pen`: the attributes last
+/// written). A row that doesn't wrap loses its trailing blanks; a wrapped one keeps
+/// every cell, its line goes on in the next row.
+fn encode_row(buf: &mut Vec<u8>, cells: &[vt100::Cell], wrapped: bool, pen: &mut Option<Pen>) {
+    let blank = |c: &vt100::Cell| (c.contents().is_empty() || c.contents() == " ") && c.bgcolor() == vt100::Color::Default && !c.inverse() && !c.underline();
+    let n = if wrapped { cells.len() } else { cells.iter().rposition(|c| !blank(c)).map(|i| i + 1).unwrap_or(0) };
+    for c in &cells[..n] {
+        if c.is_wide_continuation() {
+            continue;
+        }
+        let now = pen_of(c);
+        if pen.as_ref() != Some(&now) {
+            buf.extend_from_slice(&sgr_of(c));
+            *pen = Some(now);
+        }
+        let t = c.contents();
+        buf.extend_from_slice(if t.is_empty() { b" " } else { t.as_bytes() });
+    }
+}
+
+/// A cell's attributes (fg, bg, bold, dim, italic, underline, inverse), to compare.
+type Pen = (vt100::Color, vt100::Color, bool, bool, bool, bool, bool);
+
+fn pen_of(c: &vt100::Cell) -> Pen {
+    (c.fgcolor(), c.bgcolor(), c.bold(), c.dim(), c.italic(), c.underline(), c.inverse())
+}
+
+/// The SGR sequence that sets exactly a cell's attributes.
+fn sgr_of(c: &vt100::Cell) -> Vec<u8> {
+    let mut s = String::from("\x1b[0");
+    for (on, code) in [(c.bold(), "1"), (c.dim(), "2"), (c.italic(), "3"), (c.underline(), "4"), (c.inverse(), "7")] {
+        if on {
+            s.push(';');
+            s.push_str(code);
+        }
+    }
+    for (col, base) in [(c.fgcolor(), 30u8), (c.bgcolor(), 40u8)] {
+        match col {
+            vt100::Color::Default => {}
+            vt100::Color::Idx(i) if i < 8 => s.push_str(&format!(";{}", base + i)),
+            vt100::Color::Idx(i) if i < 16 => s.push_str(&format!(";{}", base + 60 + i - 8)),
+            vt100::Color::Idx(i) => s.push_str(&format!(";{};5;{i}", base + 8)),
+            vt100::Color::Rgb(r, g, b) => s.push_str(&format!(";{};2;{r};{g};{b}", base + 8)),
+        }
+    }
+    s.push('m');
+    s.into_bytes()
+}
 
 impl Terminal {
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
@@ -692,6 +817,11 @@ impl Terminal {
             submitted: None,
             next_is_ai: false,
             hide_from: None,
+            ink_abs: 0,
+            pending_size: None,
+            sized: false,
+            rewrapped: 0,
+            rewraps: Default::default(),
             view: Default::default(),
         }
     }
@@ -749,6 +879,44 @@ impl Terminal {
         self.base_abs() + self.parser.screen().cursor_position().0 as i64
     }
 
+    /// Where the live output ends: the cursor's row, or a row below it that still holds
+    /// text (a program redrawing the lines above, see `ink_abs`).
+    pub fn end_abs(&self) -> i64 {
+        let cursor = self.cursor_abs();
+        if self.parser.screen().alternate_screen() {
+            return cursor;
+        }
+        cursor.max(self.ink_abs.min(self.base_abs() + self.rows as i64 - 1))
+    }
+
+    /// Finds the lowest screen row below the cursor that holds anything.
+    fn update_ink(&mut self) {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            return;
+        }
+        let (cr, _) = screen.cursor_position();
+        let base = self.base_abs();
+        let cols = self.cols;
+        let mut ink = base + cr as i64;
+        for r in (cr + 1..self.rows).rev() {
+            let blank = (0..cols).all(|c| screen.cell(r, c).is_none_or(|x| {
+                let t = x.contents();
+                (t.is_empty() || t == " ") && x.bgcolor() == vt100::Color::Default && !x.inverse()
+            }));
+            if !blank {
+                ink = base + r as i64;
+                break;
+            }
+        }
+        // While a program redraws above its last line, the blank row under that line
+        // (where the cursor stood before it went up) stays part of the output.
+        if ink > base + cr as i64 && self.ink_abs == ink + 1 {
+            ink += 1;
+        }
+        self.ink_abs = ink;
+    }
+
     pub fn feed(&mut self, bytes: &[u8], now: f64) {
         // Clearing the scrollback (CSI 3 J) drops rows without the scroll callback, and
         // clearing the screen (CSI 2 J) blanks the blocks on it: handle both exactly
@@ -794,9 +962,10 @@ impl Terminal {
         if self.parser.screen().alternate_screen() {
             self.to_live();
         }
+        self.update_ink();
         // Forget blocks whose rows are gone.
         let first = self.parser.callbacks().evicted;
-        let cursor = self.cursor_abs();
+        let cursor = self.end_abs();
         self.blocks.retain(|b| b.own_last(cursor) >= first);
         if self.blocks.len() > BLOCKS_CAP {
             let n = self.blocks.len() - BLOCKS_CAP;
@@ -910,15 +1079,42 @@ impl Terminal {
     /// Keeps a finished block's output as plain text (rows can scroll away later).
     fn save_output(&mut self, id: u64) {
         let Some(b) = self.blocks.iter().find(|b| b.id == id) else { return };
-        let (Some((from, _)), Some((er, ec))) = (b.output, b.end) else { return };
+        let (Some((from, oc)), Some((er, ec))) = (b.output, b.end) else { return };
+        let command = b.command.clone();
         let to = if ec == 0 { er - 1 } else { er };
+        // Table commands (docker ps, …): their own text from the first full output row.
+        let first = if oc == 0 { from } else { from + 1 };
         let from = from.max(to - BLOCK_TEXT_ROWS);
         let text = if to >= from { self.abs_text(from, to) } else { String::new() };
+        let table = (to >= first && to - first < 600 && crate::blockfmt::is_table_command(&command))
+            .then(|| self.abs_text(first, to))
+            .and_then(|t| crate::blockfmt::parse(&command, &without_markers(&t)))
+            .map(std::sync::Arc::new);
         if let Some(b) = self.blocks.iter_mut().find(|b| b.id == id) {
             let t = without_markers(text.trim_end());
             b.output_text_lines = if t.trim().is_empty() { 0 } else { t.lines().count() };
             b.output_text = Some(t);
+            b.table = table;
+            b.table_first = first;
         }
+    }
+
+    /// Block `i`'s output laid out as its table for this width: the row the table
+    /// starts on, its lines and the block's last row. None when the block shows its
+    /// own text (no table, raw, folded, drawn by an AI card, or too few rows).
+    fn table_layout(&self, i: usize, end_abs: i64) -> Option<(i64, Vec<crate::blockfmt::TLine>, i64)> {
+        let b = &self.blocks[i];
+        let t = b.table.as_ref().filter(|_| !b.raw && b.finished && !b.is_collapsed() && !self.owned.contains(&b.id))?;
+        let first = b.table_first + t.lead as i64;
+        let mut last = b.own_last(end_abs);
+        if let Some(n) = self.blocks.get(i + 1) {
+            last = last.min(n.prompt_abs - 1);
+        }
+        if last < first {
+            return None;
+        }
+        let lines = t.layout(self.cols as usize, (last - first + 1) as usize);
+        (!lines.is_empty()).then_some((first, lines, last))
     }
 
     /// Plain text of absolute rows `from..=to` (wrapped rows joined).
@@ -1004,7 +1200,7 @@ impl Terminal {
             return t;
         }
         let Some((from, _)) = b.output else { return String::new() };
-        let to = b.own_last(self.cursor_abs());
+        let to = b.own_last(self.end_abs());
         without_markers(self.abs_text(from.max(to - BLOCK_TEXT_ROWS), to).trim_end())
     }
 
@@ -1130,7 +1326,7 @@ impl Terminal {
             let r1 = (ea - top).clamp(0, max) as u16;
             return Some(without_markers(&self.parser.screen().contents_between(r0, sc, r1, ec + 1)));
         }
-        let folds = self.folds(self.cursor_abs());
+        let folds = self.folds(self.end_abs());
         let mut parts: Vec<String> = vec![];
         let mut a = sa;
         while a <= ea {
@@ -1181,7 +1377,7 @@ impl Terminal {
         }
         let ev = self.parser.callbacks().evicted;
         let rows = self.rows as i64;
-        let cursor = self.cursor_abs();
+        let cursor = self.end_abs();
         let folds = self.folds(cursor);
         let placed = self.placed(&folds, cursor);
         // The block's first row (and the one above it) a third of the way down the view.
@@ -1195,7 +1391,7 @@ impl Terminal {
         if self.parser.screen().alternate_screen() || n == 0 {
             return;
         }
-        let cursor = self.cursor_abs();
+        let cursor = self.end_abs();
         let folds = self.folds(cursor);
         let placed = self.placed(&folds, cursor);
         let from = self.bottom_pos(&placed, cursor);
@@ -1235,7 +1431,7 @@ impl Terminal {
         let len = self.parser.screen().scrollback_len() as i64;
         let rows = self.rows as i64;
         let ceil = ev + len + rows - 1;
-        let cursor = self.cursor_abs();
+        let cursor = self.end_abs();
         let live = (self.live_row(placed, cursor), None);
         // The view at the very top ends with the last of the first `rows` lines.
         let top_last = lines_from_top(folds, placed, ev, ceil, rows as usize).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
@@ -1272,7 +1468,7 @@ impl Terminal {
             Some(b) => b.prompt_abs - 1,
             None => self.cursor_abs() - 1,
         };
-        Anchor::Row(row, self.clears)
+        Anchor::Row(row, self.clears, self.rewrapped)
     }
 
     /// Where a card about the running program's prompt belongs: right after the cursor's
@@ -1284,7 +1480,7 @@ impl Terminal {
                 return Anchor::Block(b.id);
             }
         }
-        Anchor::Row(self.cursor_abs(), self.clears)
+        Anchor::Row(self.cursor_abs(), self.clears, self.rewrapped)
     }
 
     /// Back to the live end of the timeline (the credential card's "Password needed").
@@ -1310,7 +1506,7 @@ impl Terminal {
     /// Whether an anchor still points at something in the history (its block or row
     /// was not cleared or dropped off the top).
     pub fn anchor_alive(&self, a: Anchor) -> bool {
-        self.anchor_row(a, self.cursor_abs()).is_some()
+        self.anchor_row(a, self.end_abs()).is_some()
     }
 
     fn anchor_row(&self, a: Anchor, cursor_abs: i64) -> Option<i64> {
@@ -1325,7 +1521,9 @@ impl Terminal {
                 }
                 Some(last.max(b.prompt_abs).max(ev))
             }
-            Anchor::Row(r, k) => {
+            Anchor::Row(r, k, w) => {
+                // Follow the row's text through the rewraps since the anchor was taken.
+                let r = self.rewrapped_row(r, w)?;
                 if (k != self.clears && r >= self.clear_floor) || r < ev - 1 {
                     return None;
                 }
@@ -1395,6 +1593,7 @@ impl Terminal {
             return vec![];
         }
         let cur_c = self.parser.screen().cursor_position().1;
+        let below_cursor = cursor_abs > self.cursor_abs();
         let mut out = vec![];
         for (i, b) in self.blocks.iter().enumerate() {
             if b.finished && b.output.is_some() && self.owned.contains(&b.id) {
@@ -1407,6 +1606,13 @@ impl Terminal {
                 continue;
             }
             if !b.is_collapsed() {
+                // A table takes fewer rows than the program's wrapped text: the rest take no lines.
+                if let Some((first, lines, last)) = self.table_layout(i, cursor_abs) {
+                    let from = first + lines.len() as i64;
+                    if from <= last {
+                        out.push(Fold { block: i, from, to: last, hidden: true });
+                    }
+                }
                 continue;
             }
             let Some((or_, oc)) = b.output else { continue };
@@ -1418,7 +1624,7 @@ impl Terminal {
                 last
             } else {
                 let cmd_last = if oc == 0 { or_ - 1 } else { or_ };
-                let live_last = if cur_c == 0 { cursor_abs - 1 } else { cursor_abs };
+                let live_last = if cur_c == 0 && !below_cursor { cursor_abs - 1 } else { cursor_abs };
                 cmd_last.max(live_last - TAIL_ROWS).min(last)
             };
             if to < b.prompt_abs {
@@ -1437,7 +1643,7 @@ impl Terminal {
         let Some((or_, oc)) = b.output else { return 0 };
         let first = if oc == 0 { or_ } else { or_ + 1 };
         let cur_c = self.parser.screen().cursor_position().1;
-        let last = if cur_c == 0 { cursor_abs - 1 } else { cursor_abs };
+        let last = if cur_c == 0 && cursor_abs <= self.cursor_abs() { cursor_abs - 1 } else { cursor_abs };
         (last - first + 1).max(0) as usize
     }
 
@@ -1526,6 +1732,141 @@ impl Terminal {
         out
     }
 
+    /// Where row `r` of an anchor taken at rewrap epoch `w` is now (None when it was
+    /// taken before the oldest rewrap still known).
+    fn rewrapped_row(&self, r: i64, w: u32) -> Option<i64> {
+        if w == self.rewrapped {
+            return Some(r);
+        }
+        let skip = (w as usize).checked_sub((self.rewrapped as usize).saturating_sub(self.rewraps.len()))?;
+        Some(self.rewraps.iter().skip(skip).fold(r, |r, m| m.row_last(r)))
+    }
+
+    /// Resizes the grid to `cols` x `rows`, rewrapping the history to the new width
+    /// (vt100 only cuts rows short when they get narrower, and never joins them
+    /// again when they get wider): every row is written again into a fresh parser of
+    /// the new size, wrapped rows joined into their lines, and the blocks, the view's
+    /// position and the selection follow their text.
+    fn rewrap(&mut self, cols: u16, rows: u16) {
+        let nz = |v: u16| std::num::NonZeroU16::new(v.max(2)).unwrap();
+        if self.parser.screen().alternate_screen() || cols == self.cols {
+            // A full-screen program redraws itself; rows alone lose nothing.
+            self.parser.set_size(nz(rows), nz(cols));
+            self.cols = cols;
+            self.rows = rows;
+            self.update_ink();
+            return;
+        }
+        let old_cols = self.cols;
+        let ev = self.parser.callbacks().evicted;
+        let cursor = self.cursor_abs();
+        let cur_c = self.parser.screen().cursor_position().1;
+        let end = self.end_abs();
+        let src = self.abs_cells(ev, end);
+        let old = self.parser.screen();
+        let modes = old.input_mode_formatted();
+        let attrs = old.attributes_formatted();
+        let hide = old.hide_cursor();
+        let style = old.cursor_style();
+        let cap = old.scrollback_capacity();
+        let mut p = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), cap, Hooks { evicted: ev, marks: vec![] });
+        let new_abs = |p: &vt100::Parser<Hooks>| p.callbacks().evicted + p.screen().scrollback_len() as i64 + p.screen().cursor_position().0 as i64;
+        let first = src.first().map(|r| r.0).unwrap_or(end + 1);
+        let mut starts = Vec::with_capacity(src.len());
+        let mut line: Option<i64> = None;
+        let mut off = 0u32;
+        let mut pen = None;
+        let mut buf = Vec::new();
+        let mut expect = first;
+        for (i, (a, cells, wrapped)) in src.iter().enumerate() {
+            // Rows that could not be read (none should be missing) start a new line.
+            while expect < *a {
+                starts.push((new_abs(&p), 0));
+                p.process(b"\r\n");
+                expect += 1;
+            }
+            expect = a + 1;
+            let start = *line.get_or_insert_with(|| new_abs(&p));
+            starts.push((start, off));
+            buf.clear();
+            encode_row(&mut buf, cells, *wrapped, &mut pen);
+            p.process(&buf);
+            if *wrapped {
+                off += old_cols as u32;
+            } else {
+                line = None;
+                off = 0;
+                if i + 1 < src.len() {
+                    p.process(b"\r\n");
+                }
+            }
+        }
+        // Rows past the rewritten ones (blank screen rows) keep their distance to its end.
+        let last_new = if src.is_empty() { end } else { new_abs(&p) };
+        let map = Rewrap { first, starts, cols: cols as i64, old_cols, shift: last_new - end };
+        // The cursor goes back to where its text went.
+        let (tr, tc) = map.cell(cursor, cur_c);
+        let mut tail = Vec::new();
+        let here = new_abs(&p);
+        if !src.is_empty() && tr > here {
+            for _ in here..tr {
+                tail.extend_from_slice(b"\r\n");
+            }
+        }
+        p.process(&tail);
+        let base = p.callbacks().evicted + p.screen().scrollback_len() as i64;
+        let r = (tr - base).clamp(0, rows as i64 - 1);
+        let c = (tc as i64).clamp(0, cols as i64 - 1);
+        tail.clear();
+        tail.extend_from_slice(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
+        tail.extend_from_slice(attrs.as_bytes());
+        tail.extend_from_slice(modes.as_bytes());
+        use vt100::CursorStyle as Cs;
+        let shape = match style {
+            Cs::Default => 0,
+            Cs::BlinkBlock => 1,
+            Cs::SteadyBlock => 2,
+            Cs::BlinkUnderline => 3,
+            Cs::SteadyUnderline => 4,
+            Cs::BlinkVerticalBar => 5,
+            Cs::SteadyVerticalBar => 6,
+        };
+        tail.extend_from_slice(format!("\x1b[{shape} q").as_bytes());
+        if hide {
+            tail.extend_from_slice(b"\x1b[?25l");
+        }
+        p.process(&tail);
+        self.parser = p;
+        self.cols = cols;
+        self.rows = rows;
+        // Everything that points at rows follows its text.
+        for b in &mut self.blocks {
+            b.prompt_abs = map.row(b.prompt_abs);
+            for x in [&mut b.input, &mut b.output, &mut b.end].into_iter().flatten() {
+                *x = map.cell(x.0, x.1);
+            }
+            b.table_first = map.row(b.table_first);
+        }
+        if self.clear_floor > 0 {
+            self.clear_floor = map.row(self.clear_floor);
+        }
+        if let Some((r, t)) = self.hide_from {
+            self.hide_from = Some((map.row(r), t));
+        }
+        if let Some((a, sub)) = self.at {
+            self.at = Some((map.row_last(a), sub));
+        }
+        self.sel_start = None;
+        self.sel_end = None;
+        self.sel_text = None;
+        self.rewraps.push_back(map);
+        if self.rewraps.len() > 16 {
+            self.rewraps.pop_front();
+        }
+        self.rewrapped += 1;
+        self.update_ink();
+    }
+
     /// Clears the screen and the scrollback on our side (and forgets the blocks).
     pub fn clear_view(&mut self) {
         let ev = self.parser.callbacks().evicted;
@@ -1543,6 +1884,7 @@ impl Terminal {
         self.clears += 1;
         self.selected_block = None;
         self.clear_selection();
+        self.update_ink();
     }
 
     /// Draws the terminal into `rect`; returns bytes to send, actions and whether the size changed.
@@ -1564,12 +1906,31 @@ impl Terminal {
         let usable = !minimized && fit.0 >= MIN_COLS as f32 && fit.1 >= MIN_ROWS as f32;
         let (cols, rows) = if usable { (fit.0.min(u16::MAX as f32) as u16, fit.1.min(u16::MAX as f32) as u16) } else { (self.cols, self.rows) };
         if cols != self.cols || rows != self.rows {
-            self.cols = cols;
-            self.rows = rows;
-            let nz = |v: u16| std::num::NonZeroU16::new(v).unwrap();
-            self.parser.set_size(nz(rows), nz(cols));
-            out.resized = Some((cols, rows));
+            // A new width rewraps the whole history: wait for the size to settle (a window
+            // being dragged) so it is done once and the shell gets one resize. The first
+            // size, a change of rows only and full-screen programs go at once.
+            let at_once = !self.sized || cols == self.cols || self.parser.screen().alternate_screen();
+            let settled = match self.pending_size {
+                Some((c, r, t)) if (c, r) == (cols, rows) => o.now - t >= RESIZE_SETTLE,
+                _ => {
+                    self.pending_size = Some((cols, rows, o.now));
+                    false
+                }
+            };
+            if at_once || settled {
+                self.pending_size = None;
+                self.rewrap(cols, rows);
+                out.resized = Some((cols, rows));
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(RESIZE_SETTLE));
+            }
+        } else {
+            self.pending_size = None;
         }
+        if usable {
+            self.sized = true;
+        }
+        let (cols, rows) = (self.cols, self.rows);
         let alt = self.parser.screen().alternate_screen();
         // Default theme uses the design tokens; other themes get tints of their own colours.
         let default_theme = theme.tokens();
@@ -1603,20 +1964,23 @@ impl Terminal {
         }
         let (cur_r, cur_c) = self.parser.screen().cursor_position();
         let cursor_abs = ev + len + cur_r as i64;
+        // Where the live output ends (the cursor, or rows below it a program is redrawing):
+        // blocks and the view's bottom follow this, the cursor is drawn where it is.
+        let end_abs = self.end_abs();
         let blocks_on = self.integration && !alt && !self.blocks.is_empty() && !self.view.classic;
         let live_prompt = if o.hide_live_prompt && !alt { self.blocks.last().filter(|b| b.output.is_none()).map(|b| b.prompt_abs) } else { None };
         // The lines of the view. Without folded blocks they are the screen's rows; a
         // folded block draws as one header row, and rows from the history above (or
         // below, at the very top) fill the room it leaves.
-        let folds = if blocks_on { self.folds(cursor_abs) } else { vec![] };
+        let folds = if blocks_on { self.folds(end_abs) } else { vec![] };
         // AI cards between the rows (never on the alternate screen).
-        let placed = if alt { vec![] } else { self.placed(&folds, cursor_abs) };
+        let placed = if alt { vec![] } else { self.placed(&folds, end_abs) };
         let ceil = ev + len + rows as i64 - 1;
         let mut lines: Vec<Line> = vec![];
         let mut top_mode = false;
         if scrolled || !folds.is_empty() || !placed.is_empty() {
             let floor = if scrolled { ev } else { ev.max(self.clear_floor) };
-            lines = lines_up(&folds, &placed, self.bottom_pos(&placed, cursor_abs), floor, rows as usize);
+            lines = lines_up(&folds, &placed, self.bottom_pos(&placed, end_abs), floor, rows as usize);
             // At the very top, lines_up runs out of history before the view is full (or
             // the rows it stood on dropped off the history): show the first lines. (Not
             // "the first line is at the top row": a card after that row can be taller
@@ -1627,7 +1991,7 @@ impl Terminal {
                 // The view now ends on its last line (the rows it stood on may be gone).
                 if let Some(l) = lines.last() {
                     let end = line_pos(&folds, &placed, l);
-                    let live = (self.live_row(&placed, cursor_abs), None);
+                    let live = (self.live_row(&placed, end_abs), None);
                     self.at = (pos_key(&placed, end) < pos_key(&placed, live)).then_some(end);
                 }
             }
@@ -1649,18 +2013,24 @@ impl Terminal {
                 if Some(b.prompt_abs) == live_prompt || b.output.is_none() {
                     continue;
                 }
-                let mut last = b.own_last(cursor_abs);
+                let mut last = b.own_last(end_abs);
                 if let Some(n) = self.blocks.get(i + 1) {
                     last = last.min(n.prompt_abs - 1);
                 }
                 if last < span.0 || b.prompt_abs > span.1 {
                     continue;
                 }
+                // Rows a table leaves empty take no lines: the block ends with the table.
+                if let Some(f) = fold_at(&folds, last).filter(|&f| folds[f].hidden && folds[f].block == i && folds[f].from > b.prompt_abs) {
+                    last = folds[f].from - 1;
+                }
                 vis.push((i, b.prompt_abs, last.max(b.prompt_abs)));
             }
         }
         // Blocks that are nothing but their header row are compact cards.
-        let whole: Vec<usize> = folds.iter().filter(|f| self.blocks[f.block].finished).map(|f| f.block).collect();
+        let whole: Vec<usize> = folds.iter().filter(|f| !f.hidden && self.blocks[f.block].finished).map(|f| f.block).collect();
+        // Blocks drawn as tables (blockfmt.rs): (first row, lines).
+        let tables: Vec<(i64, Vec<crate::blockfmt::TLine>)> = vis.iter().filter_map(|v| self.table_layout(v.0, end_abs).map(|(f, l, _)| (f, l))).collect();
         let pads = |bi: usize| if whole.contains(&bi) { (FOLD_PAD, FOLD_PAD) } else { (BLOCK_PAD_T, BLOCK_PAD_B) };
         // The newest failed block gets a footer with Explain / Fix it (EW-1).
         let footer_block = if blocks_on && o.ai {
@@ -1708,7 +2078,8 @@ impl Terminal {
         let last_d = if self.scrolled() {
             nl - 1
         } else {
-            let mut lr = if placed.is_empty() { cursor_d.unwrap_or(nl - 1) } else { nl - 1 };
+            let end_d = lines.iter().position(|l| *l == Line::Row(end_abs)).or(cursor_d);
+            let mut lr = if placed.is_empty() { end_d.unwrap_or(nl - 1) } else { nl - 1 };
             while lr > 0 && ys[lr].is_none() {
                 lr -= 1;
             }
@@ -1878,7 +2249,7 @@ impl Terminal {
             let hit = resp.interact_pointer_pos().and_then(|p| toggles.iter().find(|t| t.0.contains(p)).copied());
             if let Some((_, bi, d, _)) = hit {
                 // A folded block's header or the chevron: fold / unfold it.
-                self.toggle_fold(bi, last_d.saturating_sub(d) as i32, cursor_abs);
+                self.toggle_fold(bi, last_d.saturating_sub(d) as i32, end_abs);
                 ui.ctx().request_repaint();
             } else {
                 // Clicking a block selects it (Warp-style); clicking elsewhere clears it.
@@ -1931,7 +2302,7 @@ impl Terminal {
                     }
                 } else if n != 0 {
                     // At the very top the view shows more than the screen's rows: scroll down from its last line.
-                    let from = if top_mode && n < 0 { line_pos(&folds, &placed, &lines[nl - 1]) } else { self.bottom_pos(&placed, cursor_abs) };
+                    let from = if top_mode && n < 0 { line_pos(&folds, &placed, &lines[nl - 1]) } else { self.bottom_pos(&placed, end_abs) };
                     self.set_pos(step_pos(&folds, &placed, from, n), &folds, &placed);
                 }
             }
@@ -2023,6 +2394,36 @@ impl Terminal {
             if let (Line::Fold(_), Some(span)) = (lines[d], sel_span) {
                 painter.rect_filled(span, 3.0, sel_fill);
             }
+            // A table's line instead of the program's text.
+            if let (Line::Row(_), Some((first, tl))) = (lines[d], tables.iter().find(|t| a >= t.0 && a < t.0 + t.1.len() as i64)) {
+                if let Some(span) = sel_span {
+                    painter.rect_filled(span, 3.0, sel_fill);
+                }
+                let l = &tl[(a - first) as usize];
+                let tone = |t: crate::blockfmt::Tone| {
+                    use crate::blockfmt::Tone as T;
+                    match t {
+                        T::Fg => theme.fg,
+                        T::Head => if default_theme { st::TEXT_TERTIARY } else { theme.fg.gamma_multiply(0.5) },
+                        T::Dim => theme.fg.gamma_multiply(0.6),
+                        T::Ok => theme.ansi[2],
+                        T::Warn => theme.ansi[3],
+                        T::Bad => theme.ansi[1],
+                    }
+                };
+                if let Some(t) = l.dot {
+                    painter.circle_filled(egui::pos2(inner.left() + cw * 0.6, y + rh / 2.0), (cw * 0.28).clamp(2.5, 4.0), tone(t));
+                }
+                for sg in &l.segs {
+                    let font = st::term_font(o.font_size, sg.bold, false);
+                    painter.text(egui::pos2(inner.left() + sg.col as f32 * cw, y + text_dy), egui::Align2::LEFT_TOP, &sg.text, font, tone(sg.tone));
+                }
+                if l.head {
+                    let w = tl.iter().flat_map(|l| &l.segs).map(|s| s.col + s.text.chars().count()).max().unwrap_or(0) as f32 * cw;
+                    painter.hline(inner.left()..=(inner.left() + w).min(inner.right()), (y + rh - 1.0).round() + 0.5, card_stroke);
+                }
+                continue;
+            }
             // Folded blocks' headers are drawn with the block chrome below.
             let (Line::Row(_), Some((row, _))) = (lines[d], &cells[d]) else { continue };
             let cell = |col: u16| row.get(col as usize);
@@ -2109,6 +2510,17 @@ impl Terminal {
                 }
                 let text = if is_hidden { " " } else { cell.contents() };
                 let text = if text.is_empty() { " " } else { text };
+                // Box drawing and block elements are drawn, not set in a font: they join
+                // across the line spacing and don't depend on the font having them.
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, rh));
+                    if paint_box_char(&painter, cell_rect, ch, fg, cell.bold(), ui.pixels_per_point()) {
+                        flush(&mut run, run_col, run_color, run_face);
+                        run_col = col + if cell.is_wide() { 2 } else { 1 };
+                        continue;
+                    }
+                }
                 // Non-ASCII glyphs may come from a fallback font with another width,
                 // so each one is placed on its own cell.
                 let lone = cell.is_wide() || !text.is_ascii() || text.chars().count() != 1;
@@ -2134,7 +2546,13 @@ impl Terminal {
         // fading in and out; it stops blinking after 10 s without typing (TE-3, TE-4).
         let cursor_y = cursor_d.and_then(row_y);
         let cursor_row_shown = cursor_y.is_some() && live_prompt.map(|p| cursor_abs < p).unwrap_or(true);
-        if !screen.hide_cursor() && cursor_row_shown {
+        // A program redrawing the lines above its output (progress bars): the cursor
+        // would jump between them on every frame, so it waits until the output settles.
+        let redrawing = !alt && cursor_abs < end_abs && o.now - self.last_output < 0.4 && self.last_input <= self.last_output;
+        if redrawing {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        if !screen.hide_cursor() && cursor_row_shown && !redrawing {
             let y = cursor_y.unwrap();
             let x = inner.left() + cur_c as f32 * cw;
             let idle = o.now - self.last_input.max(self.last_output);
@@ -2216,7 +2634,7 @@ impl Terminal {
                     items.push((format!("exit {}", b.exit.unwrap_or(1)), st::DANGER_FG));
                 }
                 if folded {
-                    let n = self.output_lines(b, cursor_abs);
+                    let n = self.output_lines(b, end_abs);
                     let label = match n {
                         0 => "no output".to_string(),
                         1 => "1 line".to_string(),
@@ -2224,8 +2642,10 @@ impl Terminal {
                     };
                     items.push((label, st::TEXT_TERTIARY));
                 }
-                if let Some(d) = crate::danger::assess(&b.command) {
-                    items.push((d.severity.label().to_lowercase(), if d.severity.needs_confirm() { st::DANGER_FG } else { st::WARNING }));
+                // Only destructive commands are flagged on their block (every `sudo` is
+                // "caution", and the editor already said so before it ran).
+                if let Some(d) = crate::danger::assess(&b.command).filter(|d| d.severity.needs_confirm()) {
+                    items.push((d.severity.label().to_lowercase(), st::DANGER_FG));
                 }
                 if b.ai && !folded {
                     items.push(("AI".into(), st::TEXT_TERTIARY));
@@ -2243,6 +2663,9 @@ impl Terminal {
                 ];
                 if !o.ai {
                     icons.retain(|i| i.2 != BlockAction::AskAi);
+                }
+                if b.table.is_some() && !folded {
+                    icons.insert(0, if b.raw { (Icon::Grid, "Show as a table", BlockAction::ToggleRaw) } else { (Icon::Terminal, "Show the raw output", BlockAction::ToggleRaw) });
                 }
                 let texts: Vec<(&str, &str, BlockAction)> = if failed_extra { vec![("Explain", "Explain this error with AI", BlockAction::Explain), ("Fix", "Let the agent find the cause and fix it", BlockAction::Fix)] } else { vec![] };
                 let text_gs: Vec<_> = texts.iter().map(|t| painter.layout_no_wrap(t.0.to_string(), st::sb(st::TS_SMALL), st::TEXT_SECONDARY)).collect();
@@ -2370,8 +2793,8 @@ impl Terminal {
         let bar_resp = ui.interact(track, id.with("sb"), Sense::click_and_drag());
         let wide = bar_resp.hovered() || bar_resp.dragged();
         if !alt && (scrolled || ui.rect_contains_pointer(clip) || wide) {
-            let live = self.live_row(&placed, cursor_abs);
-            let (total, below) = (count_from_top(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, cursor_abs));
+            let live = self.live_row(&placed, end_abs);
+            let (total, below) = (count_from_top(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, end_abs));
             let range = total.saturating_sub(rows as usize);
             if range > 0 {
                 let tw = if wide { 10.0 } else { 6.0 };
@@ -2395,7 +2818,7 @@ impl Terminal {
                     if let Some(p) = bar_resp.interact_pointer_pos() {
                         let f = ((tr.bottom() - p.y - h / 2.0) / (tr.height() - h).max(1.0)).clamp(0.0, 1.0);
                         let wanted = (f * range as f32).round() as i32;
-                        let live = (self.live_row(&placed, cursor_abs), None);
+                        let live = (self.live_row(&placed, end_abs), None);
                         self.set_pos(step_pos(&folds, &placed, live, wanted), &folds, &placed);
                         ui.ctx().request_repaint();
                     }
@@ -2406,7 +2829,7 @@ impl Terminal {
         // approval waits below the view.
         if self.scrolled() && !alt {
             // Lines below the view, a folded block counting as one, a card as its rows.
-            let below = self.lines_below(&folds, &placed, cursor_abs);
+            let below = self.lines_below(&folds, &placed, end_abs);
             let (label, icon, tone) = match o.attention {
                 Some(t) => (t.to_string(), Icon::Shield, st::WARNING),
                 None => (format!("Jump to latest  ·  {below} lines"), Icon::Download, st::TEXT_SECONDARY),
@@ -2532,6 +2955,8 @@ pub enum BlockAction {
     Explain,
     Fix,
     Dismiss,
+    /// Table ⇄ the program's own output (blockfmt.rs).
+    ToggleRaw,
 }
 
 /// The last `max` characters of `text`, starting at a line break when it was cut.
@@ -2596,6 +3021,163 @@ fn hidden_cells(lines: &[Option<(Vec<vt100::Cell>, bool)>]) -> std::collections:
         }
     }
     hidden
+}
+
+/// Arms of a box-drawing character: up, right, down, left (0 none, 1 light, 2 heavy,
+/// 3 double), and whether its corner is rounded.
+fn box_arms(ch: char) -> Option<([u8; 4], bool)> {
+    let a = |u, r, d, l| Some(([u, r, d, l], false));
+    match ch {
+        '─' => a(0, 1, 0, 1),
+        '━' => a(0, 2, 0, 2),
+        '│' => a(1, 0, 1, 0),
+        '┃' => a(2, 0, 2, 0),
+        '┌' => a(0, 1, 1, 0),
+        '┏' => a(0, 2, 2, 0),
+        '┐' => a(0, 0, 1, 1),
+        '┓' => a(0, 0, 2, 2),
+        '└' => a(1, 1, 0, 0),
+        '┗' => a(2, 2, 0, 0),
+        '┘' => a(1, 0, 0, 1),
+        '┛' => a(2, 0, 0, 2),
+        '├' => a(1, 1, 1, 0),
+        '┣' => a(2, 2, 2, 0),
+        '┤' => a(1, 0, 1, 1),
+        '┫' => a(2, 0, 2, 2),
+        '┬' => a(0, 1, 1, 1),
+        '┳' => a(0, 2, 2, 2),
+        '┴' => a(1, 1, 0, 1),
+        '┻' => a(2, 2, 0, 2),
+        '┼' => a(1, 1, 1, 1),
+        '╋' => a(2, 2, 2, 2),
+        '═' => a(0, 3, 0, 3),
+        '║' => a(3, 0, 3, 0),
+        '╔' => a(0, 3, 3, 0),
+        '╗' => a(0, 0, 3, 3),
+        '╚' => a(3, 3, 0, 0),
+        '╝' => a(3, 0, 0, 3),
+        '╠' => a(3, 3, 3, 0),
+        '╣' => a(3, 0, 3, 3),
+        '╦' => a(0, 3, 3, 3),
+        '╩' => a(3, 3, 0, 3),
+        '╬' => a(3, 3, 3, 3),
+        '╴' => a(0, 0, 0, 1),
+        '╵' => a(1, 0, 0, 0),
+        '╶' => a(0, 1, 0, 0),
+        '╷' => a(0, 0, 1, 0),
+        '╸' => a(0, 0, 0, 2),
+        '╹' => a(2, 0, 0, 0),
+        '╺' => a(0, 2, 0, 0),
+        '╻' => a(0, 0, 2, 0),
+        '╭' => Some(([0, 1, 1, 0], true)),
+        '╮' => Some(([0, 0, 1, 1], true)),
+        '╯' => Some(([1, 0, 0, 1], true)),
+        '╰' => Some(([1, 1, 0, 0], true)),
+        _ => None,
+    }
+}
+
+/// Draws a box-drawing or block-element character over its whole cell (`r`: the
+/// cell at full row height). False when `ch` isn't one of them.
+fn paint_box_char(p: &egui::Painter, r: Rect, ch: char, col: Color32, bold: bool, ppp: f32) -> bool {
+    let fill = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let rr = Rect::from_min_max(Pos2::new(snap(r.left() + x0 * r.width()), snap(r.top() + y0 * r.height())), Pos2::new(snap(r.left() + x1 * r.width()), snap(r.top() + y1 * r.height())));
+        p.rect_filled(rr, 0.0, col);
+    };
+    match ch {
+        // Block elements.
+        '█' => fill(0.0, 0.0, 1.0, 1.0),
+        '▀' => fill(0.0, 0.0, 1.0, 0.5),
+        '▔' => fill(0.0, 0.0, 1.0, 0.125),
+        '▁'..='▇' => fill(0.0, 1.0 - (ch as u32 - 0x2580) as f32 / 8.0, 1.0, 1.0),
+        '▉'..='▏' => fill(0.0, 0.0, (0x2590 - ch as u32) as f32 / 8.0, 1.0),
+        '▐' => fill(0.5, 0.0, 1.0, 1.0),
+        '▕' => fill(0.875, 0.0, 1.0, 1.0),
+        '░' | '▒' | '▓' => {
+            let a = match ch {
+                '░' => 0.25,
+                '▒' => 0.5,
+                _ => 0.75,
+            };
+            p.rect_filled(r, 0.0, col.gamma_multiply(a));
+        }
+        '▖'..='▟' => {
+            // Quadrants: upper left, upper right, lower left, lower right.
+            let q: [bool; 4] = match ch {
+                '▖' => [false, false, true, false],
+                '▗' => [false, false, false, true],
+                '▘' => [true, false, false, false],
+                '▙' => [true, false, true, true],
+                '▚' => [true, false, false, true],
+                '▛' => [true, true, true, false],
+                '▜' => [true, true, false, true],
+                '▝' => [false, true, false, false],
+                '▞' => [false, true, true, false],
+                _ => [false, true, true, true],
+            };
+            for (i, on) in q.into_iter().enumerate() {
+                if on {
+                    let (x, y) = ((i % 2) as f32 * 0.5, (i / 2) as f32 * 0.5);
+                    fill(x, y, x + 0.5, y + 0.5);
+                }
+            }
+        }
+        _ => {
+            let Some((arms, round)) = box_arms(ch) else { return false };
+            // Line widths in whole pixels, centred on pixel centres so they stay crisp.
+            let light_px = (r.width() * ppp * 0.09).round().max(1.0) + if bold { 1.0 } else { 0.0 };
+            let px = |w: u8| if w == 2 { light_px * 2.0 } else { light_px };
+            let centre = |v: f32, w_px: f32| ((v * ppp).floor() + if w_px as i32 % 2 == 1 { 0.5 } else { 0.0 }) / ppp;
+            let c = r.center();
+            let gap = (light_px * 2.0).max(2.0) / ppp;
+            if round {
+                let w_px = light_px;
+                let (cx, cy) = (centre(c.x, w_px), centre(c.y, w_px));
+                let rad = (r.width() / 2.0).min(r.height() / 2.0);
+                let (sx, sy) = (if arms[1] > 0 { 1.0 } else { -1.0 }, if arms[2] > 0 { 1.0 } else { -1.0 });
+                let ex = if sx > 0.0 { r.right() } else { r.left() };
+                let ey = if sy > 0.0 { r.bottom() } else { r.top() };
+                let mut pts = vec![Pos2::new(ex, cy), Pos2::new(cx + sx * rad, cy)];
+                for k in 1..8 {
+                    let t = k as f32 / 8.0 * std::f32::consts::FRAC_PI_2;
+                    pts.push(Pos2::new(cx + sx * rad * (1.0 - t.sin()), cy + sy * rad * (1.0 - t.cos())));
+                }
+                pts.push(Pos2::new(cx, cy + sy * rad));
+                pts.push(Pos2::new(cx, ey));
+                p.add(egui::Shape::line(pts, egui::Stroke::new(w_px / ppp, col)));
+                return true;
+            }
+            let hw = arms[1].max(arms[3]);
+            let vw = arms[0].max(arms[2]);
+            // Horizontal arms run to the vertical line's far edge (and back), so corners close.
+            let reach_v = if vw == 3 { gap / 2.0 } else { px(vw) / ppp / 2.0 } * if vw > 0 { 1.0 } else { 0.0 };
+            let reach_h = if hw == 3 { gap / 2.0 } else { px(hw) / ppp / 2.0 } * if hw > 0 { 1.0 } else { 0.0 };
+            let hline = |y: f32, x0: f32, x1: f32, w: u8| p.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], egui::Stroke::new(px(w) / ppp, col));
+            let vline = |x: f32, y0: f32, y1: f32, w: u8| p.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], egui::Stroke::new(px(w) / ppp, col));
+            for (i, &w) in arms.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let offs: &[f32] = if w == 3 { &[-1.0, 1.0] } else { &[0.0] };
+                for o in offs {
+                    match i {
+                        0 | 2 => {
+                            let x = centre(c.x + o * gap / 2.0, px(w));
+                            let (y0, y1) = if i == 0 { (r.top(), c.y + reach_h) } else { (c.y - reach_h, r.bottom()) };
+                            vline(x, y0, y1, w.min(2));
+                        }
+                        _ => {
+                            let y = centre(c.y + o * gap / 2.0, px(w));
+                            let (x0, x1) = if i == 3 { (r.left(), c.x + reach_v) } else { (c.x - reach_v, r.right()) };
+                            hline(y, x0, x1, w.min(2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The cells of screen row `r`.
@@ -3103,6 +3685,99 @@ mod tests {
         assert_eq!(t.exits, 2);
     }
 
+    /// A program that moves the cursor up to redraw its progress lines (docker pull)
+    /// doesn't shrink its running block: the view would jump at every redraw.
+    #[test]
+    fn a_redraw_above_the_output_keeps_the_block_end() {
+        let mut t = Terminal::new(60, 20, 1000);
+        t.feed(prompt("docker compose up -d").as_bytes(), 0.0);
+        for i in 0..8 {
+            t.feed(format!("layer {i} Downloading [====>    ]\r\n").as_bytes(), 0.1);
+        }
+        let end = t.end_abs();
+        assert_eq!(end, t.cursor_abs());
+        // Back up to the first line and rewrite two of them: the rows below still hold text.
+        t.feed(b"\x1b[8A\rlayer 0 Pull complete\x1b[K\r\n", 0.2);
+        assert!(t.cursor_abs() < end);
+        assert_eq!(t.end_abs(), end, "the block still ends at the last line drawn");
+        let b = t.running_block().unwrap().clone();
+        assert_eq!(b.own_last(t.end_abs()), end);
+        // Erasing below the cursor does shrink it.
+        t.feed(b"\x1b[J", 0.3);
+        assert_eq!(t.end_abs(), t.cursor_abs());
+    }
+
+    fn screen_lines(t: &Terminal) -> Vec<String> {
+        t.parser.screen().rows(0, t.cols).map(|r| r.trim_end().to_string()).collect()
+    }
+
+    /// Narrowing the grid and widening it again keeps every character (vt100 alone
+    /// cuts rows short), and wrapped lines join again.
+    #[test]
+    fn a_new_width_rewraps_the_history() {
+        let mut t = Terminal::new(80, 10, 1000);
+        let long = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-the-end";
+        t.feed(format!("\x1b[31mred\x1b[0m {long}\r\nshort\r\n$ ").as_bytes(), 0.0);
+        t.rewrap(30, 10);
+        assert_eq!(t.cols, 30);
+        let narrow = screen_lines(&t).join("|");
+        assert!(narrow.contains("red 0123456789abcdefghijklmnop|qrstuvwxyzABCDEFGHIJKLMNOPQRST|UVWXYZ-the-end|short|$"), "{narrow}");
+        assert_eq!(t.parser.screen().cursor_position(), (4, 2), "the cursor follows the prompt");
+        t.rewrap(80, 10);
+        let wide = screen_lines(&t);
+        assert_eq!(wide[0], format!("red {long}"));
+        assert_eq!(wide[1], "short");
+        assert_eq!(t.parser.screen().cursor_position(), (2, 2));
+        // Colours survive.
+        assert_eq!(t.parser.screen().cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+    }
+
+    /// Blocks follow their text through a rewrap: commands, outputs and prompts stay put.
+    #[test]
+    fn blocks_follow_a_rewrap() {
+        let mut t = Terminal::new(40, 8, 1000);
+        let long = "x".repeat(70);
+        t.feed(prompt("echo long").as_bytes(), 1.0);
+        t.feed(format!("{long}\r\n\x1b]133;D;0\x07").as_bytes(), 1.5);
+        t.feed(prompt("echo hi").as_bytes(), 2.0);
+        t.feed(b"hi\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07", 2.2);
+        let anchor = t.anchor_now();
+        assert_eq!(t.blocks.len(), 3);
+        // The 70 x's took two rows at 40 columns; at 80 they are one.
+        t.rewrap(80, 8);
+        let rows = screen_lines(&t);
+        let p1 = t.blocks[1].prompt_abs - t.base_abs();
+        assert!(rows[p1 as usize].contains("echo hi"), "{rows:?} (block 1 at {p1})");
+        assert_eq!(t.block_output(t.blocks[0].id), long);
+        assert!(t.at_prompt());
+        let p2 = t.blocks[2].prompt_abs - t.base_abs();
+        assert_eq!(rows[p2 as usize], "$");
+        assert!(t.anchor_alive(anchor));
+        // And back to 40: the long line wraps again, the next block moves down.
+        t.rewrap(40, 8);
+        let rows = screen_lines(&t);
+        let p1 = (t.blocks[1].prompt_abs - t.base_abs()) as usize;
+        assert!(rows[p1].contains("echo hi"), "{rows:?}");
+        let (r, c) = t.blocks[1].input.unwrap();
+        assert_eq!(r, t.blocks[1].prompt_abs);
+        assert_eq!(c, 10, "the command starts after `me@box:~$ `");
+    }
+
+    /// A rewrap is quick enough to do on a resize, with a full history.
+    #[test]
+    fn rewrap_of_a_full_history_is_quick() {
+        let mut t = Terminal::new(160, 50, 10_000);
+        for i in 0..12_000 {
+            t.feed(format!("\x1b[32mline {i}\x1b[0m {}\r\n", "word ".repeat(i % 40)).as_bytes(), 0.0);
+        }
+        let start = std::time::Instant::now();
+        t.rewrap(100, 50);
+        t.rewrap(160, 50);
+        let took = start.elapsed();
+        eprintln!("two rewraps of {} rows: {took:?}", t.parser.screen().scrollback_len());
+        assert!(screen_lines(&t).iter().any(|l| l.starts_with("line 11999")));
+    }
+
     #[test]
     fn rows_stay_absolute_when_scrollback_is_full() {
         // 5 rows of screen, 3 of scrollback: most rows get evicted.
@@ -3485,7 +4160,7 @@ mod tests {
     fn without_blocks_cards_go_above_the_prompt_line() {
         let mut t = Terminal::new(40, 10, 1000);
         t.feed(b"$ ls\r\na b\r\n$ ", 0.0);
-        assert_eq!(t.anchor_now(), Anchor::Row(1, 0));
+        assert_eq!(t.anchor_now(), Anchor::Row(1, 0, 0));
         t.cards = vec![card(&t, 1, 2)];
         let placed = t.placed(&[], t.cursor_abs());
         assert_eq!(lines_up(&[], &placed, (2, None), 0, 10), vec![Line::Row(0), Line::Row(1), Line::Card { card: 0, row: 0 }, Line::Card { card: 0, row: 1 }, Line::Row(2)]);
@@ -3496,7 +4171,7 @@ mod tests {
         // A new tab (or one just cleared): the live prompt is the history's first row.
         let mut t = Terminal::new(40, 10, 1000);
         t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.0);
-        assert_eq!(t.anchor_now(), Anchor::Row(-1, 0));
+        assert_eq!(t.anchor_now(), Anchor::Row(-1, 0, 0));
         t.cards = vec![card(&t, 1, 2), card(&t, 2, 3)];
         let cursor = t.cursor_abs();
         let placed = t.placed(&[], cursor);
@@ -3516,7 +4191,7 @@ mod tests {
         t.feed(b"$ ls\r\na b\r\n", 0.0);
         t.feed(b"\x1b[H\x1b[2J\x1b]133;A\x07$ \x1b]133;B\x07", 0.5);
         let floor = t.clear_floor;
-        assert_eq!(t.anchor_now(), Anchor::Row(floor - 1, 1));
+        assert_eq!(t.anchor_now(), Anchor::Row(floor - 1, 1, 0));
         t.cards = vec![card(&t, 1, 2)];
         let cursor = t.cursor_abs();
         let placed = t.placed(&[], cursor);
@@ -3684,6 +4359,42 @@ mod tests {
 
     /// Draws the terminal headless for `frames` frames with `events` in the first,
     /// the pointer at `at`, and a widget over the cards like ai_timeline.rs's.
+    /// `docker ps -a` in a narrow terminal: its rows wrap into a jumble; the block shows
+    /// one tidy line per container, the rows it doesn't need take no lines, and
+    /// "raw output" brings the program's text back.
+    #[test]
+    fn docker_ps_draws_as_a_table() {
+        let mut t = Terminal::new(70, 30, 1000);
+        let ps = "CONTAINER ID   IMAGE                     COMMAND                  CREATED       STATUS                  PORTS                                         NAMES\r\n\
+                  a1b2c3d4e5f6   gitlab/gitlab-ce:latest   \"/assets/wrapper\"        2 hours ago   Up 2 hours (healthy)    0.0.0.0:80->80/tcp, [::]:80->80/tcp           gitlab\r\n\
+                  0f9e8d7c6b5a   postgres:16               \"docker-entrypoint.s…\"   3 days ago    Exited (1) 3 days ago                                                 db\r\n";
+        t.feed(prompt("docker ps -a").as_bytes(), 1.0);
+        t.feed(ps.as_bytes(), 1.2);
+        t.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07", 1.3);
+        let b = t.blocks[0].clone();
+        assert!(b.table.is_some(), "parsed as a table");
+        let end = t.end_abs();
+        let (first, lines, last) = t.table_layout(0, end).expect("laid out");
+        assert_eq!(lines.len(), 3, "heading + one line per container: {lines:?}");
+        assert!(last - first + 1 > 3, "the raw rows wrapped");
+        let folds = t.folds(end);
+        assert_eq!(folds, vec![Fold { block: 0, from: first + 3, to: last, hidden: true }]);
+        // Drawn: the block ends with the table.
+        let ctx = egui::Context::default();
+        let out = show_frames(&ctx, &mut t, egui::pos2(5.0, 5.0), vec![], 2.0, 2);
+        assert!(out.response.is_some());
+        t.blocks[0].raw = true;
+        assert!(t.table_layout(0, end).is_none());
+        assert!(t.folds(end).is_empty());
+        // The table follows a rewrap.
+        t.blocks[0].raw = false;
+        t.rewrap(120, 30);
+        let (first2, lines2, _) = t.table_layout(0, t.end_abs()).expect("still a table");
+        assert_eq!(lines2.len(), 3);
+        assert!(t.abs_text(first2, first2).starts_with("CONTAINER ID"));
+        let _ = first;
+    }
+
     fn show_frames(ctx: &egui::Context, t: &mut Terminal, at: egui::Pos2, events: Vec<egui::Event>, t0: f64, frames: usize) -> TermOutput {
         let theme = theme_by_name(DEFAULT_THEME);
         let mut last = TermOutput::default();

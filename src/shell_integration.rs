@@ -196,6 +196,32 @@ pub fn bootstrap_line(prompt_col: u16, cols: u16) -> String {
     format!(" printf '\\033[{n}A\\r\\033[J'; {body}")
 }
 
+/// The prompt cmd.exe gets for blocks over SSH: OSC 133 D (no exit code: cmd has
+/// none to give), the folder (OSC 7), the shell's name, then A, the original prompt
+/// text and B. Only ESC (`$E`) is available in a cmd prompt, so the markers end with
+/// ESC \ instead of BEL. Windows Terminal documents the same prompt for cmd.
+fn cmd_prompt(orig: &str) -> String {
+    format!("$E]133;D$E\\$E]7;file://localhost/$P$E\\$E]7719;cmd$E\\$E]133;A$E\\{orig}$E]133;B$E\\")
+}
+
+/// The lines typed into a remote cmd.exe to turn blocks on (each sent with Enter).
+/// The first gives an unset PROMPT the default so the second can wrap it; `cls`
+/// then takes the typed lines off the screen.
+pub fn cmd_bootstrap_lines() -> Vec<String> {
+    vec![" if not defined PROMPT prompt $P$G".into(), format!(" prompt {}& cls", cmd_prompt("%PROMPT%"))]
+}
+
+/// The line typed into a remote PowerShell to turn blocks on: the hooks go over as
+/// base64 (the script has line breaks), and the echoed line is cleared off the screen
+/// first, as for bash.
+pub fn pwsh_bootstrap_line(prompt_col: u16, cols: u16) -> String {
+    let body = format!("iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))", base64(PS_HOOKS.as_bytes()));
+    let clear = |n: usize| format!(" [Console]::Write(\"$([char]27)[{n}A`r$([char]27)[J\"); ");
+    let len = prompt_col as usize + clear(99).chars().count() + body.chars().count();
+    let n = len / (cols.max(1) as usize) + 1;
+    format!("{}{body}", clear(n))
+}
+
 /// The suffix that makes the shell print TermAI's finished marker after an agent
 /// command, and whether the command's end can be detected at all.
 /// - With live shell integration no suffix is needed: OSC 133;D carries the exit code.
@@ -287,6 +313,25 @@ mod tests {
         assert!(l.starts_with(" printf '\\033["));
         assert!(!l.contains('\n'));
         assert!(l.contains("base64 -d"));
+    }
+
+    #[test]
+    fn windows_bootstrap_lines() {
+        let l = cmd_bootstrap_lines();
+        assert_eq!(l.len(), 2);
+        assert!(l[1].starts_with(" prompt $E]133;D$E\\"));
+        assert!(l[1].contains("%PROMPT%$E]133;B$E\\& cls"));
+        // The cmd prompt's markers parse as the terminal expects.
+        let mut t = Terminal::new(80, 24, 100);
+        t.feed(b"\x1b]133;D\x1b\\\x1b]7;file://localhost/C:\\Users\\me\x1b\\\x1b]7719;cmd\x1b\\\x1b]133;A\x1b\\me@PC C:\\Users\\me>\x1b]133;B\x1b\\", 0.0);
+        assert!(t.integration && t.at_prompt());
+        assert_eq!(t.shell.as_deref(), Some("cmd"));
+        assert_eq!(t.cwd.as_deref(), Some("C:\\Users\\me"));
+        t.feed(b"dir\r\n Volume in drive C\r\n\r\n\x1b]133;D\x1b\\\x1b]133;A\x1b\\me@PC C:\\Users\\me>\x1b]133;B\x1b\\", 1.0);
+        let b = t.blocks.iter().find(|b| b.finished).expect("a finished block");
+        assert_eq!((b.command.as_str(), b.exit), ("dir", None));
+        let p = pwsh_bootstrap_line(20, 100);
+        assert!(p.starts_with(" [Console]::Write(") && p.contains("FromBase64String") && !p.contains('\n'));
     }
 
     #[test]

@@ -598,8 +598,15 @@ pub fn set_fonts(ctx: &egui::Context, ui: &crate::fonts::FontChoice, term: &crat
 
     // egui's defaults: Proportional = [Ubuntu-Light, NotoEmoji, emoji-icon-font],
     // Monospace = [Hack, Ubuntu-Light, NotoEmoji, emoji-icon-font].
-    let default_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let default_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    let mut default_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut default_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    // The OS's symbol fonts last: ✔ ✘ ★, braille spinners and dingbats that CLI tools
+    // print and no bundled font has (they drew as empty boxes).
+    for (name, bytes) in crate::fonts::symbol_fallbacks() {
+        fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_blob(bytes.clone(), 0)));
+        default_prop.push(name.clone());
+        default_mono.push(name.clone());
+    }
 
     // Loads the picked family's face nearest `weight`/`italic`; returns its font_data key.
     let mut ok = true;
@@ -1985,3 +1992,4 @@ mod tests {
         out.textures_delta.clear();
     }
 }
+

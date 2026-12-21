@@ -24,10 +24,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Minor Feature
 
 - Type **@** in the AI input to mention another thread. A list of your threads shows up, most recently used first, and you can pick one with the arrow keys and Enter. The AI gets a short summary of that thread and can read the whole thing if it needs more. On the New thread screen the same list also shows your hosts.
+- In the blocks view, `docker ps`, `docker compose ps`, `docker images`, other `docker … ls` lists and `kubectl get` show as tidy tables: one line per container with a coloured status, short port mappings and columns that fit the window instead of wrapping. **Show the raw output** on the block brings back the original text.
+- Blocks now work on Windows servers over SSH, in both cmd and PowerShell. cmd can't report exit codes, so its blocks don't show whether a command failed.
 
 ### Bug Fixes
 
 - What you type in a thread's AI input or shell editor (and on the New thread screen) is no longer lost when you switch to another thread, close the tab or restart TermAI. Anything that looks like a password or token is never saved to disk.
+- The terminal no longer flashes while a command redraws its progress, such as a `docker pull` or `docker compose up`.
+- Resizing the window or changing the text size no longer cuts off text that was already on screen. Earlier output now rewraps to the new width.
+- Symbols such as ✔, ✘, ★ and the spinners that tools like Docker print no longer show as empty boxes.
+- Turning on blocks for a Windows server over SSH no longer types Linux commands into its prompt.
+- Box-drawing characters and progress bars in tables now join up cleanly instead of showing gaps between lines.
+
+### Miscellaneous
+
+- Finished blocks only show a risk label for destructive commands, not on every `sudo` command.
 
 ## [1.3.1] - 2026-12-20
 
