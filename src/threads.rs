@@ -175,7 +175,7 @@ pub enum DraftMode {
 }
 
 /// A thread in the sidebar: one open in a session, or one only on disk.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Live(u64),
     Saved(String),
