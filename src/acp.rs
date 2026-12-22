@@ -3057,7 +3057,10 @@ mod tests {
     #[ignore]
     fn real_agents_list_models() {
         let agents = crate::vault::default_acp_agents().into_iter().filter(|a| a.id == "claude-code" || a.id == "codex");
-        let loads: Vec<_> = agents.map(|a| (a.id.clone(), load_controls(crate::agent_detect::resolve(&a).unwrap(), vec![], egui::Context::default()))).collect();
+        let loads: Vec<_> = agents.map(|a| (a.id.clone(), {
+            let (launch, env) = crate::app::agent_launch(&a, false, "").unwrap();
+            load_controls(launch, env, egui::Context::default())
+        })).collect();
         for (id, rx) in loads {
             let r = rx.recv_timeout(Duration::from_secs(55)).unwrap();
             println!("{id}: {:?}", r.as_ref().map(crate::app::agent_models));

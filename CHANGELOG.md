@@ -21,6 +21,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+### Minor Feature
+
+- **Refresh a coding agent's models**: the model picker has a **Refresh models** button under each coding agent, so a saved list can be updated without starting the agent.
+
+### Bug Fixes
+
+- **Newest Claude models show up**: Claude Code now runs with the version installed on your computer when it is newer than the one that comes with the agent, so new models such as Opus 5.6 are listed as soon as your Claude Code has them.
+
 ## [1.5.1] - 2026-12-22
 
 ### Minor Feature

@@ -142,6 +142,93 @@ pub fn resolve(agent: &AcpAgent) -> Result<Launch, String> {
     Ok(Launch { program: resolved, args: words[1..].to_vec(), path_prepend: pre })
 }
 
+/// The Claude Code installed on this PC, when it is at least as new as the copy that the
+/// ACP adapter brings along. The adapter's copy only changes with adapter releases, so it
+/// can miss models the installed one already has. An older install, or an adapter whose
+/// copy can't be found (npx hasn't downloaded it yet), leaves the adapter to its own.
+pub fn installed_claude(launch: &Launch) -> Option<PathBuf> {
+    let bundled = bundled_claude_version(&adapter_module_dirs(launch))?;
+    let claude = find("claude")?;
+    (claude_version(&claude)? >= bundled).then_some(claude)
+}
+
+type Version = (u64, u64, u64);
+
+/// The `node_modules` folders the Claude adapter may run from: npm's global one, next to
+/// the installed adapter, and those in npx's cache.
+fn adapter_module_dirs(launch: &Launch) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    if launch.program.file_stem().is_some_and(|s| s == "claude-agent-acp") {
+        if let Some(bin) = launch.program.parent() {
+            dirs.push(bin.join("node_modules"));
+            dirs.push(bin.join("../lib/node_modules"));
+        }
+        return dirs;
+    }
+    let cache = std::env::var_os("npm_config_cache").map(PathBuf::from).or_else(|| {
+        if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("npm-cache"))
+        } else {
+            directories::UserDirs::new().map(|u| u.home_dir().join(".npm"))
+        }
+    });
+    if let Some(rd) = cache.and_then(|c| std::fs::read_dir(c.join("_npx")).ok()) {
+        dirs.extend(rd.flatten().map(|e| e.path().join("node_modules")));
+    }
+    dirs
+}
+
+/// The newest Claude Code that an adapter in these `node_modules` folders brings along.
+fn bundled_claude_version(modules: &[PathBuf]) -> Option<Version> {
+    const SDK: &str = "@anthropic-ai/claude-agent-sdk/package.json";
+    modules
+        .iter()
+        .map(|m| (m, m.join("@agentclientprotocol/claude-agent-acp")))
+        .filter(|(_, adapter)| adapter.is_dir())
+        .flat_map(|(m, adapter)| [adapter.join("node_modules").join(SDK), m.join(SDK)])
+        .filter_map(|p| {
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+            crate::update::parse_version(v["claudeCodeVersion"].as_str()?)
+        })
+        .max()
+}
+
+/// What `claude --version` says ("2.1.354 (Claude Code)"), remembered until the file changes.
+fn claude_version(claude: &Path) -> Option<Version> {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant, SystemTime};
+    static LAST: Mutex<Option<(PathBuf, SystemTime, Version)>> = Mutex::new(None);
+    let changed = std::fs::metadata(claude).and_then(|m| m.modified()).ok()?;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, t, v)) = last.as_ref() {
+        if p == claude && *t == changed {
+            return Some(*v);
+        }
+    }
+    let mut cmd = Command::new(claude);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let mut child = cmd.spawn().ok()?;
+    let started = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().ok()?;
+    let v = crate::update::parse_version(String::from_utf8_lossy(&out.stdout).split_whitespace().next()?)?;
+    *last = Some((claude.to_path_buf(), changed, v));
+    Some(v)
+}
+
 /// Finds a program on PATH, then in the usual install folders.
 pub fn find(name: &str) -> Option<PathBuf> {
     crate::session::find_program(name).or_else(|| crate::session::find_in_dirs(name, &extra_dirs()))
@@ -172,6 +259,7 @@ pub fn extra_dirs() -> Vec<PathBuf> {
             d.push(s);
         }
         if let Some(h) = &home {
+            d.push(h.join(".local").join("bin"));
             d.push(h.join("scoop").join("shims"));
             d.push(h.join(".bun").join("bin"));
             d.push(h.join(".volta").join("bin"));
@@ -252,6 +340,25 @@ mod tests {
         let e = resolve(&a).unwrap_err();
         assert!(e.contains("definitely-not-a-real-program-xyz"), "{e}");
         assert_eq!(status(&a), Status::Custom { found: false, program: "definitely-not-a-real-program-xyz".into() });
+    }
+
+    #[test]
+    fn bundled_claude_is_the_adapters() {
+        let tmp = std::env::temp_dir().join(format!("termai-bc-{}", std::process::id()));
+        let sdk = |root: &Path, v: &str| {
+            let d = root.join("@anthropic-ai/claude-agent-sdk");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{"version":"0.3.1","claudeCodeVersion":"{v}"}}"#)).unwrap();
+        };
+        let (a, b, other) = (tmp.join("a"), tmp.join("b"), tmp.join("other"));
+        // Hoisted next to the adapter, inside it, and one that belongs to something else.
+        std::fs::create_dir_all(a.join("@agentclientprotocol/claude-agent-acp")).unwrap();
+        sdk(&a, "2.1.99");
+        sdk(&b.join("@agentclientprotocol/claude-agent-acp/node_modules"), "2.1.353");
+        sdk(&other, "3.0.0");
+        assert_eq!(bundled_claude_version(&[a, b, other.clone()]), Some((2, 1, 353)));
+        assert_eq!(bundled_claude_version(&[other]), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

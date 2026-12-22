@@ -5149,7 +5149,7 @@ pub(crate) fn acp_scrub(s: &mut Session) {
 }
 
 /// The program and environment that run a coding agent.
-fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
+pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
     let launch = crate::agent_detect::resolve(agent)?;
     let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut env = vec![];
@@ -5162,6 +5162,11 @@ fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str) -> Res
         let existing = std::env::var("CODEX_CONFIG").ok();
         if let Some(cfg) = codex_web_search_config(autonomy, existing.as_deref()) {
             env.push(("CODEX_CONFIG".to_string(), cfg));
+        }
+    }
+    if is_claude_agent(&agent.id, &agent.command) && std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none() {
+        if let Some(p) = crate::agent_detect::installed_claude(&launch) {
+            env.push(("CLAUDE_CODE_EXECUTABLE".to_string(), p.to_string_lossy().into_owned()));
         }
     }
     Ok((launch, env))
