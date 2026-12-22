@@ -154,7 +154,8 @@ pub enum Queued {
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
-    pub mode: DraftMode,
+    /// The mode picked on the screen; None follows the default mode in Settings.
+    pub mode: Option<DraftMode>,
     /// The host it runs on (None: this computer).
     pub host: Option<String>,
     /// Images and files to go with the first message (attach.rs).
@@ -163,15 +164,20 @@ pub struct Draft {
     pub mentions: Vec<crate::mentions::Pick>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DraftMode {
     /// The agent works towards the goal, running commands.
-    #[default]
     Agent,
     /// Answers and suggested commands; nothing runs on its own.
     Chat,
     /// The text is a shell command.
     Shell,
+}
+
+impl Draft {
+    pub fn mode(&self, default_agent: bool) -> DraftMode {
+        self.mode.unwrap_or(if default_agent { DraftMode::Agent } else { DraftMode::Chat })
+    }
 }
 
 /// A thread in the sidebar: one open in a session, or one only on disk.
@@ -1731,12 +1737,13 @@ impl App {
     /// The New thread screen's Start: a local shell (or a connection to the chosen
     /// host) with the first message sent once it is ready.
     pub fn start_thread(&mut self, ctx: &egui::Context) {
+        let default_agent = self.vault.settings.ai.default_agent_mode;
+        let mode = self.draft.mode(default_agent);
         // The threads the first message @-mentions (not for a shell command).
-        let refs = if self.draft.mode == DraftMode::Shell { vec![] } else { self.mention_refs(None, &self.draft.text, &self.draft.mentions) };
+        let refs = if mode == DraftMode::Shell { vec![] } else { self.mention_refs(None, &self.draft.text, &self.draft.mentions) };
         let d = &mut self.draft;
         d.mentions.clear();
         let text = std::mem::take(&mut d.text).trim().to_string();
-        let mode = d.mode;
         // Attachments go to the AI; a shell command has none.
         let files = if mode == DraftMode::Shell { vec![] } else { std::mem::take(&mut d.files) };
         let then = match mode {
@@ -1744,7 +1751,8 @@ impl App {
             DraftMode::Shell => Some(Queued::Command(text)),
             _ => Some(Queued::Prompt(text)),
         };
-        let agent = mode == DraftMode::Agent;
+        // The AI input of a plain shell starts in the default mode.
+        let agent = if mode == DraftMode::Shell { default_agent } else { mode == DraftMode::Agent };
         let host = d.host.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h)).cloned();
         match host {
             None => {

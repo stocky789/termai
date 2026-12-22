@@ -238,6 +238,8 @@ pub struct AiSettings {
     pub acp_agents: Vec<AcpAgent>,
     /// Which engine Agent mode uses: "builtin" (the model above) or an ACP agent's id.
     pub agent_engine: String,
+    /// New terminals and threads start in Agent mode instead of Chat.
+    pub default_agent_mode: bool,
     /// Hand the saved API key to ACP agents as OPENAI_API_KEY.
     pub acp_pass_keys: bool,
     /// Reasoning effort: "auto" (not sent), "low", "medium", "high", "xhigh" or "max".
@@ -456,6 +458,7 @@ impl Default for AiSettings {
             send_host_details: true,
             acp_agents: default_acp_agents(),
             agent_engine: "builtin".into(),
+            default_agent_mode: false,
             acp_pass_keys: false,
             effort: "auto".into(),
             fast_mode: false,

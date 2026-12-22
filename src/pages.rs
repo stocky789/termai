@@ -2254,6 +2254,15 @@ impl App {
             callout(ui, Tone::Neutral, &format!("AI features are turned off. {}", crate::policy::MANAGED_HINT));
             return;
         }
+        group(ui, "Default mode", |ui| {
+            srow(ui, "Start in", "For new terminals and threads.", |ui| {
+                let on = &mut self.vault.settings.ai.default_agent_mode;
+                if style::segmented(ui, on, &[(false, Some(Icon::Chat), "Chat"), (true, Some(Icon::Bot), "Agent")]) {
+                    // The New thread screen follows it again.
+                    self.draft.mode = None;
+                }
+            });
+        });
         // A locked endpoint or model: only TermAI's own agent, which uses it.
         let locked = crate::policy::get().agents_locked();
         if locked {
