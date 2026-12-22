@@ -18,6 +18,8 @@ const SEAL_PREFIX_V2: &str = "enc2:";
 const EXPORT_FORMAT: &str = "termai-vault-encrypted-v1";
 const EXPORT_KDF: &str = "pbkdf2-hmac-sha256";
 const EXPORT_PBKDF2_ITERS: u32 = 600_000;
+const EXPORT_PBKDF2_MIN_ITERS: u32 = 100_000;
+const EXPORT_PBKDF2_MAX_ITERS: u32 = 2_000_000;
 const EXPORT_AAD: &[u8] = b"termai-vault-export-v1";
 
 fn new_id() -> String {
@@ -52,6 +54,9 @@ pub struct Host {
     /// A custom icon: the file name of a normalised 128 px PNG in the `icons` folder next
     /// to the vault (host_icons.rs). None, or a missing file, shows the letter avatar.
     pub icon: Option<String>,
+    /// Forward the local SSH agent to this host (off by default; only enable for trusted hosts).
+    #[serde(default)]
+    pub forward_agent: bool,
 }
 
 impl Default for Host {
@@ -76,6 +81,7 @@ impl Default for Host {
             ai_enabled: true,
             blocks: None,
             icon: None,
+            forward_agent: false,
         }
     }
 }
@@ -507,6 +513,9 @@ pub struct Settings {
     pub update_skip: String,
     /// The version that ran last, to say "Updated to …" once after an update.
     pub last_version: String,
+    /// Allow terminal applications to write to the system clipboard via OSC 52 (off by default).
+    #[serde(default)]
+    pub osc52_clipboard: bool,
 }
 
 pub const LOOK_REV: u32 = 4;
@@ -540,6 +549,7 @@ impl Default for Settings {
             update_on_quit: false,
             update_skip: String::new(),
             last_version: String::new(),
+            osc52_clipboard: false,
         }
     }
 }
@@ -609,6 +619,12 @@ impl Vault {
 
     pub fn load() -> Self {
         let path = Self::path();
+        if !cfg!(test) {
+            if let Some(parent) = path.parent() {
+                cleanup_stale_temp_files(parent);
+                cleanup_stale_temp_files(&parent.join("threads"));
+            }
+        }
         let mut v: Vault = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
                 // Keep a copy of what couldn't be read; the file itself is never overwritten.
@@ -697,6 +713,24 @@ impl Vault {
                 }
             }
         }
+    }
+
+    /// Identifies the vault's current contents, to tell whether anything changed meanwhile.
+    /// Hashed as it is written out, so no second copy of the private keys is made.
+    pub fn revision(&self) -> Option<[u8; 32]> {
+        struct Hasher(ring::digest::Context);
+        impl std::io::Write for Hasher {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.update(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut h = Hasher(ring::digest::Context::new(&ring::digest::SHA256));
+        serde_json::to_writer(&mut h, self).ok()?;
+        h.0.finish().as_ref().try_into().ok()
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -805,7 +839,7 @@ impl Vault {
         if env.kdf != EXPORT_KDF {
             anyhow::bail!("Unsupported vault encryption method: {}", env.kdf);
         }
-        if !(100_000..=10_000_000).contains(&env.iterations) {
+        if !(EXPORT_PBKDF2_MIN_ITERS..=EXPORT_PBKDF2_MAX_ITERS).contains(&env.iterations) {
             anyhow::bail!("Unsupported PBKDF2 iteration count: {}", env.iterations);
         }
         let pass = passphrase
@@ -931,8 +965,161 @@ fn zeroize_slice(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Writes a file only its owner can read (0600 on unix), through a unique temp file in the
-/// same parent directory with `sync_all()` before atomic rename.
+/// Returns the embedded PID if `name` matches the `.{file}.{pid}.{n}.tmp` pattern
+/// created by [`write_private`].
+fn write_private_tmp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (rest, counter) = rest.rsplit_once('.')?;
+    if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (orig, pid_str) = rest.rsplit_once('.')?;
+    if orig.is_empty() || pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
+/// A temp file lives for as long as one write takes. Younger ones are never cleaned up, as
+/// their process may be out of sight (a container or another computer sharing the folder).
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// True only when the system says no process has this id; false when unsure.
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    // 0 and negative ids mean process groups.
+    let Some(pid) = i32::try_from(pid).ok().filter(|p| *p > 0) else { return false };
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// True only when the system says no process has this id; false when unsure.
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is checked, only waited on without blocking, and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            // Anything else, like access denied, is a process that exists.
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        // An exited process stays openable while someone holds a handle to it.
+        let exited = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        exited
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_gone(_pid: u32) -> bool {
+    false
+}
+
+/// Removes leftover `.{name}.{pid}.{n}.tmp` files left in `dir` by a crashed
+/// [`write_private`] call: only old ones whose process is known to be gone, so another
+/// running TermAI never loses a file it is writing. Never follows symlinks or removes
+/// files from the current PID.
+pub fn cleanup_stale_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let my_pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        let Some(pid) = write_private_tmp_pid(name_str).filter(|pid| *pid != my_pid) else { continue };
+        // No time, or one in the future, counts as young.
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
+        if age.is_some_and(|a| a >= STALE_TEMP_AGE) && process_is_gone(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Applies a protected owner-only DACL (current process user SID, Full Control) to `path`,
+/// preventing inherited parent-directory ACEs from granting other local users access.
+#[cfg(windows)]
+fn set_owner_only_dacl(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetFileSecurityW, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE,
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    // FILE_ALL_ACCESS = STANDARD_RIGHTS_REQUIRED (0x000F_0000) | SYNCHRONIZE (0x0010_0000) | 0x01FF
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: Win32 handles, buffers and pointers are sized from the reported lengths,
+    // aligned for TOKEN_USER (u64) and ACL (u32), and kept alive through SetFileSecurityW.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            CloseHandle(token);
+            return;
+        }
+        let mut token_buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let ok = GetTokenInformation(token, TokenUser, token_buf.as_mut_ptr().cast(), len, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            return;
+        }
+        let sid = (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if sid.is_null() {
+            return;
+        }
+        let sid_len = GetLengthSid(sid) as usize;
+        if sid_len == 0 {
+            return;
+        }
+        let acl_size = (std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len + 3) & !3;
+        if acl_size > u16::MAX as usize {
+            return;
+        }
+        let mut acl_buf = vec![0u32; acl_size / 4];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        if InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION) == 0 {
+            return;
+        }
+        if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0 {
+            return;
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return;
+        }
+        if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr.cast_const(), 0) == 0 {
+            return;
+        }
+        if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+            return;
+        }
+        let _ = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, sd_ptr);
+    }
+}
+
+/// Writes a file only its owner can read (0600 on unix, owner-only DACL on Windows), through
+/// a unique temp file in the same parent directory with `sync_all()` before atomic rename.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -944,7 +1131,13 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let tmp = loop {
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        // A crashed TermAI that had this process id may have left one with the same name.
+        if std::fs::symlink_metadata(&tmp).is_err() {
+            break tmp;
+        }
+    };
 
     #[cfg(unix)]
     {
@@ -965,6 +1158,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(windows)]
+        set_owner_only_dacl(&tmp);
         if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
@@ -1358,5 +1553,98 @@ mod migrate_tests {
         assert_eq!((legacy.host.as_str(), legacy.port, legacy.algorithm.as_str(), legacy.fingerprint.as_str()), ("web", 22, "", "SHA256:abc"));
         let multi: KnownHost = serde_json::from_str(r#"{"host":"web","port":22,"algorithm":"ssh-ed25519","fingerprint":"SHA256:def"}"#).unwrap();
         assert_eq!(multi.algorithm, "ssh-ed25519");
+    }
+
+    #[test]
+    fn encrypted_import_rejects_excessive_or_weak_pbkdf2_iterations() {
+        let make = |iters: u32| {
+            serde_json::json!({
+                "format": EXPORT_FORMAT,
+                "kdf": EXPORT_KDF,
+                "iterations": iters,
+                "salt": data_encoding::BASE64.encode(&[1u8; 16]),
+                "nonce": data_encoding::BASE64.encode(&[2u8; 12]),
+                "ciphertext": data_encoding::BASE64.encode(&[3u8; 32]),
+            })
+            .to_string()
+        };
+        assert!(Vault::import_json_or_encrypted(&make(EXPORT_PBKDF2_MAX_ITERS + 1), Some("pw")).is_err());
+        assert!(Vault::import_json_or_encrypted(&make(10_000_000), Some("pw")).is_err());
+        assert!(Vault::import_json_or_encrypted(&make(EXPORT_PBKDF2_MIN_ITERS - 1), Some("pw")).is_err());
+    }
+
+    /// Another process that keeps running until it is killed.
+    fn helper_process() -> std::process::Child {
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "120", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("120");
+            c
+        };
+        c.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
+    #[test]
+    fn revision_follows_every_change() {
+        let mut v = Vault::sample();
+        let r = v.revision().unwrap();
+        assert_eq!(v.clone().revision().unwrap(), r);
+        v.settings.font_size += 1.0;
+        let r2 = v.revision().unwrap();
+        assert_ne!(r2, r);
+        v.hosts[0].label.push('x');
+        assert_ne!(v.revision().unwrap(), r2);
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_removes_only_foreign_temp_pattern() {
+        let dir = std::env::temp_dir().join(format!("termai-cleanup-tmp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A process that has ended, one that is running and ids that can't be checked.
+        let dead_pid = {
+            let mut child = helper_process();
+            let pid = child.id();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            pid
+        };
+        let mut running = helper_process();
+        let other_pid = dead_pid;
+        let stale1 = dir.join(format!(".vault.json.{other_pid}.0.tmp"));
+        let stale2 = dir.join(format!(".transcript.md.{other_pid}.42.tmp"));
+        let own_tmp = dir.join(format!(".vault.json.{}.0.tmp", std::process::id()));
+        let keep_vault = dir.join("vault.json");
+        let keep_other = dir.join(".vault.json.tmp");
+        let keep_bak = dir.join(format!(".vault.json.{other_pid}.0.tmp.bak"));
+        let active = dir.join(format!(".vault.json.{}.0.tmp", running.id()));
+        let unknown = dir.join(".vault.json.0.0.tmp");
+        let young = dir.join(format!(".vault.json.{dead_pid}.7.tmp"));
+        let future = dir.join(format!(".vault.json.{dead_pid}.8.tmp"));
+        let write_aged = |p: &Path, t: std::time::SystemTime| {
+            std::fs::write(p, b"data").unwrap();
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        for p in [&stale1, &stale2, &own_tmp, &keep_vault, &keep_other, &keep_bak, &active, &unknown] {
+            write_aged(p, now - STALE_TEMP_AGE * 2);
+        }
+        write_aged(&young, now);
+        write_aged(&future, now + STALE_TEMP_AGE * 2);
+        assert!(process_is_gone(dead_pid) && !process_is_gone(running.id()) && !process_is_gone(std::process::id()));
+        cleanup_stale_temp_files(&dir);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert!(!stale1.exists());
+        assert!(!stale2.exists());
+        assert!(active.exists(), "another running TermAI's file must stay");
+        assert!(unknown.exists() && young.exists() && future.exists());
+        assert!(own_tmp.exists());
+        assert!(keep_vault.exists());
+        assert!(keep_other.exists());
+        assert!(keep_bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

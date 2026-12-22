@@ -69,6 +69,7 @@ mod tests {
         assert!(can_create(Problem::NoKeyring.message()));
         assert!(!can_create(Problem::NoService.message()));
         assert!(!can_create(Problem::Locked.message()));
-        assert_eq!(std::mem::discriminant(&EncryptionType::Dh), std::mem::discriminant(&EncryptionType::Dh));
+        // `problem()` and `create_keyring()` connect with `EncryptionType::Dh`, which is
+        // verified at compile time via the direct `dbus-secret-service` `crypto-rust` feature.
     }
 }

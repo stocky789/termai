@@ -68,6 +68,8 @@ pub enum TAct {
     FixError(String),
     Block(u64, BlockAction),
     Copied,
+    /// Terminal copied text via OSC 52 (shown with a distinct toast).
+    Osc52Copied,
     Sftp,
     /// Save the session's full transcript to a file (threads::transcript).
     ExportTranscript,
@@ -102,6 +104,8 @@ pub struct TermEnv<'a> {
     pub line_height: f32,
     pub blink: bool,
     pub copy_on_select: bool,
+    /// Allow terminal applications to write to the system clipboard via OSC 52.
+    pub osc52_clipboard: bool,
     pub now: f64,
     pub snippets: &'a [(String, String)],
     /// The host's "blocks" choice (see vault::Host::blocks).
@@ -132,6 +136,7 @@ impl<'a> TermEnv<'a> {
             line_height: st.line_height,
             blink: st.cursor_blink,
             copy_on_select: st.copy_on_select,
+            osc52_clipboard: st.osc52_clipboard,
             now,
             snippets,
             host_blocks,
@@ -219,7 +224,8 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, acts: &mut Vec
                     if small_icon(ui, Icon::Download, "Export transcript: the conversation, tool calls, errors and terminal output as a Markdown file (/export)").clicked() {
                         acts.push(TAct::ExportTranscript);
                     }
-                    if !connecting && small_icon(ui, Icon::Search, "Find in output (Ctrl+F)").clicked() {
+                    let find_tip = if cfg!(target_os = "macos") { "Find in output (Cmd+F)" } else { "Find in output (Ctrl+Shift+F)" };
+                    if !connecting && small_icon(ui, Icon::Search, find_tip).clicked() {
                         s.term.open_search();
                     }
                     themes_button(ui, env, acts);
@@ -405,6 +411,15 @@ fn short_path(p: &str) -> String {
 // Terminal area: the timeline (blocks and AI cards) + the bottom bar.
 // =====================================================================
 
+/// Consumes the terminal find shortcut: Ctrl+Shift+F everywhere, plus Cmd+F on macOS.
+/// Plain Ctrl+F is intentionally NOT consumed so shells (readline/fish/zsh) keep forward-char.
+pub(crate) fn consume_search_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F)
+            || (cfg!(target_os = "macos") && i.consume_key(Modifiers::COMMAND, Key::F))
+    })
+}
+
 /// The terminal at full height — its timeline interleaves shell blocks with the AI's
 /// cards (ai_timeline.rs) — and the bottom bar over its foot.
 pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &PanelInfo, acts: &mut Vec<TAct>, aacts: &mut Vec<Act>) {
@@ -443,14 +458,8 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
     } else if ctx.memory(|m| m.focused().is_none()) && !ctx.any_popup_open() && !s.term.search_open {
         ctx.memory_mut(|m| m.request_focus(if editor_on { ed_id } else { term_id }));
     }
-    if env.keys {
-        let open_find = ctx.input_mut(|i| {
-            i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F)
-                || (!alt && i.consume_key(Modifiers::CTRL, Key::F))
-        });
-        if open_find {
-            s.term.open_search();
-        }
+    if env.keys && consume_search_shortcut(&ctx) {
+        s.term.open_search();
     }
     // Shell hooks on every SSH host (wants_blocks): once the first prompt has settled
     // (a prompt that doesn't look like a shell's gets longer, in case it is still
@@ -517,6 +526,7 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
         error_hint: error_hint.as_deref(),
         force_hover: s.term.view.demo_hover,
         active: env.keys,
+        osc52_clipboard: env.osc52_clipboard,
         attention: if cred_waits {
             Some("Password needed  ·  Jump to it")
         } else {
@@ -535,6 +545,9 @@ pub fn terminal_area(ui: &mut egui::Ui, s: &mut Session, env: &TermEnv, info: &P
     }
     if out.copied {
         acts.push(TAct::Copied);
+    }
+    if out.osc52_copied {
+        acts.push(TAct::Osc52Copied);
     }
     if let Some(t) = out.selection_finished {
         // The PRIMARY selection on X11 / Wayland (middle-click paste); nothing elsewhere.
@@ -633,7 +646,8 @@ fn context_menu(resp: &egui::Response, s: &mut Session, acts: &mut Vec<TAct>) {
             s.term.select_all();
             ui.close();
         }
-        if st::menu_item(ui, Some(Icon::Search), "Find…", "Ctrl+F", false).clicked() {
+        let find_key = if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+Shift+F" };
+        if st::menu_item(ui, Some(Icon::Search), "Find…", find_key, false).clicked() {
             s.term.open_search();
             ui.close();
         }
@@ -1306,6 +1320,7 @@ impl App {
                 TAct::Block(bid, act) => self.block_action(id, bid, act, ctx),
                 TAct::SetTheme(name) => self.set_session_theme(id, name, ctx),
                 TAct::Copied => self.toast(ctx, "Copied to the clipboard"),
+                TAct::Osc52Copied => self.toast(ctx, "Terminal copied to clipboard (OSC 52)"),
                 TAct::Sftp => self.open_sftp(id, ctx),
                 TAct::ExportTranscript => self.export_session_transcript(id, ctx),
                 TAct::Reconnect => self.reconnect(id, ctx),
@@ -1679,6 +1694,7 @@ mod tests {
                         line_height: 1.2,
                         blink: false,
                         copy_on_select: false,
+                        osc52_clipboard: false,
                         now: t,
                         snippets: &[],
                         host_blocks: None,
@@ -1744,5 +1760,33 @@ mod tests {
         let mut f = crate::app::Session::new(10, "router".into(), Some("r".into()), String::new(), false, crate::app::dead_handle(), 1000);
         f.term.view.blocks_failed = true;
         assert!(!wants_blocks(&f, None), "hooks never answered");
+    }
+
+    #[test]
+    fn ctrl_f_goes_to_shell_and_ctrl_shift_f_opens_search() {
+        let ctx = egui::Context::default();
+        let run_key = |modifiers: Modifiers| {
+            let mut opened = false;
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                opened = consume_search_shortcut(ui.ctx());
+            });
+            out.textures_delta.clear();
+            opened
+        };
+        // Plain Ctrl+F must NOT be intercepted so shells (readline/fish/zsh) keep forward-char.
+        assert!(!run_key(Modifiers::CTRL));
+        assert_eq!(term::key_bytes(Key::F, Modifiers::CTRL, false), Some(vec![0x06]));
+        // Ctrl+Shift+F opens terminal search.
+        assert!(run_key(Modifiers::CTRL | Modifiers::SHIFT));
     }
 }

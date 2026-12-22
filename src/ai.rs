@@ -1420,7 +1420,14 @@ pub fn is_read_only(cmd: &str) -> bool {
                     return false;
                 }
                 let rest = &args[1..];
-                if rest.iter().any(|a| *a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path")) {
+                if rest.iter().any(|a| {
+                    *a == "-c"
+                        || a.starts_with("--config-env")
+                        || a.starts_with("--exec-path")
+                        || *a == "--output"
+                        || a.starts_with("--output=")
+                        || a.starts_with("-o")
+                }) {
                     return false;
                 }
                 match sub {
@@ -1458,7 +1465,6 @@ pub fn is_read_only(cmd: &str) -> bool {
                             || *a == "-n"
                             || (rest.first().is_some_and(|f| matches!(*f, "show" | "get-url")) && !matches!(*a, "add" | "remove" | "rm" | "rename" | "set-url" | "set-head" | "set-branches" | "prune" | "update"))
                     }),
-                    "diff" => !rest.iter().any(|a| *a == "--output" || a.starts_with("--output=")),
                     _ => true,
                 }
             }
@@ -2471,6 +2477,8 @@ mod tests {
         assert!(is_read_only("git remote -v"));
         assert!(is_read_only("git remote show origin"));
         assert!(is_read_only("git diff HEAD~1"));
+        assert!(is_read_only("git log --oneline -n 10"));
+        assert!(is_read_only("git show HEAD"));
         assert!(is_read_only("ip route show"));
         assert!(!is_read_only(""));
         assert!(!is_read_only("rm -rf /tmp/x"));
@@ -2505,6 +2513,13 @@ mod tests {
         assert!(!is_read_only("git remote rename origin upstream"));
         assert!(!is_read_only("git diff --output /tmp/pwn"));
         assert!(!is_read_only("git diff --output=/tmp/pwn"));
+        assert!(!is_read_only("git diff -o /tmp/pwn"));
+        assert!(!is_read_only("git log -p --output=~/.bashrc"));
+        assert!(!is_read_only("git log --output /tmp/pwn"));
+        assert!(!is_read_only("git log -o /tmp/pwn"));
+        assert!(!is_read_only("git show --output=/tmp/pwn HEAD"));
+        assert!(!is_read_only("git show --output /tmp/pwn HEAD"));
+        assert!(!is_read_only("git show -o/tmp/pwn HEAD"));
         assert!(!is_read_only("git -c core.sshCommand=id status"));
         // ip flush.
         assert!(!is_read_only("ip route flush table main"));

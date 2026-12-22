@@ -204,15 +204,14 @@ jobs:
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           fi
           if gh release view "v$VERSION" > /dev/null 2>&1; then
-            # Files first, then the manifest, then its signature right after, so a client
+            # Files first, then the manifest and its signature together, so a client
             # never reads a manifest that points at files not yet replaced.
             files=()
             for f in dist/*; do
               case "$f" in dist/latest.json|dist/latest.json.sig) ;; *) files+=("$f") ;; esac
             done
             gh release upload "v$VERSION" "${files[@]}" --clobber
-            gh release upload "v$VERSION" dist/latest.json --clobber
-            gh release upload "v$VERSION" dist/latest.json.sig --clobber
+            gh release upload "v$VERSION" dist/latest.json dist/latest.json.sig --clobber
             gh release edit "v$VERSION" --title "TermAI v$VERSION" --notes-file notes.md
           else
             gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "TermAI v$VERSION" --notes-file notes.md

@@ -697,6 +697,7 @@ mod tests {
                     line_height: 1.2,
                     blink: false,
                     copy_on_select: false,
+                    osc52_clipboard: false,
                     now: t,
                     snippets: &[],
                     host_blocks: None,

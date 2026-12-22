@@ -531,6 +531,8 @@ fn looks_binary(b: &[u8]) -> bool {
 #[derive(Debug)]
 enum FileErr {
     NotFound,
+    /// Something is already where a new file was to be made.
+    Exists,
     Denied,
     TooBig(u64),
     Other(String),
@@ -539,6 +541,7 @@ enum FileErr {
 fn io_err(e: std::io::Error) -> FileErr {
     match e.kind() {
         std::io::ErrorKind::NotFound => FileErr::NotFound,
+        std::io::ErrorKind::AlreadyExists => FileErr::Exists,
         std::io::ErrorKind::PermissionDenied => FileErr::Denied,
         _ => FileErr::Other(e.to_string()),
     }
@@ -663,6 +666,15 @@ fn strip_win_verbatim(p: &Path) -> PathBuf {
 }
 
 fn normalize_local_path(p: &Path) -> PathBuf {
+    let owned;
+    let p = if p.is_absolute() {
+        p
+    } else if let Ok(cwd) = std::env::current_dir() {
+        owned = cwd.join(p);
+        owned.as_path()
+    } else {
+        p
+    };
     if let Ok(c) = std::fs::canonicalize(p) {
         return strip_win_verbatim(&c);
     }
@@ -732,6 +744,15 @@ fn is_termai_internal_local(path: &str) -> bool {
     is_protected_termai_path(path, &vp, &prod_backups) || is_protected_termai_path(path, &vp, &active_backups)
 }
 
+/// Centralized guard blocking agent access to TermAI's internal `vault.json` and
+/// `agent-backups/` directory for any `Host::Local` path.
+pub fn check_local_access(host: &Host, path: &str) -> Result<(), String> {
+    if matches!(host, Host::Local) && is_termai_internal_local(path) {
+        return Err(format!("Access to TermAI's internal data ({path}) is blocked."));
+    }
+    Ok(())
+}
+
 /// Makes a relative SSH path absolute (SFTP resolves it against the login's home).
 async fn absolute(host: &Host, path: &str) -> String {
     match host {
@@ -749,6 +770,9 @@ async fn absolute(host: &Host, path: &str) -> String {
 async fn read_bytes(host: &Host, path: &str) -> Result<Vec<u8>, FileErr> {
     match host {
         Host::Local => {
+            if let Err(msg) = check_local_access(host, path) {
+                return Err(FileErr::Other(msg));
+            }
             let md = tokio::fs::metadata(path).await.map_err(io_err)?;
             if !md.is_file() {
                 return Err(FileErr::Other("expected a regular file".into()));
@@ -798,6 +822,9 @@ async fn read_bytes(host: &Host, path: &str) -> Result<Vec<u8>, FileErr> {
 async fn create_bytes(host: &Host, path: &str, data: &[u8]) -> Result<(), FileErr> {
     match host {
         Host::Local => {
+            if let Err(msg) = check_local_access(host, path) {
+                return Err(FileErr::Other(msg));
+            }
             if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
             }
@@ -838,6 +865,7 @@ fn describe(e: FileErr, path: &str, host: &Host, writing: bool) -> String {
     let ssh = matches!(host, Host::Ssh(_));
     match e {
         FileErr::NotFound => format!("{path} does not exist."),
+        FileErr::Exists => format!("{path} already exists. It was left unchanged."),
         FileErr::TooBig(n) => format!("{path} is {:.1} MB, too big for the file tools. Use run_command (grep, head, tail, sed -n) instead.", n as f64 / 1_048_576.0),
         FileErr::Denied if writing && ssh => format!(
             "Permission denied: the SSH login can't write {path}. If it needs root, change it with run_command and sudo instead (for example `sudo sed -i …`, or write a copy to /tmp with write_file and `sudo cp` it into place, keeping owner and mode with `sudo install -m`)."
@@ -897,8 +925,10 @@ pub async fn write_text(host: &Host, path: &str, content: &str) -> Result<(), St
     if path.is_empty() {
         return Err("No path was given.".into());
     }
-    let _guard = recovery::writes(host).lock().await;
     let path = absolute(host, path).await;
+    check_local_access(host, &path)?;
+    let _file = writing_soon(host, &path).await?;
+    let _guard = recovery::writes(host).lock().await;
     let data = content.as_bytes();
     match read_bytes(host, &path).await {
         Ok(old) if old == data => Ok(()),
@@ -914,14 +944,23 @@ pub async fn run(call: &ToolCall, host: &Host, path: &str) -> (bool, String, Str
     if path.trim().is_empty() {
         return (false, "No path was given.".into(), String::new());
     }
-    let _guard = if changes_files(&call.name) { Some(recovery::writes(host).lock().await) } else { None };
     let path = absolute(host, path).await;
     let path = path.as_str();
+    if let Err(msg) = check_local_access(host, path) {
+        return (false, msg, String::new());
+    }
+    let _guards = if changes_files(&call.name) {
+        // In this order everywhere: the file, then its host.
+        let file = match writing_soon(host, path).await {
+            Ok(f) => f,
+            Err(e) => return (false, e, String::new()),
+        };
+        Some((file, recovery::writes(host).lock().await))
+    } else {
+        None
+    };
     match call.name.as_str() {
         "read_file" => {
-            if matches!(host, Host::Local) && is_termai_internal_local(path) {
-                return (false, format!("Access to TermAI's internal data ({path}) is blocked."), String::new());
-            }
             match read_bytes(host, path).await {
                 Ok(b) if looks_binary(&b) => (false, format!("{path} looks like a binary file ({} bytes); it was not shown.", b.len()), String::new()),
                 Ok(b) => {
@@ -1068,21 +1107,147 @@ async fn apply_mode(dst: &Host, to: &str, mode: u32) {
     }
 }
 
+/// Held while `path` is written, so writers of one file take turns (a copy can stream into
+/// it for minutes) without holding up the host's other files.
+async fn writing(host: &Host, path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Lock = tokio::sync::Mutex<()>;
+    static LOCKS: Mutex<Vec<(String, std::sync::Weak<Lock>)>> = Mutex::new(Vec::new());
+    let key = match host {
+        Host::Local => {
+            let p = normalize_local_path(Path::new(path)).to_string_lossy().into_owned();
+            format!("local:{}", if cfg!(windows) { p.to_lowercase() } else { p })
+        }
+        Host::Ssh(ssh) => {
+            let real = match sftp(ssh).await {
+                Ok(s) => s.canonicalize(path).await.ok().map(|p| p.to_string()),
+                Err(_) => None,
+            };
+            format!("{}:{}", ssh.fingerprint, real.as_deref().unwrap_or(path))
+        }
+    };
+    let lock = {
+        let mut l = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        l.retain(|(_, w)| w.strong_count() > 0);
+        match l.iter().find(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(Lock::new(()));
+                l.push((key, Arc::downgrade(&lock)));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
+
+/// `writing` for an edit, which doesn't wait for a long copy into the file to finish.
+async fn writing_soon(host: &Host, path: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let wait = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+    tokio::time::timeout(wait, writing(host, path))
+        .await
+        .map_err(|_| format!("{path} is still being written by a copy or another edit, so it was not changed. Try again when that is done."))
+}
+
+type Reader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+type Writer = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+/// Opens a regular file for streaming; a pipe put there meanwhile can't block it on Unix.
+async fn open_reader(host: &Host, path: &str) -> Result<Reader, FileErr> {
+    match host {
+        Host::Local => {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(libc::O_NONBLOCK);
+            let f = opts.open(path).await.map_err(io_err)?;
+            if !f.metadata().await.map_err(io_err)?.is_file() {
+                return Err(FileErr::Other("it is not a regular file".into()));
+            }
+            Ok(Box::new(f))
+        }
+        Host::Ssh(ssh) => Ok(Box::new(sftp(ssh).await?.open(path).await.map_err(|e| sftp_err(ssh, e))?)),
+    }
+}
+
+/// Creates `path` (and the folders above it) for streaming. `FileErr::Exists` when anything,
+/// also a link, is there already; it is not touched.
+async fn open_new(host: &Host, path: &str) -> Result<Writer, FileErr> {
+    match host {
+        Host::Local => {
+            if let Some(dir) = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(dir).await.map_err(io_err)?;
+            }
+            Ok(Box::new(tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(io_err)?))
+        }
+        Host::Ssh(ssh) => {
+            use russh_sftp::protocol::OpenFlags;
+            let s = sftp(ssh).await?;
+            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE;
+            let mut r = s.open_with_flags(path, flags).await.map_err(|e| sftp_err(ssh, e));
+            if matches!(r, Err(FileErr::NotFound)) {
+                make_folders(ssh, &s, path).await?;
+                r = s.open_with_flags(path, flags).await.map_err(|e| sftp_err(ssh, e));
+            }
+            match r {
+                Ok(f) => Ok(Box::new(f)),
+                // SFTP v3 has no "already exists" status, only a general failure.
+                Err(FileErr::Other(_)) if s.symlink_metadata(path).await.is_ok() => Err(FileErr::Exists),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+/// The same place for sftp_ops.
+async fn files_of(host: &Host) -> Result<crate::sftp_ops::Fs, FileErr> {
+    Ok(match host {
+        Host::Local => crate::sftp_ops::Fs::Local,
+        Host::Ssh(ssh) => crate::sftp_ops::Fs::Remote(sftp(ssh).await?),
+    })
+}
+
+/// Where a link to a missing file points, so the copy can create that file; any other
+/// path as it is.
+async fn follow_dangling(host: &Host, path: String) -> String {
+    let mut at = path;
+    for _ in 0..8 {
+        if !matches!(stat(host, &at).await, Ok(None)) {
+            break;
+        }
+        let next = match host {
+            Host::Local => tokio::fs::read_link(&at).await.ok().map(|t| match Path::new(&at).parent() {
+                Some(dir) => dir.join(t).to_string_lossy().into_owned(),
+                None => t.to_string_lossy().into_owned(),
+            }),
+            Host::Ssh(ssh) => match sftp(ssh).await {
+                Ok(s) => s.read_link(at.as_str()).await.ok().map(|t| t.to_string()).filter(|t| !t.is_empty()).map(|t| match at.rsplit_once('/') {
+                    Some((dir, _)) if !t.starts_with('/') => format!("{dir}/{t}"),
+                    _ => t,
+                }),
+                Err(_) => None,
+            },
+        };
+        let Some(next) = next else { break };
+        at = next;
+    }
+    at
+}
+
 /// Copies one file from `from` on `src` to `to` on `dst` (either may be this computer
 /// or an SSH host), streamed through TermAI. A `to` that is a folder (or ends with a
 /// slash) takes the file under its own name; missing folders are made; overwrites
 /// within the recovery limit are serialized and backed up through `recovery::replace`;
-/// the Unix mode is kept where both sides have one. Returns (bytes, where it was written).
-pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, String), String> {
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+/// the Unix mode is kept where both sides have one. Returns (bytes, where it
+/// was written, where the version before a big overwrite was kept).
+pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, String, Option<String>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if from.trim().is_empty() || to.trim().is_empty() {
         return Err("Both paths are needed.".into());
     }
     let from = absolute(src, from).await;
     let mut to = absolute(dst, to).await;
-    if matches!(src, Host::Local) && is_termai_internal_local(&from) {
-        return Err(format!("Access to TermAI's internal data ({from}) is blocked."));
-    }
+    check_local_access(src, &from)?;
+    check_local_access(dst, &to)?;
     let (size, mode) = match stat(src, &from).await {
         Ok(Some(info)) if info.is_dir => return Err(format!("{from} is a folder. Pack it first (tar czf) and copy the archive.")),
         Ok(Some(info)) if !info.is_file => return Err(format!("{from} is not a regular file.")),
@@ -1096,81 +1261,99 @@ pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, 
         let windows = matches!(dst, Host::Local) && cfg!(windows);
         to = join(&to, file_name(&from), windows);
     }
+    let to = follow_dangling(dst, to).await;
+    check_local_access(dst, &to)?;
 
-    let _guard = recovery::writes(dst).lock().await;
+    let mut reader = open_reader(src, &from).await.map_err(|e| describe(e, &from, src, false))?;
 
-    // Open source safely (O_NONBLOCK + post-open regular-file check on Unix to prevent FIFO hangs).
-    let mut reader: Box<dyn AsyncRead + Unpin + Send> = match src {
-        Host::Local => {
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            opts.custom_flags(libc::O_NONBLOCK);
-            let f = opts.open(&from).await.map_err(|e| describe(io_err(e), &from, src, false))?;
-            if !f.metadata().await.map_err(|e| describe(io_err(e), &from, src, false))?.is_file() {
-                return Err(format!("{from} is not a regular file."));
+    // Copies and edits of this one file take turns. The per-host write lock is only taken
+    // around a backed-up overwrite, never while a file streams.
+    let _file = writing(dst, &to).await;
+    let mut buffered: Option<Vec<u8>> = None;
+    let mut opened: Option<Writer> = None;
+    // A new file is only ever created, never opened over something that appeared since the
+    // look before it; then look again, so what is there now is handled as an overwrite.
+    for _ in 0..4 {
+        match stat(dst, &to).await {
+            Ok(None) => match open_new(dst, &to).await {
+                Ok(w) => opened = Some(w),
+                Err(FileErr::Exists) => continue,
+                Err(e) => return Err(describe(e, &to, dst, true)),
+            },
+            Ok(Some(info)) if info.is_dir => return Err(format!("{to} is a folder, so it was not replaced.")),
+            // Opening a pipe or device could block forever, or do something to it.
+            Ok(Some(info)) if !info.is_file => return Err(format!("{to} is not a regular file, so it was not replaced.")),
+            // Within the recovery limit: an encrypted backup and a locked compare-and-replace.
+            Ok(Some(info)) if size <= FILE_MAX_BYTES && info.size <= FILE_MAX_BYTES => {
+                if buffered.is_none() {
+                    let mut new = Vec::with_capacity(size as usize);
+                    (&mut reader)
+                        .take(FILE_MAX_BYTES + 1)
+                        .read_to_end(&mut new)
+                        .await
+                        .map_err(|e| format!("Could not read {from}: {e}"))?;
+                    if new.len() as u64 != size {
+                        return Err(format!("Only {} of {size} bytes arrived from {from} (did the file change while it was copied?).", new.len()));
+                    }
+                    buffered = Some(new);
+                }
+                let new = buffered.as_deref().unwrap_or_default();
+                let guard = recovery::writes(dst).lock().await;
+                match read_bytes(dst, &to).await {
+                    Ok(old) => {
+                        if old != new {
+                            let _warn = recovery::replace(dst, &to, &old, new, "Copy").await?;
+                        }
+                        drop(guard);
+                        if let Some(m) = mode {
+                            apply_mode(dst, &to, m).await;
+                        }
+                        return Ok((size, to, None));
+                    }
+                    // It went away or grew since the look.
+                    Err(FileErr::NotFound | FileErr::TooBig(_)) => continue,
+                    Err(e) => return Err(describe(e, &to, dst, true)),
+                }
             }
-            Box::new(f)
-        }
-        Host::Ssh(ssh) => {
-            let s = sftp(ssh).await.map_err(|e| describe(e, &from, src, false))?;
-            Box::new(s.open(from.as_str()).await.map_err(|e| describe(sftp_err(ssh, e), &from, src, false))?)
-        }
-    };
-
-    // Route overwrites within the recovery limit through `recovery::replace` so cross-thread
-    // copies get encrypted backups and locked compare-and-replace semantics.
-    if size <= FILE_MAX_BYTES {
-        match read_bytes(dst, &to).await {
-            Ok(old) => {
-                let mut new = Vec::with_capacity(size as usize);
-                (&mut reader)
-                    .take(FILE_MAX_BYTES + 1)
-                    .read_to_end(&mut new)
-                    .await
-                    .map_err(|e| format!("Could not read {from}: {e}"))?;
-                if new.len() as u64 != size {
-                    return Err(format!("Only {} of {size} bytes arrived from {from} (did the file change while it was copied?).", new.len()));
+            Ok(Some(info)) => {
+                // Emptying a file that is also the source (a link, or the same path) would
+                // lose it. Equal contents need no writing either way.
+                if info.size == size {
+                    let ours = open_reader(src, &from).await.map_err(|e| describe(e, &from, src, false))?;
+                    if let Ok(theirs) = open_reader(dst, &to).await {
+                        if crate::sftp_ops::same_contents(ours, theirs).await.map_err(|e| format!("Could not compare {from} with {to}: {e}"))? {
+                            if let Some(m) = mode {
+                                apply_mode(dst, &to, m).await;
+                            }
+                            return Ok((size, to, None));
+                        }
+                    }
                 }
-                if old != new {
-                    let _warn = recovery::replace(dst, &to, &old, &new, "Copy").await?;
-                }
-                if let Some(m) = mode {
-                    apply_mode(dst, &to, m).await;
-                }
-                return Ok((new.len() as u64, to));
+                // Too big for the encrypted backups: the old version stays next to it.
+                let fs = files_of(dst).await.map_err(|e| describe(e, &to, dst, true))?;
+                let mut held = buffered.as_deref();
+                let new: &mut (dyn tokio::io::AsyncRead + Unpin + Send) = match held.as_mut() {
+                    Some(data) => data,
+                    None => &mut reader,
+                };
+                let old = fs.replace_keeping_old(&to, new, size, mode).await.map_err(|e| format!("Could not replace {to}: {e:#}"))?;
+                return Ok((size, to, Some(old)));
             }
-            Err(FileErr::NotFound) | Err(FileErr::TooBig(_)) => {}
             Err(e) => return Err(describe(e, &to, dst, true)),
         }
+        break;
     }
-
-    let mut writer: Box<dyn AsyncWrite + Unpin + Send> = match dst {
-        Host::Local => {
-            if let Some(dir) = std::path::Path::new(&to).parent().filter(|d| !d.as_os_str().is_empty()) {
-                tokio::fs::create_dir_all(dir).await.map_err(|e| describe(io_err(e), &to, dst, true))?;
-            }
-            Box::new(tokio::fs::File::create(&to).await.map_err(|e| describe(io_err(e), &to, dst, true))?)
-        }
-        Host::Ssh(ssh) => {
-            use russh_sftp::protocol::OpenFlags;
-            let s = sftp(ssh).await.map_err(|e| describe(e, &to, dst, true))?;
-            let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
-            let f = match s.open_with_flags(to.as_str(), flags).await {
-                Ok(f) => f,
-                Err(e) => match sftp_err(ssh, e) {
-                    FileErr::NotFound => {
-                        make_folders(ssh, &s, &to).await.map_err(|e| describe(e, &to, dst, true))?;
-                        s.open_with_flags(to.as_str(), flags).await.map_err(|e| describe(sftp_err(ssh, e), &to, dst, true))?
-                    }
-                    other => return Err(describe(other, &to, dst, true)),
-                },
-            };
-            Box::new(f)
-        }
+    // Something that keeps coming and going.
+    let Some(mut writer) = opened else {
+        return Err(format!("{to} could not be created: something else is there. Nothing was copied."));
     };
-    let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, &mut reader);
-    let n = tokio::io::copy_buf(&mut reader, &mut writer).await.map_err(|e| format!("The copy stopped after it began ({e}); {to} may be incomplete."))?;
+    let n = if let Some(data) = buffered {
+        writer.write_all(&data).await.map_err(|e| format!("The copy stopped after it began ({e}); {to} may be incomplete."))?;
+        data.len() as u64
+    } else {
+        let mut reader = tokio::io::BufReader::with_capacity(256 * 1024, &mut reader);
+        tokio::io::copy_buf(&mut reader, &mut writer).await.map_err(|e| format!("The copy stopped after it began ({e}); {to} may be incomplete."))?
+    };
     writer.shutdown().await.map_err(|e| format!("Could not finish writing {to}: {e}"))?;
     drop(writer);
     if n != size {
@@ -1180,7 +1363,7 @@ pub async fn copy(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, 
     if let Some(mode) = mode {
         apply_mode(dst, &to, mode).await;
     }
-    Ok((n, to))
+    Ok((n, to, None))
 }
 
 /// Makes the folders above `path` that are missing.
@@ -1197,7 +1380,12 @@ async fn make_folders(ssh: &SshHandle, s: &russh_sftp::client::SftpSession, path
         }
         dir.push_str(p);
         if !s.try_exists(dir.as_str()).await.unwrap_or(false) {
-            s.create_dir(dir.as_str()).await.map_err(|e| sftp_err(ssh, e))?;
+            if let Err(e) = s.create_dir(dir.as_str()).await {
+                // Another copy may have just made it.
+                if !s.metadata(dir.as_str()).await.is_ok_and(|m| m.is_dir()) {
+                    return Err(sftp_err(ssh, e));
+                }
+            }
         }
     }
     Ok(())
@@ -1266,6 +1454,12 @@ pub fn request_preview(call: ToolCall, host: Host, path: String, ctx: egui::Cont
     }
     crate::session::runtime().spawn(async move {
         let path = absolute(&host, &path).await;
+        if let Err(msg) = check_local_access(&host, &path) {
+            let diff = fragment_diff(&call);
+            store_preview(call.id, path, Arc::new(Preview { diff, note: Some(msg) }));
+            ctx.request_repaint();
+            return;
+        }
         let current = read_bytes(&host, &path).await;
         let p = match (call.name.as_str(), current) {
             ("edit_file", Ok(b)) => match String::from_utf8(b) {
@@ -1311,16 +1505,232 @@ mod tests {
         let rt = crate::session::runtime();
         // To a file path, in a folder that isn't there yet.
         let to = dir.join("out").join("deep").join("copy.bin");
-        let (n, at) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&to))).unwrap();
+        let (n, at, _) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&to))).unwrap();
         assert_eq!(n, data.len() as u64);
         assert_eq!(std::fs::read(&at).unwrap(), data);
         // To a folder: it keeps its name.
-        let (_, at) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&dir.join("out")))).unwrap();
+        let (_, at, _) = rt.block_on(copy(&Host::Local, &p(&src), &Host::Local, &p(&dir.join("out")))).unwrap();
         assert!(at.ends_with("build.bin"), "{at}");
         assert_eq!(std::fs::read(&at).unwrap(), data);
         // A folder or a missing file is refused with words the agent can act on.
         assert!(rt.block_on(copy(&Host::Local, &p(&dir.join("in")), &Host::Local, &p(&to))).unwrap_err().contains("folder"));
         assert!(rt.block_on(copy(&Host::Local, &p(&dir.join("nope")), &Host::Local, &p(&to))).unwrap_err().contains("does not exist"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new folder for one test.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("termai-copy-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn text(p: &Path) -> String {
+        p.to_string_lossy().into_owned()
+    }
+
+    /// `copy`, which must not hang.
+    fn copy_now(src: &Host, from: &str, dst: &Host, to: &str) -> Result<(u64, String, Option<String>), String> {
+        crate::session::runtime().block_on(async { tokio::time::timeout(std::time::Duration::from_secs(60), copy(src, from, dst, to)).await.expect("the copy hung") })
+    }
+
+    /// How many backups there are of files named `name`.
+    fn backups_of(name: &str) -> usize {
+        recovery::list().unwrap().0.iter().filter(|b| b.path.ends_with(name)).count()
+    }
+
+    fn big(byte: u8) -> Vec<u8> {
+        vec![byte; FILE_MAX_BYTES as usize + 1000]
+    }
+
+    #[test]
+    fn new_files_are_never_opened_over_existing_ones() {
+        let dir = scratch("excl");
+        let there = dir.join("there.txt");
+        std::fs::write(&there, "someone else's").unwrap();
+        let rt = crate::session::runtime();
+        assert!(matches!(rt.block_on(open_new(&Host::Local, &text(&there))).err(), Some(FileErr::Exists)));
+        assert_eq!(std::fs::read(&there).unwrap(), b"someone else's");
+        // And opening an existing one never makes it.
+        assert!(rt.block_on(crate::sftp_ops::Fs::Local.open_existing(&text(&dir.join("gone")), true)).is_err());
+        assert!(!dir.join("gone").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_racing_for_one_new_file_leave_one_whole_and_one_backed_up() {
+        let dir = scratch("race");
+        let rt = crate::session::runtime();
+        let name = format!("{}.bin", uuid::Uuid::new_v4());
+        let to = text(&dir.join("new").join(&name));
+        let files: Vec<_> = (0..6u8).map(|i| (text(&dir.join(format!("src{i}"))), vec![i; 300_000 + i as usize])).collect();
+        for (p, data) in &files {
+            std::fs::write(p, data).unwrap();
+        }
+        let jobs: Vec<_> = files
+            .iter()
+            .map(|(p, _)| {
+                let (p, to) = (p.clone(), to.clone());
+                rt.spawn(async move { copy(&Host::Local, &p, &Host::Local, &to).await })
+            })
+            .collect();
+        for j in jobs {
+            rt.block_on(j).unwrap().unwrap();
+        }
+        let got = std::fs::read(&to).unwrap();
+        assert!(files.iter().any(|(_, data)| *data == got), "the file is a mix");
+        // Whoever came later saw a whole file and kept a backup of it.
+        assert_eq!(backups_of(&name), files.len() - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_file_copies_dont_wait_for_the_hosts_write_lock() {
+        let dir = scratch("nolock");
+        std::fs::write(dir.join("a"), "data").unwrap();
+        let rt = crate::session::runtime();
+        let guard = rt.block_on(recovery::writes(&Host::Local).lock());
+        copy_now(&Host::Local, &text(&dir.join("a")), &Host::Local, &text(&dir.join("b"))).unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"data");
+        // Writers of one file wait for each other; other files don't.
+        rt.block_on(async {
+            let (b, c) = (text(&dir.join("b")), text(&dir.join("c")));
+            let held = writing(&Host::Local, &b).await;
+            let short = std::time::Duration::from_millis(100);
+            assert!(tokio::time::timeout(short, writing(&Host::Local, &b)).await.is_err());
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(30), writing(&Host::Local, &c)).await.is_ok());
+            drop(held);
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(30), writing(&Host::Local, &b)).await.is_ok());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_say_when_a_copy_is_still_writing_the_file() {
+        let dir = scratch("busy");
+        let f = text(&dir.join("f.txt"));
+        std::fs::write(&f, "old").unwrap();
+        let call = ToolCall { id: "busy".into(), name: "write_file".into(), args: serde_json::json!({"content": "new"}) };
+        crate::session::runtime().block_on(async {
+            let held = writing(&Host::Local, &f).await;
+            let (ok, msg, _) = run(&call, &Host::Local, &f).await;
+            assert!(!ok && msg.contains("still being written"), "{msg}");
+            assert!(write_text(&Host::Local, &f, "new").await.unwrap_err().contains("still being written"));
+            assert_eq!(std::fs::read(&f).unwrap(), b"old");
+            drop(held);
+            assert!(run(&call, &Host::Local, &f).await.0);
+        });
+        assert_eq!(std::fs::read(&f).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_copies_overwrite_but_never_empty_their_own_source() {
+        let dir = scratch("big");
+        let p = |n: &str| text(&dir.join(n));
+        std::fs::write(p("a"), big(1)).unwrap();
+        std::fs::hard_link(p("a"), p("same")).unwrap();
+        std::fs::write(p("other"), big(2)).unwrap();
+        std::fs::write(p("longer"), [big(2), big(3)].concat()).unwrap();
+        for to in ["a", "same", "other", "longer"] {
+            let before = std::fs::read(p(to)).unwrap();
+            let (.., old) = copy_now(&Host::Local, &p("a"), &Host::Local, &p(to)).unwrap();
+            assert!(std::fs::read(p(to)).unwrap() == big(1), "{to}");
+            // The version before is kept, unless nothing changed.
+            assert_eq!(old.is_some(), before != big(1), "{to}");
+            assert!(old.is_none_or(|o| std::fs::read(o).unwrap() == before), "{to}");
+        }
+        // Copying the kept version back works.
+        copy_now(&Host::Local, &p("other.termai-old"), &Host::Local, &p("other")).unwrap();
+        assert!(std::fs::read(p("other")).unwrap() == big(2) && std::fs::read(p("other.termai-old")).unwrap() == big(1));
+        // Also a small file over a big one.
+        std::fs::write(p("small"), "tiny").unwrap();
+        copy_now(&Host::Local, &p("small"), &Host::Local, &p("other")).unwrap();
+        assert!(std::fs::read(p("other")).unwrap() == b"tiny" && std::fs::read(p("other.termai-old")).unwrap() == big(2));
+        std::fs::create_dir(p("folder")).unwrap();
+        std::fs::create_dir(dir.join("folder").join("a")).unwrap();
+        assert!(copy_now(&Host::Local, &p("a"), &Host::Local, &p("folder")).unwrap_err().contains("is a folder"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_onto_pipes_and_devices_are_refused_without_blocking() {
+        let dir = scratch("fifo");
+        let p = |n: &str| text(&dir.join(n));
+        let c_path = std::ffi::CString::new(p("pipe")).unwrap();
+        // SAFETY: c_path is a valid null-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(p("pipe"), p("link")).unwrap();
+        std::os::unix::fs::symlink(p("nothing"), p("dangling")).unwrap();
+        std::fs::write(p("small"), "x").unwrap();
+        std::fs::write(p("big"), big(1)).unwrap();
+        for from in ["small", "big"] {
+            for to in [p("pipe"), p("link"), "/dev/null".into()] {
+                assert!(copy_now(&Host::Local, &p(from), &Host::Local, &to).unwrap_err().contains("not a regular file"), "{from} {to}");
+            }
+            // A link to a missing file: the file is made, the link stays.
+            copy_now(&Host::Local, &p(from), &Host::Local, &p("dangling")).unwrap();
+            assert!(std::fs::read(p("nothing")).unwrap() == std::fs::read(p(from)).unwrap());
+            assert!(std::fs::symlink_metadata(p("dangling")).unwrap().file_type().is_symlink());
+            std::fs::remove_file(p("nothing")).unwrap();
+        }
+        // But never into TermAI's own data.
+        let hidden = recovery::backups_dir().join("planted");
+        std::os::unix::fs::symlink(&hidden, p("sneaky")).unwrap();
+        assert!(copy_now(&Host::Local, &p("small"), &Host::Local, &p("sneaky")).unwrap_err().contains("blocked"));
+        assert!(!hidden.exists());
+        // Also when it takes the file's place after the check.
+        let rt = crate::session::runtime();
+        assert!(rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), crate::sftp_ops::Fs::Local.open_existing(&p("pipe"), true)).await.expect("hung") }).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copies_over_ssh_refuse_pipes_and_survive_a_creation_race() {
+        let dir = scratch("ssh");
+        let root = dir.join("srv");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pipe"), "").unwrap();
+        let name = format!("{}.txt", uuid::Uuid::new_v4());
+        let p = |n: &str| text(&dir.join(n));
+        std::fs::write(p("small"), "ours").unwrap();
+        std::fs::write(p("big"), big(1)).unwrap();
+
+        let mut srv = crate::sftp_ops::tests::server::Srv::new(root.clone());
+        srv.pipe = Some("/pipe".into());
+        srv.dangling = Some(("/link".into(), "made/target".into()));
+        srv.create_race = Some(b"theirs, first".to_vec());
+        let opened = srv.pipe_opened.clone();
+        let (session, ssh) = crate::ssh_test::connect_sftp(srv);
+        let remote = Host::Ssh(ssh);
+
+        // Another program makes the file between the look and the creation: it is backed up
+        // like any overwrite, not emptied.
+        copy_now(&Host::Local, &p("small"), &remote, &format!("/{name}")).unwrap();
+        assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"ours");
+        assert_eq!(backups_of(&name), 1);
+
+        for from in ["small", "big"] {
+            assert!(copy_now(&Host::Local, &p(from), &remote, "/pipe").unwrap_err().contains("not a regular file"));
+        }
+        assert!(!opened.load(std::sync::atomic::Ordering::Relaxed), "the pipe must not be opened");
+
+        // A link to a missing file: that file is made.
+        copy_now(&Host::Local, &p("small"), &remote, "/link").unwrap();
+        assert_eq!(std::fs::read(root.join("made/target")).unwrap(), b"ours");
+        assert!(!root.join("link").exists());
+
+        // New files in new folders, a big overwrite, and a big file onto itself.
+        copy_now(&Host::Local, &p("big"), &remote, "/new/deep/f").unwrap();
+        assert!(std::fs::read(root.join("new/deep/f")).unwrap() == big(1));
+        std::fs::write(p("big"), big(4)).unwrap();
+        assert_eq!(copy_now(&Host::Local, &p("big"), &remote, "/new/deep/f").unwrap().2.as_deref(), Some("/new/deep/f.termai-old"));
+        assert!(std::fs::read(root.join("new/deep/f.termai-old")).unwrap() == big(1));
+        copy_now(&remote, "/new/deep/f", &remote, "/new/deep/f").unwrap();
+        assert!(std::fs::read(root.join("new/deep/f")).unwrap() == big(4));
+        let _ = session.cmd.send(crate::session::SessionCmd::Close);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1433,7 +1843,7 @@ mod tests {
         std::fs::write(&src, b"new contents").unwrap();
         std::fs::write(&dst, b"old contents").unwrap();
         let rt = crate::session::runtime();
-        let (n, at) = rt
+        let (n, at, _) = rt
             .block_on(copy(&Host::Local, src.to_str().unwrap(), &Host::Local, dst.to_str().unwrap()))
             .unwrap();
         assert_eq!(n, 12);
@@ -1475,18 +1885,72 @@ mod tests {
         assert!(!is_protected_termai_path(ssh_cfg.to_str().unwrap(), &vault_path, &backups));
         assert!(!is_protected_termai_path(dotenv.to_str().unwrap(), &vault_path, &backups));
 
-        // End-to-end check on active recovery backups directory via read_file.
+        // End-to-end check on active recovery backups directory across ALL local file operations.
         let rt = crate::session::runtime();
         let active_bak = recovery::backups_dir().join(format!("guard-{}.bak", uuid::Uuid::new_v4()));
+        let active_new = recovery::backups_dir().join(format!("guard-new-{}.bak", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(active_bak.parent().unwrap()).unwrap();
         std::fs::write(&active_bak, b"secret").unwrap();
+
         let call = ToolCall { id: "g".into(), name: "read_file".into(), args: serde_json::json!({}) };
         let (ok, msg, _) = rt.block_on(run(&call, &Host::Local, active_bak.to_str().unwrap()));
         assert!(!ok && msg.contains("blocked"), "{msg}");
+
+        let edit = ToolCall { id: "g2".into(), name: "edit_file".into(), args: serde_json::json!({"old_text": "secret", "new_text": "pwn"}) };
+        let (ok, msg, _) = rt.block_on(run(&edit, &Host::Local, active_bak.to_str().unwrap()));
+        assert!(!ok && msg.contains("blocked"), "{msg}");
+        assert_eq!(std::fs::read(&active_bak).unwrap(), b"secret");
+
+        let write = ToolCall { id: "g3".into(), name: "write_file".into(), args: serde_json::json!({"content": "pwn"}) };
+        let (ok, msg, _) = rt.block_on(run(&write, &Host::Local, active_bak.to_str().unwrap()));
+        assert!(!ok && msg.contains("blocked"), "{msg}");
+        let (ok, msg, _) = rt.block_on(run(&write, &Host::Local, active_new.to_str().unwrap()));
+        assert!(!ok && msg.contains("blocked"), "{msg}");
+        assert!(!active_new.exists());
+
+        let err = rt.block_on(write_text(&Host::Local, active_bak.to_str().unwrap(), "pwn")).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let err = rt.block_on(write_text(&Host::Local, active_new.to_str().unwrap(), "pwn")).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+
+        // Copy must block both source and destination (direct file path and folder destination).
+        let err = rt.block_on(copy(&Host::Local, active_bak.to_str().unwrap(), &Host::Local, dotenv.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let err = rt.block_on(copy(&Host::Local, dotenv.to_str().unwrap(), &Host::Local, active_new.to_str().unwrap())).unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        let err = rt
+            .block_on(copy(&Host::Local, dotenv.to_str().unwrap(), &Host::Local, recovery::backups_dir().to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains("blocked"), "{err}");
+        assert!(!active_new.exists());
+
         let (ok, msg, _) = rt.block_on(run(&call, &Host::Local, dotenv.to_str().unwrap()));
         assert!(ok && msg.contains("PORT=3000"), "{msg}");
         let _ = std::fs::remove_file(&active_bak);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_new_file_does_not_block_on_write_lock() {
+        let dir = std::env::temp_dir().join(format!("termai-copy-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        std::fs::write(&src, b"stream me").unwrap();
+        let rt = crate::session::runtime();
+        rt.block_on(async {
+            let _held = recovery::writes(&Host::Local).lock().await;
+            let (n, at, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                copy(&Host::Local, src.to_str().unwrap(), &Host::Local, dst.to_str().unwrap()),
+            )
+            .await
+            .expect("new-file copy must not block on the per-host write lock")
+            .unwrap();
+            assert_eq!(n, 9);
+            assert_eq!(std::fs::read(&at).unwrap(), b"stream me");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

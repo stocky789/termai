@@ -3,14 +3,45 @@ use super::{describe, io_err, read_bytes, sftp_err, FileErr, Host, FILE_MAX_BYTE
 use crate::vault;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
-/// Orphaned `.pending` files older than this are pruned during cleanup.
-const PENDING_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Orphaned `.pending` files older than this are reconciled: valid backups are
+/// promoted to `.bak` (never age-deleted) and corrupt/unparseable ones are pruned.
+const PENDING_ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
+
+fn in_flight() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard(PathBuf);
+
+impl InFlightGuard {
+    fn new(path: PathBuf) -> Self {
+        if let Ok(mut g) = in_flight().lock() {
+            g.insert(path.clone());
+        }
+        Self(path)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = in_flight().lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+fn is_in_flight(path: &Path) -> bool {
+    in_flight().lock().is_ok_and(|g| g.contains(path))
+}
 
 /// Serialize the read/check/write sequence without blocking unrelated servers.
 pub(super) fn writes(host: &Host) -> &'static tokio::sync::Mutex<()> {
@@ -36,7 +67,7 @@ pub struct Backup {
     file: PathBuf,
 }
 
-pub(super) fn backups_dir() -> PathBuf {
+pub(crate) fn backups_dir() -> PathBuf {
     directory()
 }
 
@@ -193,21 +224,59 @@ fn interrupted(mut backup: Backup, old: &[u8], new: &[u8], observed: Option<&[u8
     let _ = finish(backup.file, None);
 }
 
-/// Removes orphaned `.pending` files older than `max_age` so crash leftovers
-/// do not accumulate indefinitely.
-fn prune_stale_pending(dir: &Path, max_age: Duration) {
+fn is_valid_backup_file(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut r = BufReader::new(file);
+    let mut line = String::new();
+    if r.by_ref().take(65536).read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(plain_header) = vault::open_for("agent-backup", line.trim()) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<Backup>(&plain_header) else {
+        return false;
+    };
+    let mut body = String::new();
+    if r.by_ref().take(FILE_MAX_BYTES * 2 + 256).read_line(&mut body).is_err() {
+        return false;
+    }
+    if body.ends_with('\n') {
+        body.pop();
+    }
+    hash(body.as_bytes()) == header.body_hash
+}
+
+/// Reconciles orphaned `.pending` files older than `min_age` that are not currently
+/// in flight: valid backups are promoted to `.bak` (keeping any partial-write
+/// trailer so crash-recovery backups are never silently age-deleted, while obeying
+/// normal `LIMIT` retention), and corrupt/unparseable leftovers are removed.
+fn reconcile_orphaned_pending(dir: &Path, min_age: Duration) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|x| x == "pending") {
+            if is_in_flight(&path) {
+                continue;
+            }
             let expired = entry
                 .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age > max_age);
-            if expired {
+                .is_some_and(|age| age > min_age);
+            if !expired {
+                continue;
+            }
+            if is_valid_backup_file(&path) {
+                let dest = path.with_extension("bak");
+                if !dest.exists() {
+                    let _ = fs::rename(&path, dest);
+                }
+            } else {
                 let _ = fs::remove_file(path);
             }
         }
@@ -223,12 +292,12 @@ fn finish(file: PathBuf, completed_len: Option<u64>) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let dest = directory().join(format!("{:024}-{}.bak", now.as_nanos(), uuid::Uuid::new_v4()));
     fs::rename(file, dest).map_err(|e| e.to_string())?;
+    reconcile_orphaned_pending(&directory(), PENDING_ORPHAN_AGE);
     if let Ok(paths) = files(false) {
         for p in paths.into_iter().skip(LIMIT) {
             let _ = fs::remove_file(p);
         }
     }
-    prune_stale_pending(&directory(), PENDING_MAX_AGE);
     Ok(())
 }
 
@@ -329,7 +398,9 @@ pub(super) async fn replace(host: &Host, path: &str, old: &[u8], new: &[u8], act
             .await
             .map_err(|e| e.to_string())?,
     };
+    super::check_local_access(host, &path)?;
     let (backup, len) = save(host, &path, old, new, action).map_err(|e| format!("Backup failed. Write cancelled. {e}"))?;
+    let _in_flight = InFlightGuard::new(backup.file.clone());
     let mut started = false;
     if let Err(e) = overwrite(host, &path, old, new, &mut started).await {
         if started {
@@ -479,24 +550,55 @@ mod tests {
     }
 
     #[test]
-    fn prunes_only_stale_pending_files() {
-        let dir = std::env::temp_dir().join(format!("termai-prune-{}", uuid::Uuid::new_v4()));
+    fn reconciles_orphaned_pending_files_safely() {
+        let dir = std::env::temp_dir().join(format!("termai-reconcile-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let stale = dir.join("old.pending");
-        let fresh = dir.join("fresh.pending");
-        let bak = dir.join("old.bak");
-        fs::write(&stale, b"a").unwrap();
-        fs::write(&fresh, b"b").unwrap();
-        fs::write(&bak, b"c").unwrap();
+        let old_data = b"important original";
+        let new_data = b"partial replacement";
+        let body = vault::seal_for("agent-backup", &data_encoding::BASE64.encode(old_data)).unwrap();
+        let make_pending = |name: &str| {
+            let file = dir.join(name);
+            let header = Backup {
+                account: "Local".into(),
+                fingerprint: None,
+                path: "/tmp/example".into(),
+                action: "Overwrite".into(),
+                at: 1,
+                expected: hash(new_data),
+                body_hash: hash(body.as_bytes()),
+                file: file.clone(),
+            };
+            write_record(&header, &body, Some(new_data)).unwrap();
+            (file, header)
+        };
+
+        let (orphan_valid, mut orphan_header) = make_pending("0001-orphan.pending");
+        let (inflight_valid, _) = make_pending("0002-inflight.pending");
+        let orphan_corrupt = dir.join("0003-corrupt.pending");
+        let fresh_corrupt = dir.join("0004-fresh.pending");
+        let bak = dir.join("0005-old.bak");
+        fs::write(&orphan_corrupt, b"not a valid backup").unwrap();
+        fs::write(&fresh_corrupt, b"partial write in progress").unwrap();
+        fs::write(&bak, b"existing bak").unwrap();
+
         let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
-        fs::File::options().write(true).open(&stale).unwrap().set_modified(old_time).unwrap();
-        fs::File::options().write(true).open(&bak).unwrap().set_modified(old_time).unwrap();
+        for p in [&orphan_valid, &inflight_valid, &orphan_corrupt, &bak] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        }
+        let _in_flight = InFlightGuard::new(inflight_valid.clone());
 
-        prune_stale_pending(&dir, PENDING_MAX_AGE);
+        reconcile_orphaned_pending(&dir, PENDING_ORPHAN_AGE);
 
-        assert!(!stale.exists(), "stale .pending file must be pruned");
-        assert!(fresh.exists(), "fresh .pending file must be kept");
-        assert!(bak.exists(), ".bak files must never be pruned by pending cleanup");
+        let promoted = orphan_valid.with_extension("bak");
+        assert!(!orphan_valid.exists(), "valid orphaned .pending should be renamed to .bak");
+        assert!(promoted.exists(), "valid orphaned .pending must be promoted to .bak, not deleted");
+        orphan_header.file = promoted;
+        assert_eq!(orphan_header.original(b"partial").unwrap(), old_data, "promoted backup must retain partial-write recovery");
+        assert!(inflight_valid.exists() && !inflight_valid.with_extension("bak").exists(), "in-flight .pending must not be touched");
+        assert!(!orphan_corrupt.exists(), "corrupt aged .pending must be cleaned up");
+        assert!(fresh_corrupt.exists(), "fresh .pending must not be touched");
+        assert!(bak.exists(), ".bak files must never be removed by pending reconciliation");
+        drop(_in_flight);
         let _ = fs::remove_dir_all(&dir);
     }
 }

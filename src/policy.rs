@@ -67,6 +67,23 @@ fn unix_owner_and_mode_trusted(uid: u32, mode: u32) -> bool {
     uid == 0 && (mode & 0o022) == 0
 }
 
+/// Returns why a Unix policy file should be rejected, or `None` when it meets trust checks.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn unix_policy_rejection_reason(is_file: bool, uid: u32, mode: u32, len: u64) -> Option<String> {
+    if !is_file {
+        Some("not a regular file".into())
+    } else if !unix_owner_and_mode_trusted(uid, mode) {
+        Some(format!(
+            "must be owned by root and not group/world writable (uid={uid}, mode={:04o})",
+            mode & 0o7777
+        ))
+    } else if len > 64 * 1024 {
+        Some("exceeds 64 KiB size limit".into())
+    } else {
+        None
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_unix_policy_json(path: &std::path::Path) -> Option<Policy> {
     use std::io::Read;
@@ -75,21 +92,51 @@ fn read_unix_policy_json(path: &std::path::Path) -> Option<Policy> {
     if let Some(parent) = path.parent() {
         let pm = std::fs::symlink_metadata(parent).ok()?;
         if !pm.is_dir() || !unix_owner_and_mode_trusted(pm.uid(), pm.mode()) {
+            if std::fs::symlink_metadata(path).is_ok() {
+                eprintln!(
+                    "termai: ignoring policy file {}: parent directory {} must be owned by root and not group/world writable (uid={}, mode={:04o})",
+                    path.display(),
+                    parent.display(),
+                    pm.uid(),
+                    pm.mode() & 0o7777
+                );
+            }
             return None;
         }
     }
-    let mut f = std::fs::OpenOptions::new()
+    let f = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .ok()?;
-    let m = f.metadata().ok()?;
-    if !m.is_file() || !unix_owner_and_mode_trusted(m.uid(), m.mode()) || m.len() > 64 * 1024 {
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("termai: ignoring policy file {}: {e}", path.display());
+            return None;
+        }
+    };
+    let m = match f.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("termai: ignoring policy file {}: {e}", path.display());
+            return None;
+        }
+    };
+    if let Some(reason) = unix_policy_rejection_reason(m.is_file(), m.uid(), m.mode(), m.len()) {
+        eprintln!("termai: ignoring policy file {}: {reason}", path.display());
         return None;
     }
     let mut raw = String::new();
-    f.take(64 * 1024).read_to_string(&mut raw).ok()?;
-    Policy::from_json(&raw)
+    if let Err(e) = f.take(64 * 1024).read_to_string(&mut raw) {
+        eprintln!("termai: ignoring policy file {}: {e}", path.display());
+        return None;
+    }
+    let pol = Policy::from_json(&raw);
+    if pol.is_none() {
+        eprintln!("termai: ignoring policy file {}: invalid JSON", path.display());
+    }
+    pol
 }
 
 #[cfg(target_os = "macos")]
@@ -99,25 +146,59 @@ fn read_macos_policy_plist(path: &std::path::Path) -> Option<Policy> {
     if let Some(parent) = path.parent() {
         let pm = std::fs::symlink_metadata(parent).ok()?;
         if !pm.is_dir() || !unix_owner_and_mode_trusted(pm.uid(), pm.mode()) {
+            if std::fs::symlink_metadata(path).is_ok() {
+                eprintln!(
+                    "termai: ignoring policy file {}: parent directory {} must be owned by root and not group/world writable (uid={}, mode={:04o})",
+                    path.display(),
+                    parent.display(),
+                    pm.uid(),
+                    pm.mode() & 0o7777
+                );
+            }
             return None;
         }
     }
-    let m = std::fs::symlink_metadata(path).ok()?;
-    if !m.is_file() || !unix_owner_and_mode_trusted(m.uid(), m.mode()) || m.len() > 64 * 1024 {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("termai: ignoring policy file {}: {e}", path.display());
+            return None;
+        }
+    };
+    if let Some(reason) = unix_policy_rejection_reason(m.is_file(), m.uid(), m.mode(), m.len()) {
+        eprintln!("termai: ignoring policy file {}: {reason}", path.display());
         return None;
     }
-    let out = std::process::Command::new("/usr/bin/plutil")
+    let out = match std::process::Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-"])
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("termai: ignoring policy file {}: couldn't run plutil ({e})", path.display());
+            return None;
+        }
+    };
     if !out.status.success() {
+        eprintln!("termai: ignoring policy file {}: plutil failed ({})", path.display(), out.status);
         return None;
     }
-    let raw = String::from_utf8(out.stdout).ok()?;
-    Policy::from_json(&raw)
+    let raw = match String::from_utf8(out.stdout) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("termai: ignoring policy file {}: non-UTF-8 plist output ({e})", path.display());
+            return None;
+        }
+    };
+    let pol = Policy::from_json(&raw);
+    if pol.is_none() {
+        eprintln!("termai: ignoring policy file {}: invalid policy plist", path.display());
+    }
+    pol
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -240,7 +321,7 @@ impl Policy {
 
 #[cfg(test)]
 mod tests {
-    use super::{unix_owner_and_mode_trusted, Policy};
+    use super::{unix_owner_and_mode_trusted, unix_policy_rejection_reason, Policy};
 
     #[test]
     fn values_are_cleaned_and_applied() {
@@ -304,5 +385,11 @@ mod tests {
         assert!(!unix_owner_and_mode_trusted(0, 0o100664));
         assert!(!unix_owner_and_mode_trusted(0, 0o100646));
         assert!(!unix_owner_and_mode_trusted(0, 0o040777));
+
+        assert_eq!(unix_policy_rejection_reason(true, 0, 0o100644, 128), None);
+        assert!(unix_policy_rejection_reason(false, 0, 0o100644, 128).unwrap().contains("not a regular file"));
+        assert!(unix_policy_rejection_reason(true, 1000, 0o100644, 128).unwrap().contains("uid=1000"));
+        assert!(unix_policy_rejection_reason(true, 0, 0o100664, 128).unwrap().contains("mode=0664"));
+        assert!(unix_policy_rejection_reason(true, 0, 0o100644, 64 * 1024 + 1).unwrap().contains("64 KiB"));
     }
 }

@@ -61,7 +61,7 @@ pub enum SftpEvent {
     Opened { side: usize, path: String, stamp: Option<FileStamp>, result: Result<Vec<u8>, String> },
     Reloaded(u64, Option<FileStamp>, Result<Vec<u8>, String>),
     Saved(u64, Result<Option<FileStamp>, String>),
-    SaveConflict { id: u64, current: FileStamp, bytes: Vec<u8> },
+    SaveConflict { id: u64, current: FileStamp },
     Measured(u64, Result<(u64, u64, u64), String>),
 }
 
@@ -219,7 +219,6 @@ struct PathPrompt {
 /// Non-blocking notice shown when a file changed externally before Save.
 struct ExternalConflict {
     current: FileStamp,
-    pending_bytes: Vec<u8>,
 }
 
 /// An open editor tab.
@@ -395,7 +394,6 @@ impl SftpView {
     }
 
     /// True when any open editor tab has unsaved changes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_dirty_tabs(&self) -> bool {
         self.tabs.iter().any(|t| t.ed.dirty())
     }
@@ -709,8 +707,18 @@ impl SftpView {
         let n = new.clone();
         let remote = fs.is_remote();
         self.run(ctx, format!("Renaming {old}…"), [side == LOCAL, side == REMOTE], Some((side, new)), async move {
-            if fs.lstat(&to).await?.is_some() && !rename_collision_ignored(remote, cfg!(windows), &old, &n) {
-                anyhow::bail!("{n} already exists");
+            if fs.lstat(&to).await?.is_some() {
+                let same = if remote {
+                    false
+                } else {
+                    let (f, t, o, nn) = (from.clone(), to.clone(), old.clone(), n.clone());
+                    tokio::task::spawn_blocking(move || rename_collision_ignored(false, &f, &t, &o, &nn))
+                        .await
+                        .unwrap_or(false)
+                };
+                if !same {
+                    anyhow::bail!("{n} already exists");
+                }
             }
             fs.rename(&from, &to).await?;
             Ok(format!("Renamed {old} to {n}"))
@@ -945,11 +953,11 @@ impl SftpView {
                         }
                     }
                 }
-                SftpEvent::SaveConflict { id, current, bytes } => {
+                SftpEvent::SaveConflict { id, current } => {
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { continue };
                     t.close_after_save = false;
                     t.ed.cancel_saving();
-                    t.conflict = Some(ExternalConflict { current, pending_bytes: bytes });
+                    t.conflict = Some(ExternalConflict { current });
                     let name = t.ed.name().to_string();
                     self.fail(format!("{name} changed on disk since it was opened"));
                 }
@@ -977,11 +985,12 @@ impl SftpView {
         let expected_stamp = if force { None } else { t.stamp };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         runtime().spawn(async move {
+            // Best-effort optimistic concurrency check (SFTP has no conditional write).
             if let Some(exp) = expected_stamp {
                 if let Ok(cur_entry) = fs.stat(&path).await {
                     let cur = FileStamp::from_entry(&cur_entry);
                     if cur != exp {
-                        let _ = tx.send(SftpEvent::SaveConflict { id, current: cur, bytes });
+                        let _ = tx.send(SftpEvent::SaveConflict { id, current: cur });
                         ctx.request_repaint();
                         return;
                     }
@@ -994,6 +1003,15 @@ impl SftpView {
             let _ = tx.send(SftpEvent::Saved(id, r));
             ctx.request_repaint();
         });
+    }
+
+    /// Clears the external-conflict banner and starts a force-save only if the tab
+    /// is still dirty (`request_save()` returns `Some`), keeping `ed.saving` and
+    /// `ed.base` in sync.
+    fn resolve_conflict_overwrite(&mut self, tid: u64) -> Option<Vec<u8>> {
+        let t = self.tabs.iter_mut().find(|t| t.id == tid)?;
+        t.conflict = None;
+        t.ed.request_save()
     }
 
     fn reload_tab(&mut self, id: u64, ctx: &egui::Context) {
@@ -1365,19 +1383,50 @@ fn valid_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Only Windows local panes treat a case-only rename (`foo` -> `Foo`) as targeting
-/// the same file; remote Linux SFTP servers are case-sensitive.
-fn rename_collision_ignored(remote: bool, is_windows_local: bool, old: &str, new: &str) -> bool {
-    !remote && is_windows_local && new.eq_ignore_ascii_case(old)
+/// True when `to` refers to the same local file as `from` on a case-insensitive
+/// filesystem (Windows, or case-insensitive macOS/Unix volumes), so a case-only
+/// rename (`foo` -> `Foo`) is not rejected as a collision. Remote SFTP panes always
+/// return `false` because servers may be case-sensitive and SFTP v3 has no inodes.
+fn rename_collision_ignored(remote: bool, from: &str, to: &str, old: &str, new: &str) -> bool {
+    if remote || old.to_lowercase() != new.to_lowercase() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (from, to);
+        true
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (from, to);
+        false
+    }
 }
 
-/// Detects a Windows remote path (`C:\...`, `C:/...`, `/C:/...`, `\\server\share`,
-/// or backslash paths) and quotes `cd` cleanly for the target shell.
+/// Detects a Windows remote path (`C:\...`, `C:/...`, `/C:/...`, or `\\server\share`)
+/// and quotes `cd` cleanly for the target shell without mangling POSIX paths whose
+/// filenames happen to contain backslashes.
 fn cd_command(dir: &str) -> String {
     let b = dir.as_bytes();
-    let slash_drive = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':';
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    if slash_drive || drive || dir.contains('\\') {
+    let slash_drive = b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && b.get(3).is_none_or(|&c| c == b'/' || c == b'\\');
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2).is_none_or(|&c| c == b'/' || c == b'\\');
+    let unc = dir.starts_with(r"\\");
+    if slash_drive || drive || unc {
         let trimmed = if slash_drive { &dir[1..] } else { dir };
         let win = trimmed.replace('/', "\\");
         format!("cd {}", crate::complete::quote(&win, crate::cmdspec::Shell::Cmd))
@@ -2154,13 +2203,13 @@ impl App {
         let mut panes_rects = [Rect::NOTHING; 2];
         if let Some(tid) = f.tab {
             let mut banner_act = 0u8; // 1 = reload, 2 = overwrite, 3 = dismiss
-            if let Some(conflict_info) = f.tabs.iter().find(|t| t.id == tid).and_then(|t| {
+            if let Some((conflict_info, is_dirty)) = f.tabs.iter().find(|t| t.id == tid).and_then(|t| {
                 t.conflict.as_ref().map(|c| {
                     let detail = match c.current.modified {
                         Some(m) => format!("Modified {}, {}", when(m), human_size(c.current.size)),
                         None => human_size(c.current.size),
                     };
-                    format!("This file changed on disk since you opened it ({detail}).")
+                    (format!("This file changed on disk since you opened it ({detail})."), t.ed.dirty())
                 })
             }) {
                 egui::Panel::top("sftp_editor_conflict")
@@ -2179,7 +2228,14 @@ impl App {
                                 if btn(Kind::Danger, "Overwrite anyway").small().ui(ui).clicked() {
                                     banner_act = 2;
                                 }
-                                if btn(Kind::Secondary, "Reload from disk").icon(Icon::Refresh).small().ui(ui).clicked() {
+                                let reload = btn(Kind::Secondary, "Reload from disk").icon(Icon::Refresh).small().ui(ui);
+                                if is_dirty {
+                                    style::dropdown_menu(&reload, |ui| {
+                                        if style::menu_item(ui, Some(Icon::Refresh), "Discard changes and reload", "", true).clicked() {
+                                            banner_act = 1;
+                                        }
+                                    });
+                                } else if reload.clicked() {
                                     banner_act = 1;
                                 }
                             });
@@ -2194,11 +2250,8 @@ impl App {
                     editor_act = Some((tid, EditorAct::Reload));
                 }
                 2 => {
-                    if let Some(t) = f.tabs.iter_mut().find(|t| t.id == tid) {
-                        let pending = t.conflict.take().map(|c| c.pending_bytes);
-                        if let Some(bytes) = t.ed.request_save().or(pending) {
-                            force_save = Some((tid, bytes));
-                        }
+                    if let Some(bytes) = f.resolve_conflict_overwrite(tid) {
+                        force_save = Some((tid, bytes));
                     }
                 }
                 3 => {
@@ -2934,22 +2987,86 @@ mod tests {
 
     #[test]
     fn case_sensitive_remote_rename_and_cd_quoting() {
-        // Remote Linux SFTP must NEVER treat `foo` -> `Foo` as a non-collision.
-        assert!(!rename_collision_ignored(true, true, "foo", "Foo"));
-        assert!(!rename_collision_ignored(true, false, "foo", "Foo"));
-        // Windows local pane allows case-only self-rename; Unix local pane does not.
-        assert!(rename_collision_ignored(false, true, "foo", "Foo"));
-        assert!(!rename_collision_ignored(false, false, "foo", "Foo"));
-        assert!(!rename_collision_ignored(false, true, "foo", "bar"));
+        let dir = std::env::temp_dir().join(format!("termai-sftp-ren-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("foo");
+        let f2 = dir.join("bar");
+        std::fs::write(&f1, "a").unwrap();
+        std::fs::write(&f2, "b").unwrap();
+        let (s1, s2) = (f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned());
 
-        // POSIX paths
+        // Remote Linux SFTP must NEVER treat `foo` -> `Foo` as a non-collision.
+        assert!(!rename_collision_ignored(true, &s1, &s1, "foo", "Foo"));
+        // Distinct names are never ignored.
+        assert!(!rename_collision_ignored(false, &s1, &s2, "foo", "bar"));
+        // Local same-inode case-only rename (`foo` -> `Foo`) is allowed on Windows and
+        // case-insensitive Unix filesystems (e.g. macOS APFS).
+        assert!(rename_collision_ignored(false, &s1, &s1, "foo", "Foo"));
+        // On Unix, two distinct inodes are never treated as the same file even if names differ only by case.
+        #[cfg(unix)]
+        assert!(!rename_collision_ignored(false, &s1, &s2, "foo", "Foo"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // POSIX paths (including Linux filenames containing backslashes or colons)
         assert_eq!(cd_command("/var/log"), "cd /var/log");
         assert_eq!(cd_command("/var/log/my app"), "cd '/var/log/my app'");
+        assert_eq!(cd_command(r"/srv/a\b"), r"cd '/srv/a\b'");
+        assert_eq!(cd_command(r"/home/me/foo\bar baz"), r"cd '/home/me/foo\bar baz'");
+        assert_eq!(cd_command("/a:b"), "cd /a:b");
         // Windows remote paths (OpenSSH SFTP `/C:/...`, `C:\...`, UNC)
         assert_eq!(cd_command(r"C:\Users\Matt"), r"cd C:\Users\Matt");
         assert_eq!(cd_command(r"C:\Program Files\App"), r#"cd "C:\Program Files\App""#);
         assert_eq!(cd_command("/C:/Program Files/App"), r#"cd "C:\Program Files\App""#);
         assert_eq!(cd_command(r"\\server\my share"), r#"cd "\\server\my share""#);
+    }
+
+    #[test]
+    fn save_conflict_overwrite_and_reload_flow() {
+        let mut v = SftpView::demo(1, "web-01".into(), true, false);
+        let ctx = egui::Context::default();
+        let tid = v.tab.unwrap();
+        let tab_idx = v.tabs.iter().position(|t| t.id == tid).unwrap();
+        assert!(v.tabs[tab_idx].ed.dirty());
+
+        // 1. Arm a save, then deliver a SaveConflict from the background worker.
+        let bytes1 = v.tabs[tab_idx].ed.request_save().unwrap();
+        assert!(!bytes1.is_empty());
+        let external = FileStamp { modified: Some(2_000_000_000), size: 999 };
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        assert!(v.tabs[tab_idx].ed.dirty());
+
+        // 2. "Overwrite anyway" while dirty clears conflict, re-arms saving, and returns current bytes.
+        let force_bytes = v.resolve_conflict_overwrite(tid).expect("dirty tab must produce bytes to force-save");
+        assert!(v.tabs[tab_idx].conflict.is_none());
+        let saved_stamp = FileStamp { modified: Some(2_000_000_005), size: force_bytes.len() as u64 };
+        let _ = v.tx.send(SftpEvent::Saved(tid, Ok(Some(saved_stamp))));
+        v.poll(&ctx);
+        assert!(!v.tabs[tab_idx].ed.dirty(), "Saved must update editor baseline");
+        assert_eq!(v.tabs[tab_idx].stamp, Some(saved_stamp));
+
+        // 3. "Overwrite anyway" after the tab became clean must NOT write stale bytes.
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        assert!(v.resolve_conflict_overwrite(tid).is_none(), "clean tab must not write stale bytes");
+        assert!(v.tabs[tab_idx].conflict.is_none());
+
+        // 4. Reload after a conflict on a dirty tab updates baseline, clears conflict,
+        // and preserves the pre-reload edits on the undo stack for Ctrl+Z recovery.
+        v.tabs[tab_idx].ed.set_text("my unsaved edits");
+        assert!(v.tabs[tab_idx].ed.dirty());
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        let _ = v.tx.send(SftpEvent::Reloaded(tid, Some(external), Ok(b"fresh from disk".to_vec())));
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_none());
+        assert_eq!(v.tabs[tab_idx].stamp, Some(external));
+        assert!(!v.tabs[tab_idx].ed.dirty());
+        assert!(v.tabs[tab_idx].ed.undo(), "undo after dirty reload must recover unsaved edits");
+        assert!(v.tabs[tab_idx].ed.dirty());
     }
 
     #[test]

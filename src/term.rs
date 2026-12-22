@@ -794,14 +794,28 @@ pub struct Terminal {
     shift_selecting: bool,
     /// Active IME preedit text while composing CJK / dead-key characters.
     ime_preedit: String,
-    /// Terminal output / scrollback search state (Ctrl+F).
+    /// Terminal output / scrollback search state (Ctrl+Shift+F / Cmd+F).
     pub search_open: bool,
     pub search_query: String,
-    /// Matches as `(abs_row, start_col, end_col_exclusive)` in ascending row order.
+    /// Logical matches as `(start_abs, start_col, end_col_on_start_row)` in ascending order.
     pub search_matches: Vec<(i64, u16, u16)>,
+    /// All per-row highlight spans `(abs_row, col_start, col_end, match_idx)` sorted by `(abs_row, col_start)`.
+    pub(crate) search_spans: Vec<(i64, u16, u16, usize)>,
     pub search_current: usize,
+    /// Anchored `(start_abs, start_col)` of the current match so it survives rescans and eviction.
+    search_anchor: Option<(i64, u16)>,
     search_focus: bool,
     search_dirty: bool,
+    /// Last `now` (seconds) when `update_search` ran, for throttling rescans while streaming.
+    search_last_scan: f64,
+    /// Cached scan metadata so streaming output can incrementally scan only new / live rows.
+    search_scanned_query: String,
+    search_scanned_alt: bool,
+    search_scanned_cols: u16,
+    search_scanned_clears: u32,
+    search_scanned_rewrapped: u32,
+    /// Exclusive upper bound of immutable scrollback already scanned, or `None` for a full scan.
+    search_scanned_until: Option<i64>,
     /// Cached `blockfmt::Table` layout per `block_id -> (cols, budget, lines)`.
     table_cache: std::sync::Mutex<std::collections::HashMap<u64, (u16, usize, std::sync::Arc<Vec<crate::blockfmt::TLine>>)>>,
     /// Shell integration: OSC 133 markers have been seen in this session.
@@ -864,6 +878,12 @@ const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 3;
 /// Seconds a new width must hold before the history is rewrapped to it.
 const RESIZE_SETTLE: f64 = 0.12;
+/// Maximum number of (newest) search matches kept per terminal.
+const SEARCH_MAX_MATCHES: usize = 10_000;
+/// Minimum seconds between search rescans while output is streaming with an unchanged query.
+const SEARCH_RESCAN_INTERVAL: f64 = 0.15;
+/// Rows scanned per bottom-up chunk during search.
+const SEARCH_CHUNK_ROWS: i64 = 512;
 
 /// One rewrap of the history to a new width (`Terminal::rewrap`): where each old
 /// row's text went.
@@ -1000,9 +1020,18 @@ impl Terminal {
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
+            search_spans: Vec::new(),
             search_current: 0,
+            search_anchor: None,
             search_focus: false,
             search_dirty: false,
+            search_last_scan: -1.0,
+            search_scanned_query: String::new(),
+            search_scanned_alt: false,
+            search_scanned_cols: 0,
+            search_scanned_clears: 0,
+            search_scanned_rewrapped: 0,
+            search_scanned_until: None,
             table_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             integration: false,
             last_mark_at: 0.0,
@@ -1046,10 +1075,11 @@ impl Terminal {
                 self.search_query = trimmed.to_string();
             }
         }
+        self.search_anchor = None;
+        self.search_scanned_until = None;
         self.search_dirty = true;
         self.update_search();
         if !self.search_matches.is_empty() {
-            self.search_current = self.search_matches.len() - 1;
             self.scroll_to_match(self.search_current);
         }
     }
@@ -1059,8 +1089,11 @@ impl Terminal {
         self.search_open = false;
         self.search_focus = false;
         self.search_matches.clear();
+        self.search_spans.clear();
         self.search_current = 0;
+        self.search_anchor = None;
         self.search_dirty = false;
+        self.search_scanned_until = None;
     }
 
     /// Jumps to the next (newer) search match, wrapping around.
@@ -1072,6 +1105,8 @@ impl Terminal {
             return;
         }
         self.search_current = (self.search_current + 1) % self.search_matches.len();
+        let m = self.search_matches[self.search_current];
+        self.search_anchor = Some((m.0, m.1));
         self.scroll_to_match(self.search_current);
     }
 
@@ -1085,65 +1120,206 @@ impl Terminal {
         }
         let n = self.search_matches.len();
         self.search_current = (self.search_current + n - 1) % n;
+        let m = self.search_matches[self.search_current];
+        self.search_anchor = Some((m.0, m.1));
         self.scroll_to_match(self.search_current);
     }
 
     /// Recomputes `search_matches` across scrollback and live rows (case-insensitive).
     pub fn update_search(&mut self) {
+        self.update_search_at(self.last_output);
+    }
+
+    /// Recomputes `search_matches` at timestamp `now`, incrementally scanning only
+    /// newly scrolled / live rows when possible, joining soft-wrapped runs, stripping
+    /// hidden shell-integration markers, and retaining the newest `SEARCH_MAX_MATCHES`.
+    fn update_search_at(&mut self, now: f64) {
         self.search_dirty = false;
-        self.search_matches.clear();
+        self.search_last_scan = now;
         if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_spans.clear();
             self.search_current = 0;
+            self.search_anchor = None;
+            self.search_scanned_query.clear();
+            self.search_scanned_until = None;
             return;
         }
-        const MAX_MATCHES: usize = 10_000;
         let needle = self.search_query.to_lowercase();
-        let needle_w = crate::blockfmt::display_width(&needle).max(1);
+        let alt = self.parser.screen().alternate_screen();
         let cols = self.cols;
-        let rows_with_abs: Vec<(i64, String)> = if self.parser.screen().alternate_screen() {
+        let query_same = self.search_scanned_query == needle && self.search_scanned_alt == alt;
+        let prev_anchor = if query_same {
+            self.search_matches
+                .get(self.search_current)
+                .map(|&(a, c, _)| (a, c))
+                .or(self.search_anchor)
+        } else {
+            None
+        };
+
+        if alt {
             let top = self.base_abs();
-            self.parser
-                .screen()
+            let screen = self.parser.screen();
+            let rows: Vec<(i64, String, bool)> = screen
                 .rows(0, cols)
                 .enumerate()
-                .map(|(r, line)| (top + r as i64, line))
-                .collect()
+                .map(|(r, line)| (top + r as i64, line, screen.row_wrapped(r as u16)))
+                .collect();
+            let mut collected: Vec<Vec<(i64, u16, u16)>> = Vec::new();
+            collect_runs_newest_first(&rows, &needle, cols, SEARCH_MAX_MATCHES, &mut collected);
+            collected.reverse();
+            self.search_matches.clear();
+            self.search_spans.clear();
+            push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
+            self.search_scanned_query = needle;
+            self.search_scanned_alt = true;
+            self.search_scanned_cols = cols;
+            self.search_scanned_clears = self.clears;
+            self.search_scanned_rewrapped = self.rewrapped;
+            self.search_scanned_until = None;
         } else {
             let ev = self.parser.callbacks().evicted;
+            let base = self.base_abs();
             let end = self.end_abs();
-            self.abs_rows(ev, end)
-                .into_iter()
-                .enumerate()
-                .map(|(i, (line, _))| (ev + i as i64, line))
-                .collect()
-        };
-        for (abs, line) in rows_with_abs {
-            if self.search_matches.len() >= MAX_MATCHES {
-                break;
+            // Stable boundary: start of the wrapped run containing `base` (rows at or
+            // below `base` are on the live screen and can be rewritten in place).
+            let mut stable_end = base.max(ev);
+            let mut walked = 0usize;
+            while stable_end > ev && walked < 64 && self.abs_row_wrapped(stable_end - 1) {
+                stable_end -= 1;
+                walked += 1;
             }
-            if line.trim().is_empty() {
-                continue;
-            }
-            let lower = line.to_lowercase();
-            let mut from = 0usize;
-            while let Some(pos) = lower[from..].find(&needle) {
-                let byte_start = from + pos;
-                let col_start = crate::blockfmt::display_width(&lower[..byte_start]).min(cols as usize) as u16;
-                let col_end = (col_start as usize + needle_w).min(cols as usize) as u16;
-                if col_end > col_start {
-                    self.search_matches.push((abs, col_start, col_end));
-                    if self.search_matches.len() >= MAX_MATCHES {
-                        break;
-                    }
+            let can_incremental = !self.search_scanned_alt
+                && self.search_scanned_query == needle
+                && self.search_scanned_cols == cols
+                && self.search_scanned_clears == self.clears
+                && self.search_scanned_rewrapped == self.rewrapped;
+
+            if let Some(prev_stable) = self.search_scanned_until.filter(|_| can_incremental) {
+                // 1. Drop matches whose starting row was evicted from scrollback.
+                let ev_drop = self.search_matches.partition_point(|m| m.0 < ev);
+                if ev_drop > 0 {
+                    self.search_matches.drain(..ev_drop);
+                    self.search_spans.retain_mut(|s| {
+                        if s.3 < ev_drop {
+                            false
+                        } else {
+                            s.3 -= ev_drop;
+                            true
+                        }
+                    });
                 }
-                from = byte_start + needle.len();
+                // 2. Drop matches in the mutable tail (`>= rescan_from`) and scan only that tail.
+                let rescan_from = prev_stable.max(ev);
+                let tail_start = self.search_matches.partition_point(|m| m.0 < rescan_from);
+                if tail_start < self.search_matches.len() {
+                    self.search_matches.truncate(tail_start);
+                    self.search_spans.retain(|s| s.3 < tail_start);
+                }
+                let mut collected = self.scan_search_range(rescan_from, end, &needle, SEARCH_MAX_MATCHES);
+                collected.reverse();
+                push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
+                if self.search_matches.len() > SEARCH_MAX_MATCHES {
+                    let drop_n = self.search_matches.len() - SEARCH_MAX_MATCHES;
+                    self.search_matches.drain(..drop_n);
+                    self.search_spans.retain_mut(|s| {
+                        if s.3 < drop_n {
+                            false
+                        } else {
+                            s.3 -= drop_n;
+                            true
+                        }
+                    });
+                }
+            } else {
+                let mut collected = self.scan_search_range(ev, end, &needle, SEARCH_MAX_MATCHES);
+                collected.reverse();
+                self.search_matches.clear();
+                self.search_spans.clear();
+                push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
             }
+            self.search_scanned_query = needle;
+            self.search_scanned_alt = false;
+            self.search_scanned_cols = cols;
+            self.search_scanned_clears = self.clears;
+            self.search_scanned_rewrapped = self.rewrapped;
+            self.search_scanned_until = Some(stable_end);
         }
+
         if self.search_matches.is_empty() {
             self.search_current = 0;
-        } else if self.search_current >= self.search_matches.len() {
+            self.search_anchor = None;
+        } else if let Some(anchor) = prev_anchor {
+            let idx = self.search_matches.partition_point(|&(a, c, _)| (a, c) < anchor);
+            self.search_current = idx.min(self.search_matches.len() - 1);
+            let m = self.search_matches[self.search_current];
+            self.search_anchor = Some((m.0, m.1));
+        } else {
             self.search_current = self.search_matches.len() - 1;
+            let m = self.search_matches[self.search_current];
+            self.search_anchor = Some((m.0, m.1));
         }
+    }
+
+    /// Returns whether absolute row `abs` is soft-wrapped onto `abs + 1`.
+    fn abs_row_wrapped(&mut self, abs: i64) -> bool {
+        if self.parser.screen().alternate_screen() {
+            return false;
+        }
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        let rows = self.rows as i64;
+        if abs < ev || abs >= ev + len + rows {
+            return false;
+        }
+        let idx = abs - ev;
+        let keep = self.parser.screen().scrollback();
+        let offset = if idx < len { (len - idx) as usize } else { 0 };
+        self.parser.screen_mut().set_scrollback(offset);
+        let top_idx = len - self.parser.screen().scrollback() as i64;
+        let r = idx - top_idx;
+        let wrapped = if (0..rows).contains(&r) {
+            self.parser.screen().row_wrapped(r as u16)
+        } else {
+            false
+        };
+        self.parser.screen_mut().set_scrollback(keep);
+        wrapped
+    }
+
+    /// Scans `scan_from..=scan_to` newest-first in chunks, returning up to `cap`
+    /// logical matches in newest-first order (each match is a non-empty list of
+    /// `(abs_row, col_start, col_end)` spans in ascending row order).
+    fn scan_search_range(&mut self, scan_from: i64, scan_to: i64, needle: &str, cap: usize) -> Vec<Vec<(i64, u16, u16)>> {
+        let mut collected = Vec::new();
+        if scan_to < scan_from || cap == 0 {
+            return collected;
+        }
+        let cols = self.cols;
+        let mut chunk_end = scan_to;
+        while chunk_end >= scan_from && collected.len() < cap {
+            let mut chunk_start = (chunk_end - SEARCH_CHUNK_ROWS + 1).max(scan_from);
+            let mut walked = 0usize;
+            while chunk_start > scan_from && walked < 64 && self.abs_row_wrapped(chunk_start - 1) {
+                chunk_start -= 1;
+                walked += 1;
+            }
+            let raw_rows = self.abs_rows(chunk_start, chunk_end);
+            if !raw_rows.is_empty() {
+                let rows: Vec<(i64, String, bool)> = raw_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (line, wrapped))| (chunk_start + i as i64, line, wrapped))
+                    .collect();
+                collect_runs_newest_first(&rows, needle, cols, cap, &mut collected);
+            }
+            if chunk_start <= scan_from {
+                break;
+            }
+            chunk_end = chunk_start - 1;
+        }
+        collected
     }
 
     fn scroll_to_match(&mut self, idx: usize) {
@@ -1226,12 +1402,14 @@ impl Terminal {
                 if dropped > already {
                     self.parser.callbacks_mut().evicted += dropped - already;
                 }
+                self.search_scanned_until = None;
             } else {
                 let top = self.base_abs();
                 self.blocks.retain(|b| b.prompt_abs < top);
                 self.osc8_links.retain(|l| l.end_abs < top);
                 self.clear_floor = top;
                 self.clears += 1;
+                self.search_scanned_until = None;
             }
         }
     }
@@ -2251,6 +2429,7 @@ impl Terminal {
         if self.search_open {
             self.search_dirty = true;
         }
+        self.search_scanned_until = None;
         if self.clear_floor > 0 {
             self.clear_floor = map.row(self.clear_floor);
         }
@@ -2293,6 +2472,7 @@ impl Terminal {
         if self.search_open {
             self.search_dirty = true;
         }
+        self.search_scanned_until = None;
         self.selected_block = None;
         self.clear_selection();
         self.update_ink();
@@ -2305,10 +2485,10 @@ impl Terminal {
         let theme = o.theme;
         self.set_theme_colors(theme.fg, theme.bg);
         if let Some(text) = self.pending_clipboard.take() {
-            ui.ctx().copy_text(text);
-        }
-        if self.search_open && self.search_dirty {
-            self.update_search();
+            if o.osc52_clipboard && o.active {
+                ui.ctx().copy_text(text);
+                out.osc52_copied = true;
+            }
         }
         let font = st::term_font(o.font_size, false, false);
         let (cw, glyph_h) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -2347,6 +2527,22 @@ impl Terminal {
         }
         if usable {
             self.sized = true;
+        }
+        if self.search_open && self.search_dirty {
+            let query_changed = self.search_query.to_lowercase() != self.search_scanned_query;
+            let alt_changed = self.parser.screen().alternate_screen() != self.search_scanned_alt;
+            let elapsed = o.now - self.search_last_scan;
+            if query_changed
+                || alt_changed
+                || self.search_scanned_until.is_none()
+                || elapsed >= SEARCH_RESCAN_INTERVAL
+                || elapsed < 0.0
+            {
+                self.update_search_at(o.now);
+            } else {
+                let wait = (SEARCH_RESCAN_INTERVAL - elapsed).max(0.01);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
         }
         let (cols, rows) = (self.cols, self.rows);
         let alt = self.parser.screen().alternate_screen();
@@ -3035,9 +3231,9 @@ impl Terminal {
             }
             paint_span(span);
             // Search match highlights on this row.
-            if self.search_open && !self.search_matches.is_empty() {
-                let first_m = self.search_matches.partition_point(|m| m.0 < a);
-                for (mi, &(mr, c0, c1)) in self.search_matches.iter().enumerate().skip(first_m) {
+            if self.search_open && !self.search_spans.is_empty() {
+                let first_m = self.search_spans.partition_point(|m| m.0 < a);
+                for &(mr, c0, c1, mi) in self.search_spans.iter().skip(first_m) {
                     if mr != a {
                         break;
                     }
@@ -3462,16 +3658,16 @@ impl Terminal {
                 self.to_live();
             }
         }
-        // ---- Floating search bar (Ctrl+F) in top-right of the terminal view.
+        // ---- Floating search bar (Ctrl+Shift+F / Cmd+F) in top-right of the terminal view.
         if let Some(sr) = search_bar_rect {
-            self.paint_search_bar(ui, id, sr);
+            self.paint_search_bar(ui, id, sr, o.now);
         }
         out.hovered_block = hovered.map(|i| self.blocks[i].id);
         out.response = Some(resp);
         out
     }
 
-    fn paint_search_bar(&mut self, ui: &mut egui::Ui, term_id: egui::Id, bar_rect: Rect) {
+    fn paint_search_bar(&mut self, ui: &mut egui::Ui, term_id: egui::Id, bar_rect: Rect, now: f64) {
         use crate::style as st;
         let search_id = term_id.with("search_input");
         let p = ui.painter();
@@ -3547,10 +3743,11 @@ impl Terminal {
         );
 
         if query_changed {
+            self.search_anchor = None;
+            self.search_scanned_until = None;
             self.search_dirty = true;
-            self.update_search();
+            self.update_search_at(now);
             if !self.search_matches.is_empty() {
-                self.search_current = self.search_matches.len() - 1;
                 self.scroll_to_match(self.search_current);
             }
         }
@@ -3810,6 +4007,8 @@ pub struct ViewOpts<'a> {
     pub force_hover: Option<u64>,
     /// The terminal is the active pane (it may take focus and read keys).
     pub active: bool,
+    /// Allow OSC 52 clipboard writes when this terminal is active.
+    pub osc52_clipboard: bool,
     /// Something below the view waits for the person (the "Jump to latest" pill says this instead).
     pub attention: Option<&'a str>,
     /// AI mode: blocks offer Explain / Fix / Ask AI. Off in Shell mode (no AI there).
@@ -3830,6 +4029,183 @@ pub enum BlockAction {
     Dismiss,
     /// Table ⇄ the program's own output (blockfmt.rs).
     ToggleRaw,
+}
+
+/// Case-insensitive substring check for ASCII bytes (`needle` must already be lowercase ASCII).
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Appends logical matches (each a non-empty list of per-row spans) to `matches` and `spans`.
+fn push_search_matches(
+    matches: &mut Vec<(i64, u16, u16)>,
+    spans: &mut Vec<(i64, u16, u16, usize)>,
+    collected: Vec<Vec<(i64, u16, u16)>>,
+) {
+    for row_spans in collected {
+        let Some(&first) = row_spans.first() else { continue };
+        let mi = matches.len();
+        matches.push(first);
+        for (abs, c0, c1) in row_spans {
+            spans.push((abs, c0, c1, mi));
+        }
+    }
+}
+
+/// Splits `rows` into logical soft-wrapped runs, scans them newest-first, and appends
+/// matches (in newest-first order) to `collected` up to `cap`.
+fn collect_runs_newest_first(
+    rows: &[(i64, String, bool)],
+    needle: &str,
+    cols: u16,
+    cap: usize,
+    collected: &mut Vec<Vec<(i64, u16, u16)>>,
+) {
+    if rows.is_empty() || needle.is_empty() || collected.len() >= cap {
+        return;
+    }
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let start = i;
+        while i < rows.len() {
+            let wrapped = rows[i].2;
+            i += 1;
+            if !wrapped {
+                break;
+            }
+        }
+        runs.push(start..i);
+    }
+    let needle_ascii = needle.is_ascii();
+    let mut scratch = String::new();
+    for range in runs.into_iter().rev() {
+        if collected.len() >= cap {
+            break;
+        }
+        let run = &rows[range];
+        if run.iter().all(|(_, l, _)| l.trim().is_empty()) {
+            continue;
+        }
+        let maybe_hit = if run.len() == 1 {
+            let line = &run[0].1;
+            if line.contains("7717") {
+                true
+            } else if needle_ascii && line.is_ascii() {
+                contains_ascii_ci(line.as_bytes(), needle.as_bytes())
+            } else {
+                line.to_lowercase().contains(needle)
+            }
+        } else {
+            scratch.clear();
+            for (_, l, _) in run {
+                scratch.push_str(l);
+            }
+            if scratch.contains("7717") {
+                true
+            } else if needle_ascii && scratch.is_ascii() {
+                contains_ascii_ci(scratch.as_bytes(), needle.as_bytes())
+            } else {
+                scratch.to_lowercase().contains(needle)
+            }
+        };
+        if !maybe_hit {
+            continue;
+        }
+        let run_matches = match_wrapped_run(run, needle, cols);
+        for row_spans in run_matches.into_iter().rev() {
+            collected.push(row_spans);
+            if collected.len() >= cap {
+                break;
+            }
+        }
+    }
+}
+
+/// Finds all case-insensitive occurrences of `needle` (already lowercased) in a single
+/// soft-wrapped logical run of rows, stripping hidden shell-integration marker text
+/// (`HIDDEN`) and mapping every match back to per-row `(abs_row, col_start, col_end)` spans
+/// using `unicode-width` display widths matching `vt100`.
+fn match_wrapped_run(run: &[(i64, String, bool)], needle: &str, cols: u16) -> Vec<Vec<(i64, u16, u16)>> {
+    let mut raw = String::new();
+    let mut raw_char_cells: Vec<(i64, u16, u16)> = Vec::new();
+    for &(abs, ref line, _) in run {
+        let mut col = 0u16;
+        let mut last_cell: Option<(u16, u16)> = None;
+        for ch in line.chars() {
+            raw.push(ch);
+            let w = crate::blockfmt::char_width(ch) as u16;
+            if w == 0 {
+                let (c0, c1) = last_cell.unwrap_or((col.min(cols), col.min(cols)));
+                raw_char_cells.push((abs, c0, c1));
+            } else {
+                let c0 = col.min(cols);
+                let c1 = col.saturating_add(w).min(cols);
+                last_cell = Some((c0, c1));
+                raw_char_cells.push((abs, c0, c1));
+                col = col.saturating_add(w);
+            }
+        }
+    }
+    let mut hidden_char: Vec<bool> = vec![false; raw_char_cells.len()];
+    if raw.contains("7717") {
+        for pat in HIDDEN {
+            let mut from = 0usize;
+            while let Some(pos) = raw[from..].find(pat) {
+                let b_start = from + pos;
+                let c_start = raw[..b_start].chars().count();
+                let c_len = pat.chars().count();
+                for h in hidden_char.iter_mut().skip(c_start).take(c_len) {
+                    *h = true;
+                }
+                from = b_start + pat.len();
+            }
+        }
+    }
+    let mut lower = String::with_capacity(raw.len());
+    let mut lower_entries: Vec<(usize, (i64, u16, u16))> = Vec::with_capacity(raw_char_cells.len());
+    let mut in_hidden = false;
+    for ((ch, cell), is_hidden) in raw.chars().zip(raw_char_cells).zip(hidden_char) {
+        if is_hidden {
+            if !in_hidden {
+                // Separate text around stripped markers so adjacent pieces never merge into a fake hit.
+                lower_entries.push((lower.len(), (0, 0, 0)));
+                lower.push('\0');
+                in_hidden = true;
+            }
+            continue;
+        }
+        in_hidden = false;
+        for lc in ch.to_lowercase() {
+            lower_entries.push((lower.len(), cell));
+            lower.push(lc);
+        }
+    }
+    let mut out: Vec<Vec<(i64, u16, u16)>> = Vec::new();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(needle) {
+        let b_start = from + pos;
+        let b_end = b_start + needle.len();
+        let i_start = lower_entries.partition_point(|&(b, _)| b < b_start);
+        let i_end = lower_entries.partition_point(|&(b, _)| b < b_end);
+        let mut spans: Vec<(i64, u16, u16)> = Vec::new();
+        for &(_, (abs, c0, c1)) in &lower_entries[i_start..i_end] {
+            if c1 <= c0 {
+                continue;
+            }
+            if let Some(last) = spans.last_mut().filter(|s| s.0 == abs) {
+                last.1 = last.1.min(c0);
+                last.2 = last.2.max(c1);
+            } else {
+                spans.push((abs, c0, c1));
+            }
+        }
+        if !spans.is_empty() {
+            out.push(spans);
+        }
+        from = b_end;
+    }
+    out
 }
 
 /// The last `max` characters of `text`, starting at a line break when it was cut.
@@ -4417,6 +4793,8 @@ pub struct TermOutput {
     pub response: Option<egui::Response>,
     /// The selection went to the clipboard (Ctrl+C with text selected).
     pub copied: bool,
+    /// An OSC 52 sequence wrote to the clipboard (when enabled and active).
+    pub osc52_copied: bool,
     /// A block button was pressed.
     pub block_action: Option<(u64, BlockAction)>,
     pub hovered_block: Option<u64>,
@@ -5345,7 +5723,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
-                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
                     last = t.show(ui, egui::Id::unique("t"), rect, &o);
                     for (k, r) in &last.cards {
                         ui.interact(r.intersect(last.clip.unwrap()), egui::Id::unique(("card", *k)), Sense::click_and_drag());
@@ -5368,7 +5746,7 @@ mod tests {
             let mut res = None;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0))), time: Some(time), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
-                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
+                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
                 res = t.show(ui, egui::Id::unique("t"), Rect::from_min_size(egui::pos2(0.0, 0.0), size), &o).resized;
             });
             out.textures_delta.clear();
@@ -5529,7 +5907,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
-                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
                     last = t.show(ui, egui::Id::unique("t"), rect, &o);
                 });
             });
@@ -5573,7 +5951,7 @@ mod tests {
         };
         let mut sent = vec![];
         let mut out = ctx.run_ui(input, |ui| {
-            let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: 1.0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: false, remote_block: None };
+            let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: 1.0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: false, remote_block: None };
             sent = t.show(ui, id, ui.available_rect_before_wrap(), &o).send;
         });
         out.textures_delta.clear();
@@ -5605,6 +5983,268 @@ mod tests {
         assert_eq!(t.search_current, 1);
         t.close_search();
         assert!(!t.search_open && t.search_matches.is_empty());
+    }
+
+    #[test]
+    fn search_finds_wrapped_row_matches_with_multi_row_spans() {
+        // 20-column terminal: URL wraps cleanly across row 0 and row 1.
+        let mut t = Terminal::new(20, 6, 100);
+        t.feed(b"0123456789abcdeWRAP_MATCH_HERE\r\n", 0.0);
+        // Row 0: "0123456789abcdeWRAP_" (cols 0..20, wrapped = true)
+        // Row 1: "MATCH_HERE"           (cols 0..10, wrapped = false)
+        assert!(t.parser.screen().row_wrapped(0));
+        t.open_search();
+        t.search_query = "wrap_match_here".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0], (0, 15, 20));
+        assert_eq!(t.search_spans, vec![(0, 15, 20, 0), (1, 0, 10, 0)]);
+    }
+
+    #[test]
+    fn search_maps_unicode_cjk_emoji_and_combining_columns() {
+        let mut t = Terminal::new(40, 8, 100);
+        t.feed("日本語ERROR\r\n".as_bytes(), 0.0);
+        t.feed("🀄ok\r\n".as_bytes(), 0.1);
+        t.feed("e\u{0301}ok\r\n".as_bytes(), 0.2);
+        t.feed("ש\u{05B0}לום hit\r\n".as_bytes(), 0.3);
+
+        // Verify vt100 cell positions match our expected display columns.
+        assert_eq!(t.parser.screen().cell(0, 6).unwrap().contents(), "E");
+        assert_eq!(t.parser.screen().cell(1, 2).unwrap().contents(), "o");
+        assert_eq!(t.parser.screen().cell(2, 1).unwrap().contents(), "o");
+        assert_eq!(t.parser.screen().cell(3, 5).unwrap().contents(), "h");
+
+        t.open_search();
+        t.search_query = "error".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 6, 11)]);
+
+        t.search_query = "本語".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 2, 6)]);
+
+        t.search_query = "ok".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(1, 2, 4), (2, 1, 3)]);
+
+        t.search_query = "hit".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(3, 5, 8)]);
+    }
+
+    #[test]
+    fn search_strips_hidden_shell_integration_markers() {
+        // Narrow width so the marker wraps across rows too.
+        let mut t = Terminal::new(30, 8, 100);
+        t.feed(format!("ls -la{MARK_SH}\r\n").as_bytes(), 0.0);
+        t.feed(format!("dir{MARK_PS}\r\n").as_bytes(), 0.1);
+        t.feed(format!("pwd{MARK_STATUS}\r\n").as_bytes(), 0.2);
+
+        t.open_search();
+        for forbidden in ["7717", "printf", "$?", "Write-Host", "$status"] {
+            t.search_query = forbidden.into();
+            t.update_search();
+            assert!(
+                t.search_matches.is_empty(),
+                "hidden marker text {forbidden:?} must not match: {:?}",
+                t.search_matches
+            );
+        }
+        // Visible commands before the markers still match at exact columns.
+        t.search_query = "ls -la".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 0, 6)]);
+    }
+
+    #[test]
+    fn search_cap_keeps_newest_matches_and_preserves_current_across_eviction() {
+        // 1. Cap keeps the NEWEST SEARCH_MAX_MATCHES matches, dropping oldest.
+        let mut t = Terminal::new(60, 6, 2000);
+        for i in 0..1050 {
+            // 10 matches per row -> 10,500 total matches (> 10,000 cap).
+            t.feed(format!("{i:04} hit hit hit hit hit hit hit hit hit hit\r\n").as_bytes(), 0.0);
+        }
+        t.open_search();
+        t.search_query = "hit".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), SEARCH_MAX_MATCHES);
+        assert_eq!(t.search_matches.last().unwrap().0, 1049, "newest row must be kept");
+        assert!(t.search_matches.first().unwrap().0 >= 50, "oldest rows dropped: {:?}", t.search_matches.first());
+
+        // 2. Current match anchor (abs, col) survives eviction of older rows and newly appended matches.
+        let mut t2 = Terminal::new(40, 5, 15);
+        for i in 0..15 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        t2.open_search();
+        t2.search_query = "match".into();
+        t2.update_search();
+        // Pick the match on row 10 as current.
+        let idx10 = t2.search_matches.iter().position(|m| m.0 == 10).expect("row 10 match");
+        t2.search_current = idx10;
+        let anchored = t2.search_matches[idx10];
+        // Feed 10 more rows so rows 0..5 are evicted AND new matches arrive at the bottom.
+        for i in 15..25 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        assert!(t2.parser.callbacks().evicted > 0);
+        t2.update_search();
+        assert_eq!(t2.search_matches[t2.search_current], anchored, "current match must stay anchored on row 10");
+        assert!(t2.search_matches.iter().all(|m| m.0 >= t2.parser.callbacks().evicted));
+
+        // 3. If the anchored row itself gets evicted, search_current clamps cleanly without panicking.
+        for i in 25..60 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        t2.update_search();
+        assert!(t2.search_current < t2.search_matches.len());
+        assert_eq!(t2.search_current, 0, "evicted anchor falls forward to oldest surviving match");
+    }
+
+    #[test]
+    fn search_throttles_streaming_rescans_and_scans_incrementally() {
+        let ctx = egui::Context::default();
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut t = Terminal::new(60, 6, 200);
+        for i in 0..20 {
+            t.feed(format!("scroll {i} needle\r\n").as_bytes(), 0.0);
+        }
+        t.open_search();
+        t.search_query = "needle".into();
+        t.search_dirty = true;
+
+        let draw = |t: &mut Terminal, now: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 200.0))),
+                time: Some(now),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let o = ViewOpts {
+                    theme: &theme,
+                    font_size: 14.0,
+                    line_height: 1.2,
+                    blink: false,
+                    now,
+                    reserve_bottom: 0.0,
+                    hide_live_prompt: false,
+                    keys_to_editor: false,
+                    error_hint: None,
+                    force_hover: None,
+                    active: true,
+                    osc52_clipboard: false,
+                    attention: None,
+                    ai: false,
+                    remote_block: None,
+                };
+                t.show(ui, egui::Id::unique("search_throttle"), ui.available_rect_before_wrap(), &o);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Initial scan runs immediately.
+        draw(&mut t, 1.0);
+        assert!(!t.search_dirty);
+        assert_eq!(t.search_matches.len(), 20);
+        let scanned_before = t.search_scanned_until.expect("incremental boundary recorded");
+
+        // Streaming output 50 ms later (< 150 ms) must be throttled, not rescanned immediately.
+        t.feed(b"streamed needle\r\n", 1.05);
+        assert!(t.search_dirty);
+        draw(&mut t, 1.05);
+        assert!(t.search_dirty, "rescan should be throttled within 150 ms");
+        assert_eq!(t.search_matches.len(), 20);
+
+        // Once >= 150 ms have elapsed, incremental rescan picks up the new match.
+        draw(&mut t, 1.25);
+        assert!(!t.search_dirty);
+        assert_eq!(t.search_matches.len(), 21);
+        assert!(t.search_scanned_until.unwrap() >= scanned_before);
+    }
+
+    #[test]
+    fn search_scopes_to_alternate_screen_when_active() {
+        let mut t = Terminal::new(60, 6, 100);
+        t.feed(b"normal_only_text\r\n", 0.0);
+        t.feed(b"\x1b[?1049h", 0.1);
+        assert!(t.parser.screen().alternate_screen());
+        t.feed(b"alt_only_text\r\n", 0.2);
+
+        t.open_search();
+        t.search_query = "normal_only".into();
+        t.update_search();
+        assert!(t.search_matches.is_empty(), "normal screen must not be searched on alt screen");
+
+        t.search_query = "alt_only".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0].1, 0);
+        assert_eq!(t.search_matches[0].2, 8);
+
+        // Returning to normal screen restores normal-screen search scope.
+        t.feed(b"\x1b[?1049l", 0.3);
+        assert!(!t.parser.screen().alternate_screen());
+        t.search_query = "normal_only".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0], (0, 0, 11));
+    }
+
+    #[test]
+    fn osc52_clipboard_requires_setting_and_active_pane() {
+        let ctx = egui::Context::default();
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut t = Terminal::new(80, 24, 100);
+        let run = |t: &mut Terminal, osc52_clipboard: bool, active: bool, now: f64| -> TermOutput {
+            let mut res = TermOutput::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 300.0))),
+                time: Some(now),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let o = ViewOpts {
+                    theme: &theme,
+                    font_size: 14.0,
+                    line_height: 1.2,
+                    blink: false,
+                    now,
+                    reserve_bottom: 0.0,
+                    hide_live_prompt: false,
+                    keys_to_editor: false,
+                    error_hint: None,
+                    force_hover: None,
+                    active,
+                    osc52_clipboard,
+                    attention: None,
+                    ai: false,
+                    remote_block: None,
+                };
+                res = t.show(ui, egui::Id::unique("osc52_gate"), ui.available_rect_before_wrap(), &o);
+            });
+            out.textures_delta.clear();
+            res
+        };
+
+        // 1. Disabled setting: pending write is discarded and osc52_copied stays false.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 0.0);
+        assert_eq!(t.pending_clipboard.as_deref(), Some("hello"));
+        let o1 = run(&mut t, false, true, 1.0);
+        assert!(!o1.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
+
+        // 2. Enabled setting, inactive pane: pending write is discarded and osc52_copied stays false.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 2.0);
+        let o2 = run(&mut t, true, false, 2.0);
+        assert!(!o2.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
+
+        // 3. Enabled setting AND active pane: clipboard write proceeds and sets osc52_copied.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 3.0);
+        let o3 = run(&mut t, true, true, 3.0);
+        assert!(o3.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
     }
 
     #[test]

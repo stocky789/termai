@@ -478,6 +478,8 @@ pub struct PasswordPrompt {
     pub pending_sftp: bool,
     /// Existing SFTP tab(s) from an old session id to rebind once connected.
     pub rebind_sftp: Option<u64>,
+    /// Queued follow-up messages (and paused flag) preserved across reconnect while waiting for password.
+    pub pending_queue: (Vec<QueuedMsg>, bool),
 }
 
 pub struct App {
@@ -498,6 +500,8 @@ pub struct App {
     pub host_editor: Option<(Host, String, bool)>,
     /// The host editor's icon import state and files staged during the edit (host_icons.rs).
     pub host_icon: crate::host_icons::EditorState,
+    /// Encrypted vault export/import passphrase and background KDF state (pages.rs).
+    pub vault_crypto: crate::pages::VaultCryptoState,
     pub key_editor: Option<(vault::SshKey, String, bool)>,
     pub snippet_editor: Option<(vault::Snippet, bool)>,
     pub snippet_ai_prompt: String,
@@ -617,6 +621,7 @@ impl App {
             group_filter: None,
             host_editor: None,
             host_icon: Default::default(),
+            vault_crypto: Default::default(),
             key_editor: None,
             snippet_editor: None,
             snippet_ai_prompt: String::new(),
@@ -1097,6 +1102,7 @@ impl App {
                 pending_forward: None,
                 pending_sftp: false,
                 rebind_sftp: None,
+                pending_queue: (Vec::new(), false),
             });
             return None;
         }
@@ -1119,6 +1125,7 @@ impl App {
                 private_key: key.map(|k| k.private_key.clone()),
                 passphrase,
                 use_agent: session::agent_available(),
+                forward_agent: host.forward_agent,
             },
             keepalive_secs: host.keepalive_secs,
         }
@@ -1287,6 +1294,20 @@ impl App {
     }
 
     pub fn close_session(&mut self, id: u64) {
+        if let Some((title, count)) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id && !s.chat_queue.is_empty())
+            .map(|s| (s.title.clone(), s.chat_queue.len()))
+        {
+            crate::pages::ask_close_session(&self.ctx, id, title, count);
+            return;
+        }
+        self.close_session_now(id);
+    }
+
+    /// Closes a session tab unconditionally (after confirmation, or during reconnect/archive).
+    pub(crate) fn close_session_now(&mut self, id: u64) {
         self.save_thread_if_changed(id);
         self.keep_session_draft(id);
         if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
@@ -1347,8 +1368,13 @@ impl App {
         if !local && host.is_none() {
             return;
         }
+        let was_busy = self.sessions.iter().find(|s| s.id == id).is_some_and(crate::ai_bar::busy);
+        let was_queue_paused = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.chat_queue_paused);
         self.stop_agent(id);
         self.save_thread_if_changed(id);
+        // Preserve queued follow-up messages (and paused state) across reconnects.
+        let saved_queue = self.session_mut(id).map(|s| std::mem::take(&mut s.chat_queue)).unwrap_or_default();
+        let saved_queue_paused = !saved_queue.is_empty() && (was_queue_paused || was_busy);
         let thread = self.sessions.iter().find(|s| s.id == id).and_then(|s| {
             let tid = s.thread.id.as_ref().filter(|_| crate::threads::worth_keeping(s))?;
             Some(Box::new(crate::threads::snapshot(s, tid, s.thread.created)))
@@ -1366,10 +1392,16 @@ impl App {
                 }
             }
         }
-        self.close_session(id);
+        self.close_session_now(id);
         match host {
             Some(host) => match self.connect_host_opt(host, thread, ctx) {
                 Some(new_sid) => {
+                    if !saved_queue.is_empty() {
+                        if let Some(ns) = self.session_mut(new_sid) {
+                            ns.chat_queue = saved_queue;
+                            ns.chat_queue_paused = saved_queue_paused;
+                        }
+                    }
                     if let Some(new_ssh) = self.sessions.iter().find(|s| s.id == new_sid).map(|s| s.handle.ssh.clone()) {
                         for mut f in rebound_sftps {
                             f.rebind_session(new_sid, new_ssh.clone());
@@ -1381,6 +1413,11 @@ impl App {
                     }
                 }
                 None => {
+                    if !saved_queue.is_empty() {
+                        if let Some(pp) = self.password_prompt.as_mut() {
+                            pp.pending_queue = (saved_queue, saved_queue_paused);
+                        }
+                    }
                     if !rebound_sftps.is_empty() {
                         for f in rebound_sftps {
                             f.cancel_all_jobs();
@@ -1399,6 +1436,12 @@ impl App {
                 let sid = self.open_local(ctx);
                 if let Some(t) = thread {
                     self.restore_thread(sid, *t, true, ctx);
+                }
+                if !saved_queue.is_empty() {
+                    if let Some(ns) = self.session_mut(sid) {
+                        ns.chat_queue = saved_queue;
+                        ns.chat_queue_paused = saved_queue_paused;
+                    }
                 }
             }
         }
@@ -1685,11 +1728,14 @@ impl App {
                 return;
             }
         }
+        let has_queued = !s.chat_queue.is_empty();
         // Switched to Chat while the built-in agent was still on a goal: that run ends
-        // here, or the chat answer would be taken as its final summary.
-        if stop_for_chat {
+        // here when nothing else is queued, or the chat answer would be taken as its final
+        // summary. When messages are already queued, append in FIFO order so this message
+        // cannot jump ahead of earlier queued items.
+        if stop_for_chat && !has_queued {
             self.stop_agent(sid);
-        } else if via.is_none() && !waiting_builtin && (s.thinking || s.agent.is_some()) {
+        } else if via.is_none() && ((stop_for_chat && has_queued) || (!waiting_builtin && (s.thinking || s.agent.is_some()))) {
             // Busy (Chat thinking, built-in Agent working, or ACP agent working):
             // queue the follow-up instead of dropping it.
             let files = std::mem::take(&mut s.chat_attach);
@@ -1698,12 +1744,16 @@ impl App {
             return;
         }
         let Some(s) = self.session_mut(sid) else { return };
-        s.chat_queue_paused = false;
+        let agent_mode = s.agent_mode;
+        if s.chat_queue.is_empty() {
+            s.chat_queue_paused = false;
+        }
         let files = std::mem::take(&mut s.chat_attach);
-        self.dispatch_chat_message(sid, text, via, files, refs, engine, ctx);
+        self.dispatch_chat_message(sid, text, via, files, refs, agent_mode, engine, ctx);
     }
 
-    /// Dispatches a message directly into ACP or the built-in AI.
+    /// Dispatches a message directly into ACP or the built-in AI using `agent_mode`
+    /// without mutating the session's UI mode toggle.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_chat_message(
         &mut self,
@@ -1712,11 +1762,12 @@ impl App {
         via: Option<crate::crosstalk::Peer>,
         files: Vec<crate::attach::Attachment>,
         refs: Vec<crate::mentions::ThreadRef>,
+        agent_mode: bool,
         engine: String,
         ctx: &egui::Context,
     ) {
         let Some(s) = self.session_mut(sid) else { return };
-        let acp_engine = s.agent_mode && engine != "builtin";
+        let acp_engine = agent_mode && engine != "builtin";
         // Chat with the built-in AI while a coding agent's session is open: the agent
         // gets these turns with its next prompt (send_acp).
         if !acp_engine && s.acp.is_some() && s.acp_prompted && s.acp_gap.is_none() {
@@ -1737,9 +1788,9 @@ impl App {
         s.thinking = true;
         // A new turn of the built-in agent: its archive searches start again.
         s.begin_agent_turn();
-        let mode = if s.agent_mode && plan {
+        let mode = if agent_mode && plan {
             ai::Mode::Plan
-        } else if s.agent_mode {
+        } else if agent_mode {
             let screen = crate::credentials::redact(&s.term.context_text(lines, vault::CONTEXT_MAX_CHARS)).into_owned();
             s.agent = Some(AgentRun::new(screen));
             ai::Mode::Agent
@@ -1750,13 +1801,14 @@ impl App {
         self.ask_ai(sid, mode, hist, AiPurpose::Chat, ctx);
     }
 
-    /// Sends one previously queued message, restoring its mode, attachments and mentions.
+    /// Sends one previously queued message, preserving its queued mode, attachments and mentions
+    /// without overwriting the user's current `s.agent_mode` toggle.
     pub(crate) fn send_queued_msg(&mut self, sid: u64, msg: QueuedMsg, ctx: &egui::Context) {
         let engine = crate::policy::get().engine(&self.vault.settings.ai.agent_engine).to_string();
-        let Some(s) = self.session_mut(sid) else { return };
-        s.ai_hidden = false;
-        s.agent_mode = msg.agent_mode;
-        self.dispatch_chat_message(sid, msg.text, None, msg.files, msg.refs, engine, ctx);
+        if let Some(s) = self.session_mut(sid) {
+            s.ai_hidden = false;
+        }
+        self.dispatch_chat_message(sid, msg.text, None, msg.files, msg.refs, msg.agent_mode, engine, ctx);
     }
 
     /// Auto-drains the next queued follow-up message for any session that is now idle.
@@ -1843,6 +1895,9 @@ impl App {
     /// `chat_archive` so they remain visible in the timeline) while inserting a concise
     /// context note for the model. Returns `(before_tokens, after_tokens)` when compacted.
     pub(crate) fn compact_session_chat(s: &mut Session) -> Option<(usize, usize)> {
+        if crate::ai_bar::busy(s) || s.agent.is_some() {
+            return None;
+        }
         let mut hist = Self::chat_history(s);
         let c = ai::force_compact(&mut hist);
         if !c.happened() {
@@ -1885,13 +1940,18 @@ impl App {
                 item.anchor = item.anchor.or(Some(now));
                 s.chat_archive.push(item);
             }
-            if !summary_lines.is_empty() {
+            let inserted_nudge = !summary_lines.is_empty();
+            if inserted_nudge {
                 let n = summary_lines.len();
                 let kept: Vec<String> = summary_lines.into_iter().skip(n.saturating_sub(60)).collect();
                 let mut note = ChatItem::of(ItemKind::Nudge);
                 note.role = Role::User;
                 note.text = format!("[Earlier conversation was compacted to save context. {n} earlier items:]\n{}", kept.join("\n"));
                 s.chat.insert(0, note);
+            }
+            if let Some(gap) = s.acp_gap.as_mut() {
+                let shift = usize::from(inserted_nudge);
+                *gap = gap.saturating_sub(split).saturating_add(shift).min(s.chat.len());
             }
         }
         for item in &mut s.chat {
@@ -1916,21 +1976,41 @@ impl App {
         };
         match name {
             "clear" | "new" => {
+                // `new_chat` stops any active agent run cleanly, saves the thread, and clears queued messages.
                 self.new_chat(sid);
                 self.clear_chat_queue(sid);
             }
             "compact" => {
-                let res = self.session_mut(sid).and_then(Self::compact_session_chat);
-                match res {
-                    Some((before, after)) => note(
-                        self,
-                        format!(
-                            "Compacted older conversation history (about {}k → {}k tokens).",
-                            (before + 500) / 1000,
-                            (after + 500) / 1000
-                        ),
-                    ),
-                    None => note(self, "Nothing to compact yet (conversation is already short).".into()),
+                let is_busy = self.sessions.iter().find(|s| s.id == sid).is_some_and(|s| {
+                    crate::ai_bar::busy(s)
+                        || s.agent.is_some()
+                        || crate::ai_panel::pending_permission(s).is_some()
+                        || s.cred.as_ref().is_some_and(|c| c.owner.is_tool())
+                });
+                if is_busy {
+                    note(self, "Can't compact while the AI or agent is active. Stop the run or wait for it to finish first.".into());
+                } else {
+                    // Save the complete un-compacted thread first so History keeps the full record,
+                    // then detach `s.thread` on successful compaction (like `new_chat`) so future
+                    // saves write a new thread instead of overwriting the full history.
+                    self.save_thread_if_changed(sid);
+                    let res = self.session_mut(sid).and_then(Self::compact_session_chat);
+                    match res {
+                        Some((before, after)) => {
+                            if let Some(s) = self.session_mut(sid) {
+                                s.thread = crate::threads::Link::default();
+                            }
+                            note(
+                                self,
+                                format!(
+                                    "Compacted older conversation history (about {}k → {}k tokens). Earlier turns stay saved in History.",
+                                    (before + 500) / 1000,
+                                    (after + 500) / 1000
+                                ),
+                            );
+                        }
+                        None => note(self, "Nothing to compact yet (conversation is already short).".into()),
+                    }
                 }
             }
             "export" => self.export_session_transcript(sid, ctx),
@@ -2626,6 +2706,9 @@ impl App {
                     }
                     Err(e) => {
                         s.agent = None;
+                        if !s.chat_queue.is_empty() {
+                            s.chat_queue_paused = true;
+                        }
                         s.chat.push(ChatItem::notice(e));
                     }
                 }
@@ -2876,6 +2959,9 @@ impl App {
                         s.log.push(m.clone());
                         s.status = Status::Closed(m);
                         s.agent = None;
+                        if !s.chat_queue.is_empty() {
+                            s.chat_queue_paused = true;
+                        }
                     }
                     SessionEvent::Prompts(p) => {
                         s.log.push("Server asks for keyboard-interactive answers".into());
@@ -3199,21 +3285,7 @@ impl App {
             }
         }
         if cancel {
-            if let Some(mut pp) = self.password_prompt.take() {
-                crate::credentials::wipe(&mut pp.password);
-                if let Some(rule) = pp.pending_forward {
-                    self.forward_status.insert(rule.id, "Cancelled".into());
-                }
-                if let Some(old_id) = pp.rebind_sftp {
-                    for f in self.sftps.iter().filter(|f| f.session_id == old_id) {
-                        f.cancel_all_jobs();
-                    }
-                    self.sftps.retain(|f| f.session_id != old_id);
-                    if self.active == Active::Sftp(old_id) {
-                        self.active = Active::NewThread;
-                    }
-                }
-            }
+            self.cancel_password_prompt(ctx);
         } else if submit {
             if let Some(mut pp) = self.password_prompt.take() {
                 let pw = std::mem::take(&mut pp.password);
@@ -3226,6 +3298,12 @@ impl App {
                 let sid = self.start_ssh(pp.host, Some(pw), ctx);
                 if let Some(t) = pp.resume {
                     self.restore_thread(sid, *t, true, ctx);
+                }
+                if !pp.pending_queue.0.is_empty() {
+                    if let Some(ns) = self.session_mut(sid) {
+                        ns.chat_queue = pp.pending_queue.0;
+                        ns.chat_queue_paused = pp.pending_queue.1;
+                    }
                 }
                 if let Some(rule) = pp.pending_forward {
                     self.pending_forwards.push((sid, rule));
@@ -3251,6 +3329,33 @@ impl App {
         self.command_palette(ctx);
 
         self.toasts_ui(ctx);
+    }
+
+    /// Cancels an open reconnect/connect password prompt without silently dropping
+    /// any SFTP views that have unsaved editor tabs.
+    pub(crate) fn cancel_password_prompt(&mut self, ctx: &egui::Context) {
+        if let Some(mut pp) = self.password_prompt.take() {
+            crate::credentials::wipe(&mut pp.password);
+            if let Some(rule) = pp.pending_forward {
+                self.forward_status.insert(rule.id, "Cancelled".into());
+            }
+            if let Some(old_id) = pp.rebind_sftp {
+                let mut kept_dirty = false;
+                for f in self.sftps.iter().filter(|f| f.session_id == old_id) {
+                    f.cancel_all_jobs();
+                    if f.has_dirty_tabs() {
+                        kept_dirty = true;
+                    }
+                }
+                self.sftps.retain(|f| f.session_id != old_id || f.has_dirty_tabs());
+                if kept_dirty {
+                    self.active = Active::Sftp(old_id);
+                    self.toast_info(ctx, "Kept SFTP pane open because it has unsaved editor tabs.");
+                } else if self.active == Active::Sftp(old_id) {
+                    self.active = Active::NewThread;
+                }
+            }
+        }
     }
 
     /// Typed toasts stacked at the bottom right (AX-5): info and success fade out,
@@ -4084,6 +4189,7 @@ mod agent_transition_tests {
     fn compact_session_chat_shrinks_history_and_archives_older_turns() {
         let (mut app, sid, _ctx) = session_with_agent();
         let s = app.session_mut(sid).unwrap();
+        s.agent = None;
         for i in 0..10 {
             s.chat.push(ChatItem::user(format!("question {i}: {}", "details ".repeat(40))));
             s.chat.push(ChatItem::assistant(format!("answer {i}: {}", "output ".repeat(40))));
@@ -4092,6 +4198,247 @@ mod agent_transition_tests {
         assert!(after < before, "compacted tokens ({after}) should be less than before ({before})");
         assert!(!s.chat_archive.is_empty(), "older turns should be archived so timeline stays intact");
         assert!(matches!(s.chat[0].kind, ItemKind::Nudge));
+    }
+
+    #[test]
+    fn compact_refused_while_agent_is_capturing_or_waiting_approval() {
+        let (mut app, sid, ctx) = session_with_agent();
+        let step_idx = {
+            let s = app.session_mut(sid).unwrap();
+            for i in 0..8 {
+                s.chat.push(ChatItem::user(format!("question {i}: {}", "details ".repeat(40))));
+                s.chat.push(ChatItem::assistant(format!("answer {i}: {}", "output ".repeat(40))));
+            }
+            let mut step = Step::new(ai::ToolCall { id: "s-cap".into(), name: "run_command".into(), args: serde_json::json!({"command": "echo hi"}) });
+            step.state = StepState::Approval;
+            let idx = s.chat.len();
+            s.chat.push(ChatItem::of(ItemKind::Step(Box::new(step))));
+            s.agent.as_mut().unwrap().waiting_approval = true;
+            idx
+        };
+
+        // Waiting for approval: /compact must refuse without shifting s.chat indices.
+        app.send_chat(sid, "/compact".into(), &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(s.chat_archive.is_empty(), "/compact must not drain s.chat while waiting for approval");
+            assert!(matches!(&s.chat[step_idx].kind, ItemKind::Step(st) if st.call.id == "s-cap"));
+            assert!(matches!(s.chat.last().unwrap().kind, ItemKind::Notice));
+            assert!(s.chat.last().unwrap().text.contains("Can't compact"));
+        }
+
+        // Capturing command output: /compact must also refuse without invalidating Capture.item.
+        {
+            let s = app.session_mut(sid).unwrap();
+            let a = s.agent.as_mut().unwrap();
+            a.waiting_approval = false;
+            a.capturing = Some(Capture { mark: 0, began: 0.0, until: 10.0, item: step_idx });
+        }
+        assert!(App::compact_session_chat(app.session_mut(sid).unwrap()).is_none());
+        app.send_chat(sid, "/compact".into(), &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(s.chat_archive.is_empty());
+            assert!(matches!(&s.chat[step_idx].kind, ItemKind::Step(st) if st.call.id == "s-cap"));
+        }
+
+        // /clear stops the active agent cleanly instead of leaving orphaned jobs.
+        app.ai_jobs.insert(4242, (sid, AiPurpose::Chat));
+        app.session_mut(sid).unwrap().thinking = true;
+        app.send_chat(sid, "/clear".into(), &ctx);
+        assert!(!app.ai_jobs.contains_key(&4242));
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.agent.is_none() && !s.thinking);
+        assert!(s.chat.is_empty());
+    }
+
+    #[test]
+    fn compact_saves_full_thread_before_compacting_and_starts_new_link() {
+        let (mut app, sid, ctx) = session_with_agent();
+        let dir = std::env::temp_dir().join(format!("termai-compact-thread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.threads = crate::threads::Store::open_at(dir.clone());
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.agent = None;
+            s.thinking = false;
+            for i in 0..10 {
+                s.chat.push(ChatItem::user(format!("question {i}: {}", "details ".repeat(40))));
+                s.chat.push(ChatItem::assistant(format!("answer {i}: {}", "output ".repeat(40))));
+            }
+        }
+        app.send_chat(sid, "/compact".into(), &ctx);
+        crate::threads::flush_disk_writes();
+
+        // Full pre-compaction thread must be saved intact on disk.
+        assert_eq!(app.threads.list.len(), 1, "original thread must be persisted before compaction");
+        let saved_id = app.threads.list[0].id.clone();
+        let loaded = app.threads.load(&saved_id).expect("saved thread should load from disk");
+        assert_eq!(loaded.body.items.len(), 20, "all 20 original chat items must remain intact in History");
+
+        // Session must be detached onto a fresh thread link so subsequent saves don't overwrite `saved_id`.
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.thread.id.is_none(), "compacted session must start a new thread link");
+        assert!(!s.chat_archive.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_queue_pauses_on_ai_error_and_session_closed() {
+        let (mut app, sid, ctx) = session_with_agent();
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.agent_mode = true;
+            s.thinking = true;
+        }
+        app.send_chat(sid, "queued one".into(), &ctx);
+        app.send_chat(sid, "queued two".into(), &ctx);
+        app.ai_jobs.insert(501, (sid, AiPurpose::Chat));
+        app.handle_ai_reply(ai::Reply { ticket: 501, result: Err("rate limited".into()) }, &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(!s.thinking && s.agent.is_none());
+            assert!(s.chat_queue_paused, "AI error must pause the queue");
+            assert_eq!(s.chat_queue.len(), 2);
+        }
+        // Draining must NOT burn through the queue while paused after an error.
+        app.drain_chat_queues(&ctx);
+        assert_eq!(app.session_mut(sid).unwrap().chat_queue.len(), 2);
+
+        // SessionEvent::Closed must also pause a non-empty queue.
+        let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ev_tx, events) = std::sync::mpsc::channel();
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.handle.cmd = cmd;
+            s.handle.events = events;
+            s.chat_queue_paused = false;
+            s.thinking = false;
+        }
+        ev_tx.send(SessionEvent::Closed("connection lost".into())).unwrap();
+        app.poll(&ctx);
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.chat_queue_paused, "SessionEvent::Closed must pause queued messages");
+        assert_eq!(s.chat_queue.len(), 2);
+    }
+
+    #[test]
+    fn reconnect_preserves_chat_queue_and_close_session_confirms_when_queued() {
+        let (mut app, sid, ctx) = session_with_agent();
+        let host = Host { id: "host-reconn-q".into(), label: "reconn-box".into(), address: "192.0.2.55".into(), ..Default::default() };
+        app.vault.hosts.push(host.clone());
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.host_id = Some(host.id.clone());
+            s.agent = None;
+            s.thinking = false;
+            s.chat_queue.push(QueuedMsg { text: "after reconnect".into(), files: vec![], refs: vec![], agent_mode: true });
+            s.chat_queue_paused = true;
+        }
+
+        // Closing a tab with queued messages asks for confirmation instead of silently dropping it.
+        app.close_session(sid);
+        assert!(app.sessions.iter().any(|s| s.id == sid), "tab with queued messages must wait for confirmation");
+
+        // Reconnect must preserve chat_queue and chat_queue_paused across the new session or password prompt.
+        app.reconnect(sid, &ctx);
+        assert!(!app.sessions.iter().any(|s| s.id == sid), "old session should be replaced on reconnect");
+        if let Some(pp) = app.password_prompt.as_ref() {
+            assert_eq!(pp.pending_queue.0.len(), 1);
+            assert_eq!(pp.pending_queue.0[0].text, "after reconnect");
+            assert!(pp.pending_queue.0[0].agent_mode);
+            assert!(pp.pending_queue.1);
+        } else {
+            let new_s = app.sessions.last().expect("reconnected session should exist");
+            assert_ne!(new_s.id, sid);
+            assert_eq!(new_s.chat_queue.len(), 1);
+            assert_eq!(new_s.chat_queue[0].text, "after reconnect");
+            assert!(new_s.chat_queue[0].agent_mode);
+            assert!(new_s.chat_queue_paused);
+        }
+    }
+
+    #[test]
+    fn stop_for_chat_respects_fifo_and_queued_dispatch_preserves_mode_toggle() {
+        let (mut app, sid, ctx) = session_with_agent();
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.agent_mode = true;
+            s.thinking = true;
+        }
+        // Queue an Agent-mode follow-up while busy.
+        app.send_chat(sid, "first agent follow-up".into(), &ctx);
+        // Switch UI toggle to Chat and send another message: it must queue behind the first item (FIFO).
+        app.session_mut(sid).unwrap().agent_mode = false;
+        app.send_chat(sid, "second chat follow-up".into(), &ctx);
+        {
+            let s = app.session_mut(sid).unwrap();
+            assert!(s.agent.is_some(), "agent run should not be aborted when queueing behind existing items");
+            assert_eq!(s.chat_queue.len(), 2);
+            assert_eq!(s.chat_queue[0].text, "first agent follow-up");
+            assert!(s.chat_queue[0].agent_mode);
+            assert_eq!(s.chat_queue[1].text, "second chat follow-up");
+            assert!(!s.chat_queue[1].agent_mode);
+        }
+
+        // Complete the active run while the user's toggle remains Chat (false), then drain item 0 (agent_mode=true).
+        {
+            let s = app.session_mut(sid).unwrap();
+            s.thinking = false;
+            s.agent = None;
+        }
+        app.drain_chat_queues(&ctx);
+        let s = app.session_mut(sid).unwrap();
+        assert!(s.agent.is_some(), "queued Agent-mode message should run as Agent");
+        assert!(!s.agent_mode, "draining a queued Agent message must not flip the user's Chat toggle");
+        assert_eq!(s.chat.last().unwrap().text, "first agent follow-up");
+    }
+
+    #[test]
+    fn cancel_password_prompt_keeps_sftp_views_with_dirty_tabs() {
+        let (mut app, old_id, ctx) = session_with_agent();
+        let dirty_view = SftpView::demo(old_id, "dirty-host".into(), true, false);
+        let clean_view = SftpView::demo(old_id, "clean-host".into(), false, false);
+        assert!(dirty_view.has_dirty_tabs());
+        assert!(!clean_view.has_dirty_tabs());
+        app.sftps.push(dirty_view);
+        app.sftps.push(clean_view);
+        app.active = Active::Sftp(old_id);
+        app.password_prompt = Some(PasswordPrompt {
+            host: Host { label: "dirty-host".into(), address: "192.0.2.55".into(), ..Default::default() },
+            password: "temp".into(),
+            save: false,
+            resume: None,
+            pending_forward: None,
+            pending_sftp: false,
+            rebind_sftp: Some(old_id),
+            pending_queue: (vec![], false),
+        });
+
+        app.cancel_password_prompt(&ctx);
+        assert!(app.password_prompt.is_none());
+        assert_eq!(app.sftps.len(), 1, "only clean SFTP views should be dropped");
+        assert_eq!(app.sftps[0].title, "dirty-host");
+        assert_eq!(app.active, Active::Sftp(old_id));
+
+        // When no SFTP view has dirty tabs, cancelling drops it and leaves Active::Sftp.
+        app.sftps.clear();
+        app.sftps.push(SftpView::demo(old_id, "clean-only".into(), false, false));
+        app.active = Active::Sftp(old_id);
+        app.password_prompt = Some(PasswordPrompt {
+            host: Host { label: "clean-only".into(), address: "192.0.2.55".into(), ..Default::default() },
+            password: String::new(),
+            save: false,
+            resume: None,
+            pending_forward: None,
+            pending_sftp: false,
+            rebind_sftp: Some(old_id),
+            pending_queue: (vec![], false),
+        });
+        app.cancel_password_prompt(&ctx);
+        assert!(app.sftps.is_empty());
+        assert_eq!(app.active, Active::NewThread);
     }
 }
 
@@ -4280,6 +4627,7 @@ impl eframe::App for App {
             self.update_tick(&ctx);
         }
         self.host_icon_tick(&ctx);
+        self.vault_crypto_tick(&ctx);
         self.shortcuts(&ctx);
         self.top_bar(ui);
         self.thread_sidebar(ui);
@@ -4696,7 +5044,7 @@ impl App {
             let _ = r.send(decision.is_some());
         }
         if decision.is_none() {
-            self.close_session(sid);
+            self.close_session_now(sid);
         }
     }
 }
@@ -4880,6 +5228,9 @@ impl App {
     pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, files: Vec<crate::attach::Attachment>, refs: Vec<crate::mentions::ThreadRef>, again: Option<usize>, ctx: &egui::Context) {
         let Some(agent) = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).cloned() else {
             if let Some(s) = self.session_mut(sid) {
+                if !s.chat_queue.is_empty() {
+                    s.chat_queue_paused = true;
+                }
                 s.chat.push(ChatItem::notice("That agent isn't set up any more. Pick one in Settings → Agents."));
             }
             return;
@@ -4901,6 +5252,9 @@ impl App {
                     item.files = files;
                     item.refs = refs;
                     s.chat.push(item);
+                }
+                if !s.chat_queue.is_empty() {
+                    s.chat_queue_paused = true;
                 }
                 s.chat.push(ChatItem::notice(e));
             }
@@ -5251,6 +5605,9 @@ impl App {
                         }
                         s.thinking = false;
                         s.acp_open_msg = false;
+                        if !scrub && !s.chat_queue.is_empty() {
+                            s.chat_queue_paused = true;
+                        }
                         s.chat.push(ChatItem::notice(e));
                         if scrub {
                             acp_scrub(s);
@@ -5261,6 +5618,9 @@ impl App {
                     E::Exited(m) => {
                         s.thinking = false;
                         s.acp_open_msg = false;
+                        if !s.chat_queue.is_empty() {
+                            s.chat_queue_paused = true;
+                        }
                         s.chat.push(ChatItem::notice(m));
                         s.acp = None;
                         s.acp_prompted = false;

@@ -1467,9 +1467,10 @@ impl App {
         let repaint = ctx.clone();
         let (said_from, said_to) = (src_name.clone(), dst_name.clone());
         let task = crate::session::runtime().spawn(async move {
-            let r = crate::agent_files::copy(&src, &src_path, &dst, &dst_path).await.map(|(n, at)| {
+            let r = crate::agent_files::copy(&src, &src_path, &dst, &dst_path).await.map(|(n, at, old)| {
                 let size = if n >= 1_048_576 { format!("{:.1} MB", n as f64 / 1_048_576.0) } else if n >= 1024 { format!("{:.1} kB", n as f64 / 1024.0) } else { format!("{n} bytes") };
-                format!("Copied {src_path} on {said_from} to {at} on {said_to} ({size}).")
+                let kept = old.map(|o| format!(" The version before is kept as {o}.")).unwrap_or_default();
+                format!("Copied {src_path} on {said_from} to {at} on {said_to} ({size}).{kept}")
             });
             let _ = tx.send(r);
             repaint.request_repaint();

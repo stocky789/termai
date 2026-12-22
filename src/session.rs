@@ -63,7 +63,7 @@ pub enum SessionCmd {
     Close,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Auth {
     pub username: String,
     pub password: Option<String>,
@@ -71,6 +71,13 @@ pub struct Auth {
     pub passphrase: Option<String>,
     /// Also try the keys the person's ssh-agent holds (see `agent_available`).
     pub use_agent: bool,
+    /// Forward the local ssh-agent to the remote host (off by default; only enable for trusted hosts).
+    pub forward_agent: bool,
+}
+
+/// Whether SSH agent forwarding should be requested and accepted for this session.
+fn should_forward_agent(auth: &Auth, agent_ok: bool) -> bool {
+    auth.forward_agent && agent_ok
 }
 
 impl Auth {
@@ -126,6 +133,8 @@ enum KnownHostCheck {
     Matched,
     Unknown,
     Mismatch(String),
+    /// The host+port is known under a different key algorithm.
+    OtherTypeKnown(String),
 }
 
 /// Checks whether `(host, port)` matches an OpenSSH `known_hosts` host pattern
@@ -162,6 +171,7 @@ fn openssh_host_pattern_matches(pattern: &str, host: &str, port: u16) -> bool {
 /// Searches OpenSSH `known_hosts` file text for a matching `(host, port, algorithm)`.
 fn lookup_openssh_known_hosts(content: &str, host: &str, port: u16, algorithm: &str, fingerprint: &str) -> KnownHostCheck {
     let mut mismatch: Option<String> = None;
+    let mut other_type: Option<String> = None;
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
@@ -178,10 +188,13 @@ fn lookup_openssh_known_hosts(content: &str, host: &str, port: u16, algorithm: &
             continue;
         };
         let pk_algo = pk.algorithm().to_string();
+        let pk_fp = pk.fingerprint(HashAlg::Sha256).to_string();
         if !pk_algo.eq_ignore_ascii_case(algorithm) {
+            if other_type.is_none() {
+                other_type = Some(format!("{pk_algo} ({pk_fp})"));
+            }
             continue;
         }
-        let pk_fp = pk.fingerprint(HashAlg::Sha256).to_string();
         if pk_fp == fingerprint {
             return KnownHostCheck::Matched;
         }
@@ -189,9 +202,12 @@ fn lookup_openssh_known_hosts(content: &str, host: &str, port: u16, algorithm: &
             mismatch = Some(pk_fp);
         }
     }
-    match mismatch {
-        Some(prev) => KnownHostCheck::Mismatch(prev),
-        None => KnownHostCheck::Unknown,
+    if let Some(prev) = mismatch {
+        KnownHostCheck::Mismatch(prev)
+    } else if let Some(other) = other_type {
+        KnownHostCheck::OtherTypeKnown(other)
+    } else {
+        KnownHostCheck::Unknown
     }
 }
 
@@ -207,6 +223,7 @@ fn check_known_hosts(
 ) -> KnownHostCheck {
     let mut exact_mismatch: Option<&str> = None;
     let mut legacy_mismatch: Option<&str> = None;
+    let mut vault_other_type: Option<String> = None;
     for k in known.iter().filter(|k| k.host.eq_ignore_ascii_case(host) && k.port == port) {
         if k.algorithm.eq_ignore_ascii_case(algorithm) {
             if k.fingerprint == fingerprint {
@@ -222,22 +239,38 @@ fn check_known_hosts(
             if legacy_mismatch.is_none() {
                 legacy_mismatch = Some(k.fingerprint.as_str());
             }
+        } else if vault_other_type.is_none() {
+            vault_other_type = Some(format!("{} ({})", k.algorithm, k.fingerprint));
         }
     }
     if let Some(prev) = exact_mismatch {
         return KnownHostCheck::Mismatch(prev.to_string());
     }
+    let mut openssh_other_type: Option<String> = None;
     if let Some(content) = openssh_content {
         match lookup_openssh_known_hosts(content, host, port, algorithm, fingerprint) {
             KnownHostCheck::Matched => return KnownHostCheck::Matched,
             KnownHostCheck::Mismatch(prev) => return KnownHostCheck::Mismatch(prev),
+            KnownHostCheck::OtherTypeKnown(other) => openssh_other_type = Some(other),
             KnownHostCheck::Unknown => {}
         }
     }
     if let Some(prev) = legacy_mismatch {
         return KnownHostCheck::Mismatch(prev.to_string());
     }
+    if let Some(other) = vault_other_type.or(openssh_other_type) {
+        return KnownHostCheck::OtherTypeKnown(other);
+    }
     KnownHostCheck::Unknown
+}
+
+/// Formats `HostKeyPrompt.previous` for a non-matching host-key check.
+fn host_key_previous(check: KnownHostCheck) -> Option<String> {
+    match check {
+        KnownHostCheck::Mismatch(prev) => Some(prev),
+        KnownHostCheck::OtherTypeKnown(prev) => Some(format!("Different key type already known: {prev}")),
+        KnownHostCheck::Matched | KnownHostCheck::Unknown => None,
+    }
 }
 
 fn read_openssh_known_hosts() -> Option<String> {
@@ -293,25 +326,27 @@ impl client::Handler for SshClient {
         let vault_check = check_known_hosts(&self.known, None, &self.host, self.port, &algorithm, &fingerprint);
         let final_check = match vault_check {
             KnownHostCheck::Matched | KnownHostCheck::Mismatch(_) => vault_check,
-            KnownHostCheck::Unknown => {
+            KnownHostCheck::Unknown | KnownHostCheck::OtherTypeKnown(_) => {
                 let openssh = read_openssh_known_hosts();
                 check_known_hosts(&self.known, openssh.as_deref(), &self.host, self.port, &algorithm, &fingerprint)
             }
         };
-        let previous = match final_check {
+        match &final_check {
             KnownHostCheck::Matched => {
                 say(format!("Host [{}]:{} is known and matches", self.host, self.port));
                 return Ok(true);
             }
-            KnownHostCheck::Mismatch(prev) => {
+            KnownHostCheck::Mismatch(_) => {
                 say(format!("Host [{}]:{} doesn't match with a known record", self.host, self.port));
-                Some(prev)
+            }
+            KnownHostCheck::OtherTypeKnown(prev) => {
+                say(format!("Host [{}]:{} has a different key type already known: {prev}", self.host, self.port));
             }
             KnownHostCheck::Unknown => {
                 say(format!("Host [{}]:{} is unknown", self.host, self.port));
-                None
             }
-        };
+        }
+        let previous = host_key_previous(final_check);
         let (tx, rx) = oneshot::channel();
         let _ = self.events.send(SessionEvent::HostKey(HostKeyPrompt {
             host: self.host.clone(),
@@ -493,7 +528,7 @@ async fn open_ssh(
     let target_host = p.target.host.clone();
     let target_port = p.target.port;
     let target_keepalive = p.target.keepalive_secs;
-    let target_allow_agent = p.target.auth.use_agent;
+    let target_allow_agent = should_forward_agent(&p.target.auth, agent_available());
 
     let (mut handle, jump_handle) = if let Some(j) = p.jump.as_mut() {
         say(format!("Connecting to jump host {}:{}…", j.host, j.port));
@@ -560,7 +595,7 @@ pub fn start_ssh(mut p: ConnectParams, ctx: egui::Context) -> SessionHandle {
             let _ = ev_tx.send(e);
             ctx.request_repaint();
         };
-        let use_agent = p.target.auth.use_agent;
+        let forward_agent = should_forward_agent(&p.target.auth, agent_available());
         let cols = p.cols;
         let rows = p.rows;
         let env = std::mem::take(&mut p.env);
@@ -588,7 +623,7 @@ pub fn start_ssh(mut p: ConnectParams, ctx: egui::Context) -> SessionHandle {
             for (k, v) in &env {
                 let _ = ch.set_env(false, k.clone(), v.clone()).await;
             }
-            if use_agent && agent_available() {
+            if forward_agent {
                 let _ = ch.agent_forward(false).await;
             }
             ch.request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[]).await?;
@@ -1122,16 +1157,19 @@ mod tests {
         let key2 = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
         let fp2 = key2.public_key().fingerprint(HashAlg::Sha256).to_string();
 
-        // Vault has ssh-rsa for server; server negotiates ssh-ed25519 -> Unknown (NOT false MITM Mismatch).
+        // Vault has ssh-rsa for server; server negotiates ssh-ed25519 -> OtherTypeKnown
+        // (warns user that a different key type is already known for this host+port).
         let vault_known = vec![KnownHost {
             host: "box.example.com".into(),
             port: 22,
             algorithm: "ssh-rsa".into(),
             fingerprint: "SHA256:oldrsafp".into(),
         }];
+        let other = check_known_hosts(&vault_known, None, "box.example.com", 22, "ssh-ed25519", &fp1);
+        assert_eq!(other, KnownHostCheck::OtherTypeKnown("ssh-rsa (SHA256:oldrsafp)".into()));
         assert_eq!(
-            check_known_hosts(&vault_known, None, "box.example.com", 22, "ssh-ed25519", &fp1),
-            KnownHostCheck::Unknown
+            host_key_previous(other).as_deref(),
+            Some("Different key type already known: ssh-rsa (SHA256:oldrsafp)")
         );
         // Same algorithm with different fingerprint -> Mismatch.
         assert_eq!(
@@ -1157,6 +1195,11 @@ mod tests {
         assert_eq!(
             check_known_hosts(&vault_known, Some(&openssh), "box.example.com", 22, "ssh-ed25519", &fp1),
             KnownHostCheck::Matched
+        );
+        // OpenSSH known_hosts has ssh-ed25519, server presents ssh-rsa -> OtherTypeKnown.
+        assert_eq!(
+            check_known_hosts(&[], Some(&openssh), "box.example.com", 22, "ssh-rsa", "SHA256:newrsa"),
+            KnownHostCheck::OtherTypeKnown(format!("ssh-ed25519 ({fp1})"))
         );
         assert_eq!(
             check_known_hosts(&[], Some(&openssh), "custom.local", 2222, "ssh-ed25519", &fp1),
@@ -1193,6 +1236,7 @@ mod tests {
             private_key: Some("PRIVATE KEY".into()),
             passphrase: Some("pass".into()),
             use_agent: true,
+            forward_agent: false,
         };
         auth.wipe_secrets();
         assert!(auth.password.is_none());
@@ -1200,6 +1244,33 @@ mod tests {
         assert!(auth.passphrase.is_none());
         assert_eq!(auth.username, "deploy");
         assert!(auth.use_agent);
+        assert!(!auth.forward_agent);
+    }
+
+    #[test]
+    fn forward_agent_defaults_off_and_is_independent_of_use_agent() {
+        let def = Auth::default();
+        assert!(!def.forward_agent);
+        assert!(!should_forward_agent(&def, true));
+
+        // Agent authentication alone must NEVER enable agent forwarding.
+        let auth_only = Auth {
+            username: "deploy".into(),
+            use_agent: true,
+            forward_agent: false,
+            ..Default::default()
+        };
+        assert!(!should_forward_agent(&auth_only, true));
+
+        // Agent forwarding requires both explicit opt-in and an available agent.
+        let fwd = Auth {
+            username: "deploy".into(),
+            use_agent: false,
+            forward_agent: true,
+            ..Default::default()
+        };
+        assert!(!should_forward_agent(&fwd, false));
+        assert!(should_forward_agent(&fwd, true));
     }
 
     #[test]

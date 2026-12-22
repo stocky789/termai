@@ -1867,7 +1867,7 @@ impl App {
         if on {
             let live: Vec<u64> = self.sessions.iter().filter(|s| s.paused.is_none() && s.thread.id.as_ref().is_some_and(|id| ids.contains(id))).map(|s| s.id).collect();
             for sid in live {
-                self.close_session(sid);
+                self.close_session_now(sid);
             }
         }
         self.thread_sel.retain(|id| !ids.contains(id));
@@ -1878,7 +1878,7 @@ impl App {
     pub fn archive_live(&mut self, sid: u64) {
         self.save_thread_if_changed(sid);
         let id = self.sessions.iter().find(|s| s.id == sid).and_then(|s| s.thread.id.clone());
-        self.close_session(sid);
+        self.close_session_now(sid);
         if let Some(id) = id {
             self.threads.set_archived(&[id], true);
         }

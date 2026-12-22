@@ -51,7 +51,11 @@ enum Confirm {
     ForgetKnownHost(String, u16, String),
     /// Thread ids, and what the question calls them ("“Disk space”", "3 threads").
     DeleteThreads(Vec<String>, String),
+    /// Closing a session tab that still has queued follow-up messages: `(session_id, title, queued_count)`.
+    CloseSession(u64, String, usize),
     ClearHistory,
+    /// Replacing a vault that was edited while the import was being decrypted (`VaultCryptoState::ready_import`).
+    ReplaceVault,
 }
 
 /// What a thread row in History asked for.
@@ -132,12 +136,42 @@ fn forget_secret_field(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
 }
 
-#[derive(Clone, Default)]
-struct PendingEncryptedImport {
-    raw: String,
-    file_name: String,
-    pass: String,
-    error: Option<String>,
+#[derive(Default)]
+pub struct PendingEncryptedImport {
+    pub raw: String,
+    pub file_name: String,
+    pub pass: String,
+    pub error: Option<String>,
+}
+
+impl Drop for PendingEncryptedImport {
+    fn drop(&mut self) {
+        crate::credentials::wipe(&mut self.pass);
+        crate::credentials::wipe(&mut self.raw);
+    }
+}
+
+/// Encrypted vault export/import state kept on `App` (never cloned into egui `IdTypeMap`)
+/// so passphrases are wiped on close/finish and PBKDF2 runs off the UI thread.
+#[derive(Default)]
+pub struct VaultCryptoState {
+    pub export_open: bool,
+    pub export_pass: String,
+    pub export_job: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    pub pending_import: Option<PendingEncryptedImport>,
+    pub import_job: Option<std::sync::mpsc::Receiver<Result<vault::Vault, String>>>,
+    /// `Vault::revision` when the import started.
+    pub import_base: Option<[u8; 32]>,
+    /// A decrypted import that waits for the person's OK, as the vault changed meanwhile.
+    pub ready_import: Option<vault::Vault>,
+    pub message: Option<(bool, String)>,
+}
+
+impl Drop for VaultCryptoState {
+    fn drop(&mut self) {
+        crate::credentials::wipe(&mut self.export_pass);
+        self.pending_import = None;
+    }
 }
 
 /// Removes matching known-host entries by `(host, port, fingerprint)`.
@@ -156,6 +190,11 @@ fn page_col<R>(ui: &mut egui::Ui, max_w: f32, add: impl FnOnce(&mut egui::Ui) ->
 /// Asks before deleting saved threads (the sidebar's Delete…, one or a selection).
 pub(crate) fn ask_delete_threads(ctx: &egui::Context, ids: Vec<String>, what: String) {
     set_tmp(ctx, "confirm", Some(Confirm::DeleteThreads(ids, what)));
+}
+
+/// Asks before closing a session tab that still has queued follow-up messages.
+pub(crate) fn ask_close_session(ctx: &egui::Context, sid: u64, title: String, queued: usize) {
+    set_tmp(ctx, "confirm", Some(Confirm::CloseSession(sid, title, queued)));
 }
 
 /// Opens Settings on a section by key or title (also `--demo settings-<key>`, e.g. `settings-terminal`).
@@ -239,6 +278,135 @@ impl App {
         }
     }
 
+    /// Polls background PBKDF2 vault export/import workers so the UI stays responsive.
+    pub(crate) fn vault_crypto_tick(&mut self, ctx: &egui::Context) {
+        let export_ev = self.vault_crypto.export_job.as_ref().map(|rx| rx.try_recv());
+        if let Some(ev) = export_ev {
+            match ev {
+                Ok(res) => {
+                    self.vault_crypto.export_job = None;
+                    match res {
+                        Ok(p) => {
+                            self.vault_crypto.export_open = false;
+                            crate::credentials::wipe(&mut self.vault_crypto.export_pass);
+                            forget_secret_field(ctx, vault_export_pass_id());
+                            let text = format!("Encrypted export saved to {}", p.display());
+                            self.vault_crypto.message = Some((true, text.clone()));
+                            self.toast(ctx, text);
+                        }
+                        Err(e) => {
+                            let text = format!("Could not export: {e}");
+                            self.vault_crypto.message = Some((false, text.clone()));
+                            self.toast_error(ctx, text);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vault_crypto.export_job = None;
+                    let text = "Could not export: encryption worker stopped unexpectedly.".to_string();
+                    self.vault_crypto.message = Some((false, text.clone()));
+                    self.toast_error(ctx, text);
+                }
+            }
+        }
+        let import_ev = self.vault_crypto.import_job.as_ref().map(|rx| rx.try_recv());
+        if let Some(ev) = import_ev {
+            match ev {
+                Ok(res) => {
+                    self.vault_crypto.import_job = None;
+                    match res {
+                        Ok(v) => {
+                            self.vault_crypto.pending_import = None;
+                            forget_secret_field(ctx, vault_import_pass_id());
+                            let base = self.vault_crypto.import_base.take();
+                            if base.is_some() && base == self.vault.revision() {
+                                self.finish_vault_import(ctx, v);
+                            } else {
+                                self.vault_crypto.ready_import = Some(v);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(pend) = self.vault_crypto.pending_import.as_mut() {
+                                pend.error = Some(e);
+                            } else {
+                                let text = format!("Could not import: {e}");
+                                self.vault_crypto.message = Some((false, text.clone()));
+                                self.toast_error(ctx, text);
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vault_crypto.import_job = None;
+                    let text = "Could not import: decryption worker stopped unexpectedly.".to_string();
+                    if let Some(pend) = self.vault_crypto.pending_import.as_mut() {
+                        pend.error = Some(text);
+                    } else {
+                        self.vault_crypto.message = Some((false, text.clone()));
+                        self.toast_error(ctx, text);
+                    }
+                }
+            }
+        }
+        // Another question may be open; this one waits for its turn.
+        if self.vault_crypto.ready_import.is_some() && tmp::<Confirm>(ctx, "confirm").is_none() {
+            set_tmp(ctx, "confirm", Some(Confirm::ReplaceVault));
+        }
+    }
+
+    /// Decrypts an encrypted export in the background; `vault_crypto_tick` picks it up.
+    fn start_vault_import(&mut self, ctx: &egui::Context, mut raw: String, mut pass: String) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        self.vault_crypto.import_base = self.vault.revision();
+        self.vault_crypto.import_job = Some(rx);
+        std::thread::spawn(move || {
+            let res = vault::Vault::import_json_or_encrypted(&raw, Some(&pass)).map_err(|e| e.to_string()).map(|mut v| {
+                // Seals the keys for this computer; here too, off the UI thread.
+                v.unseal_keys();
+                v
+            });
+            crate::credentials::wipe(&mut pass);
+            crate::credentials::wipe(&mut raw);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Puts a decrypted import in place of the vault.
+    fn finish_vault_import(&mut self, ctx: &egui::Context, v: vault::Vault) {
+        self.vault = v;
+        let text = "Encrypted vault imported.".to_string();
+        self.vault_crypto.message = Some((true, text.clone()));
+        self.toast(ctx, text);
+        self.mark_dirty(ctx);
+    }
+
+    fn run_ssh_config_import(&mut self, ctx: &egui::Context) -> (bool, String) {
+        let (n, skipped_keys, seal_err) = import_ssh_config(&mut self.vault);
+        if n > 0 {
+            self.mark_dirty(ctx);
+        }
+        if skipped_keys > 0 {
+            let reason = seal_err.unwrap_or_else(|| "the system credential store is unavailable".into());
+            let warn = format!(
+                "Imported {n} host(s) from ~/.ssh/config. Skipped {skipped_keys} private key(s) that could not be sealed ({reason})."
+            );
+            self.toast_error(ctx, warn.clone());
+            (false, warn)
+        } else {
+            let ok = format!("Imported {n} host(s) from ~/.ssh/config");
+            self.toast(ctx, ok.clone());
+            (true, ok)
+        }
+    }
+
     fn close_editors(&mut self, ctx: &egui::Context) {
         if let Some((_, mut pw, _)) = self.host_editor.take() {
             crate::credentials::wipe(&mut pw);
@@ -275,23 +443,33 @@ impl App {
     /// A destructive action waiting for the person's OK (any screen can ask for one).
     pub(crate) fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = tmp::<Confirm>(ctx, "confirm") else { return };
-        let (title, body, action) = match &c {
-            Confirm::DeleteHost(_, t) => (format!("Delete {t}?"), "The host and its saved password are removed from this computer.", "Delete host"),
-            Confirm::DeleteGroup(g) => (format!("Delete the group {g}?"), "Its hosts stay in your vault, without a group.", "Delete group"),
-            Confirm::DeleteKey(_, t) => (format!("Delete {t}?"), "Hosts that use this key will fall back to a password.", "Delete key"),
-            Confirm::DeleteSnippet(_, t) => (format!("Delete {t}?"), "This snippet will be removed.", "Delete snippet"),
-            Confirm::DeleteRule(_, t) => (format!("Delete {t}?"), "The tunnel stops and the rule is removed.", "Delete rule"),
-            Confirm::ForgetKnownHost(host, port, _) => (format!("Forget {host}:{port}?"), "You'll be asked to check the server's fingerprint again on the next connection.", "Forget"),
-            Confirm::DeleteThreads(ids, t) if ids.len() == 1 => (format!("Delete {t}?"), "Its conversation and saved terminal output are removed from this computer.", "Delete thread"),
-            Confirm::DeleteThreads(_, t) => (format!("Delete {t}?"), "Their conversations and saved terminal output are removed from this computer.", "Delete threads"),
-            Confirm::ClearHistory => ("Clear history?".to_string(), "Every thread (AI conversations and saved terminal output) and your list of recent connections are removed from this computer. Encrypted file backups are kept separately.", "Clear history"),
+        let (title, body, action): (String, String, &str) = match &c {
+            Confirm::DeleteHost(_, t) => (format!("Delete {t}?"), "The host and its saved password are removed from this computer.".into(), "Delete host"),
+            Confirm::DeleteGroup(g) => (format!("Delete the group {g}?"), "Its hosts stay in your vault, without a group.".into(), "Delete group"),
+            Confirm::DeleteKey(_, t) => (format!("Delete {t}?"), "Hosts that use this key will fall back to a password.".into(), "Delete key"),
+            Confirm::DeleteSnippet(_, t) => (format!("Delete {t}?"), "This snippet will be removed.".into(), "Delete snippet"),
+            Confirm::DeleteRule(_, t) => (format!("Delete {t}?"), "The tunnel stops and the rule is removed.".into(), "Delete rule"),
+            Confirm::ForgetKnownHost(host, port, _) => (format!("Forget {host}:{port}?"), "You'll be asked to check the server's fingerprint again on the next connection.".into(), "Forget"),
+            Confirm::DeleteThreads(ids, t) if ids.len() == 1 => (format!("Delete {t}?"), "Its conversation and saved terminal output are removed from this computer.".into(), "Delete thread"),
+            Confirm::DeleteThreads(_, t) => (format!("Delete {t}?"), "Their conversations and saved terminal output are removed from this computer.".into(), "Delete threads"),
+            Confirm::CloseSession(_, t, n) => (
+                format!("Close {t}?"),
+                if *n == 1 {
+                    "This tab has 1 queued message waiting to be sent. Closing it will discard that message.".into()
+                } else {
+                    format!("This tab has {n} queued messages waiting to be sent. Closing it will discard them.")
+                },
+                "Close tab",
+            ),
+            Confirm::ClearHistory => ("Clear history?".to_string(), "Every thread (AI conversations and saved terminal output) and your list of recent connections are removed from this computer. Encrypted file backups are kept separately.".into(), "Clear history"),
+            Confirm::ReplaceVault => ("Replace the vault?".to_string(), "The vault changed while the import was being decrypted. Importing discards those changes.".into(), "Replace vault"),
         };
         let mut answer = None;
         let m = egui::Modal::new(tid("confirm_modal")).frame(style::dialog_frame()).backdrop_color(style::BG_BACKDROP).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new(&title).size(style::TS_TITLE).semibold().color(style::TEXT_PRIMARY));
             ui.add_space(style::SP_8);
-            ui.add(egui::Label::new(RichText::new(body).color(style::TEXT_SECONDARY)).wrap());
+            ui.add(egui::Label::new(RichText::new(body.as_str()).color(style::TEXT_SECONDARY)).wrap());
             ui.add_space(style::SP_20);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -310,6 +488,10 @@ impl App {
         let Some(yes) = answer else { return };
         set_tmp::<Confirm>(ctx, "confirm", None);
         if !yes {
+            if c == Confirm::ReplaceVault {
+                self.vault_crypto.ready_import = None;
+                self.vault_crypto.message = Some((true, "Import cancelled. The vault was not changed.".into()));
+            }
             return;
         }
         match c {
@@ -377,9 +559,18 @@ impl App {
                 self.delete_threads(&ids);
                 activity::invalidate(ctx);
             }
+            Confirm::CloseSession(id, _, _) => {
+                self.close_session_now(id);
+                return;
+            }
             Confirm::ClearHistory => {
                 self.clear_threads();
                 activity::invalidate(ctx);
+            }
+            Confirm::ReplaceVault => {
+                if let Some(v) = self.vault_crypto.ready_import.take() {
+                    self.finish_vault_import(ctx, v);
+                }
             }
         }
         self.mark_dirty(ctx);
@@ -418,9 +609,7 @@ impl App {
                                     ui.close();
                                 }
                                 if style::menu_item(ui, Some(Icon::File), "Import ~/.ssh/config", "", false).clicked() {
-                                    let n = import_ssh_config(&mut self.vault);
-                                    self.toast(&ctx, format!("Imported {n} host(s) from ~/.ssh/config"));
-                                    self.mark_dirty(&ctx);
+                                    self.run_ssh_config_import(&ctx);
                                     ui.close();
                                 }
                                 style::menu_separator(ui);
@@ -530,9 +719,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = style::SP_8;
                 let half = (w - style::SP_8) / 2.0;
                 if btn(Kind::Secondary, "Import ~/.ssh/config").icon(Icon::File).width(half).ui(ui).clicked() {
-                    let n = import_ssh_config(&mut self.vault);
-                    self.toast(&ctx, format!("Imported {n} host(s) from ~/.ssh/config"));
-                    self.mark_dirty(&ctx);
+                    self.run_ssh_config_import(&ctx);
                 }
                 if btn(Kind::Secondary, "Local terminal").icon(Icon::Terminal).width(half).ui(ui).clicked() {
                     self.open_local(&ctx);
@@ -1011,6 +1198,13 @@ impl App {
                 }
             });
         });
+        style::toggle(ui, &mut h.forward_agent, "Forward SSH agent");
+        helper(
+            ui,
+            "Lets programs on this server use your local SSH agent keys. Only enable for servers you fully trust.",
+            false,
+        );
+        ui.add_space(style::SP_12);
 
         form_section(ui, "Details");
         form_row(ui, "Label", |ui| {
@@ -2204,6 +2398,15 @@ impl App {
                 style::toggle(ui, &mut st.copy_on_select, "");
             });
             style::divider(ui);
+            srow(
+                ui,
+                "Allow terminal clipboard writes (OSC 52)",
+                "Lets terminal programs and remote hosts copy text to your clipboard using OSC 52 escape sequences. Off by default to prevent untrusted output from overwriting your clipboard.",
+                |ui| {
+                    style::toggle(ui, &mut st.osc52_clipboard, "");
+                },
+            );
+            style::divider(ui);
             srow(ui, "Blinking cursor", "", |ui| {
                 style::toggle(ui, &mut st.cursor_blink, "");
             });
@@ -2357,11 +2560,7 @@ impl App {
         let ctx = ui.ctx().clone();
         section_head(ui, "Vault & data", "Hosts, keys, snippets and settings are saved in one file on this computer.");
         let path = vault::Vault::path();
-        let mut msg: Option<(bool, String)> = None;
         let mut dirty = false;
-        let mut exp_open: bool = tmp(&ctx, "vault_exp_open").unwrap_or(false);
-        let mut exp_pass: String = tmp(&ctx, "vault_exp_pass").unwrap_or_default();
-        let mut pending_imp: Option<PendingEncryptedImport> = tmp(&ctx, "vault_imp_pending");
         group(ui, "Storage", |ui| {
             srow(ui, "Vault file", "Passwords, key passphrases and AI keys live in the system's credential store; SSH private keys in this file are encrypted with a key kept there.", |ui| {
                 ui.vertical(|ui| {
@@ -2381,59 +2580,80 @@ impl App {
                 "Saves everything except passwords, passphrases and AI keys as JSON. Use Export encrypted… to protect SSH private keys with a passphrase.",
                 |ui| {
                     ui.vertical(|ui| {
+                        let export_busy = self.vault_crypto.export_job.is_some();
                         ui.add_space(style::SP_12);
                         ui.spacing_mut().item_spacing.y = style::SP_8;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = style::SP_8;
-                            if btn(Kind::Secondary, "Export vault…").icon(Icon::Download).ui(ui).clicked() {
+                            if btn(Kind::Secondary, "Export vault…").icon(Icon::Download).enabled(!export_busy).ui(ui).clicked() {
                                 if let Some(p) = rfd::FileDialog::new().set_file_name("termai-vault.json").save_file() {
                                     let r = self.vault.export_json().map_err(std::io::Error::other).and_then(|t| vault::write_private(&p, t.as_bytes()));
-                                    msg = Some(match r {
+                                    self.vault_crypto.message = Some(match r {
                                         Ok(()) => (true, format!("Exported to {}", p.display())),
                                         Err(e) => (false, format!("Could not export: {e}")),
                                     });
                                 }
                             }
-                            if btn(if exp_open { Kind::Primary } else { Kind::Secondary }, "Export encrypted…").icon(Icon::Lock).ui(ui).clicked() {
-                                exp_open = !exp_open;
-                                if !exp_open {
-                                    crate::credentials::wipe(&mut exp_pass);
+                            if btn(if self.vault_crypto.export_open { Kind::Primary } else { Kind::Secondary }, "Export encrypted…")
+                                .icon(Icon::Lock)
+                                .enabled(!export_busy)
+                                .ui(ui)
+                                .clicked()
+                            {
+                                self.vault_crypto.export_open = !self.vault_crypto.export_open;
+                                if !self.vault_crypto.export_open {
+                                    crate::credentials::wipe(&mut self.vault_crypto.export_pass);
                                     forget_secret_field(&ctx, vault_export_pass_id());
                                 }
                             }
                         });
-                        if exp_open {
+                        if self.vault_crypto.export_open {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = style::SP_8;
-                                let r = ui.add(
-                                    style::field(&mut exp_pass, "Passphrase to encrypt export")
-                                        .id(vault_export_pass_id())
-                                        .password(true)
-                                        .desired_width(240.0),
-                                );
+                                let r = ui
+                                    .add_enabled_ui(!export_busy, |ui| {
+                                        ui.add(
+                                            style::field(&mut self.vault_crypto.export_pass, "Passphrase to encrypt export")
+                                                .id(vault_export_pass_id())
+                                                .password(true)
+                                                .desired_width(240.0),
+                                        )
+                                    })
+                                    .inner;
                                 clear_secret_undoer(&ctx, vault_export_pass_id());
-                                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let go = btn(Kind::Primary, "Save…").small().enabled(!exp_pass.is_empty()).ui(ui).clicked();
-                                if (go || enter) && !exp_pass.is_empty() {
+                                let enter = !export_busy && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let go = btn(Kind::Primary, if export_busy { "Encrypting…" } else { "Save…" })
+                                    .small()
+                                    .enabled(!export_busy && !self.vault_crypto.export_pass.is_empty())
+                                    .ui(ui)
+                                    .clicked();
+                                if (go || enter) && !export_busy && !self.vault_crypto.export_pass.is_empty() {
                                     if let Some(p) = rfd::FileDialog::new().set_file_name("termai-vault-encrypted.json").save_file() {
-                                        let r = self
-                                            .vault
-                                            .export_encrypted_json(&exp_pass)
-                                            .and_then(|t| vault::write_private(&p, t.as_bytes()).map_err(anyhow::Error::from));
-                                        msg = Some(match r {
-                                            Ok(()) => {
-                                                exp_open = false;
-                                                crate::credentials::wipe(&mut exp_pass);
-                                                forget_secret_field(&ctx, vault_export_pass_id());
-                                                (true, format!("Encrypted export saved to {}", p.display()))
+                                        let mut vault_copy = self.vault.clone();
+                                        let mut pass_copy = self.vault_crypto.export_pass.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        let ctx2 = ctx.clone();
+                                        self.vault_crypto.export_job = Some(rx);
+                                        std::thread::spawn(move || {
+                                            let res = vault_copy
+                                                .export_encrypted_json(&pass_copy)
+                                                .and_then(|t| vault::write_private(&p, t.as_bytes()).map_err(anyhow::Error::from))
+                                                .map(|()| p)
+                                                .map_err(|e| e.to_string());
+                                            crate::credentials::wipe(&mut pass_copy);
+                                            for k in &mut vault_copy.keys {
+                                                crate::credentials::wipe(&mut k.private_key);
                                             }
-                                            Err(e) => (false, format!("Could not export: {e}")),
+                                            let _ = tx.send(res);
+                                            ctx2.request_repaint();
                                         });
                                     }
                                 }
-                                if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
-                                    exp_open = false;
-                                    crate::credentials::wipe(&mut exp_pass);
+                                if export_busy {
+                                    ui.spinner();
+                                } else if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
+                                    self.vault_crypto.export_open = false;
+                                    crate::credentials::wipe(&mut self.vault_crypto.export_pass);
                                     forget_secret_field(&ctx, vault_export_pass_id());
                                 }
                             });
@@ -2445,25 +2665,21 @@ impl App {
             style::divider(ui);
             srow(ui, "Restore", "Replaces this vault with a plain or encrypted backup exported from TermAI.", |ui| {
                 ui.vertical(|ui| {
+                    let import_busy = self.vault_crypto.import_job.is_some();
                     ui.add_space(style::SP_12);
                     ui.spacing_mut().item_spacing.y = style::SP_8;
-                    if btn(Kind::Secondary, "Import vault…").icon(Icon::Upload).ui(ui).clicked() {
+                    if btn(Kind::Secondary, "Import vault…").icon(Icon::Upload).enabled(!import_busy).ui(ui).clicked() {
                         if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
                             match std::fs::read_to_string(&p) {
                                 Ok(raw) if vault::Vault::is_encrypted_export(&raw) => {
                                     let file_name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-                                    if let Some(mut old) = pending_imp.take() {
-                                        crate::credentials::wipe(&mut old.pass);
-                                    }
                                     forget_secret_field(&ctx, vault_import_pass_id());
-                                    pending_imp = Some(PendingEncryptedImport { raw, file_name, pass: String::new(), error: None });
+                                    self.vault_crypto.pending_import = Some(PendingEncryptedImport { raw, file_name, pass: String::new(), error: None });
                                 }
                                 Ok(raw) => {
-                                    if let Some(mut old) = pending_imp.take() {
-                                        crate::credentials::wipe(&mut old.pass);
-                                        forget_secret_field(&ctx, vault_import_pass_id());
-                                    }
-                                    msg = Some(match vault::Vault::import_json_or_encrypted(&raw, None) {
+                                    self.vault_crypto.pending_import = None;
+                                    forget_secret_field(&ctx, vault_import_pass_id());
+                                    self.vault_crypto.message = Some(match vault::Vault::import_json_or_encrypted(&raw, None) {
                                         Ok(v) => {
                                             self.vault = v;
                                             self.vault.migrate();
@@ -2474,56 +2690,53 @@ impl App {
                                         Err(e) => (false, format!("Not a TermAI vault: {e}")),
                                     });
                                 }
-                                Err(e) => msg = Some((false, format!("Could not read the file: {e}"))),
+                                Err(e) => self.vault_crypto.message = Some((false, format!("Could not read the file: {e}"))),
                             }
                         }
                     }
                     let mut clear_pending = false;
-                    if let Some(pend) = pending_imp.as_mut() {
-                        let mut finish = false;
-                        let mut cancel = false;
+                    let mut start_import: Option<(String, String)> = None;
+                    if let Some(pend) = self.vault_crypto.pending_import.as_mut() {
                         ui.label(RichText::new(format!("Enter the passphrase for {}", pend.file_name)).size(style::TS_SMALL).color(style::TEXT_SECONDARY));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = style::SP_8;
-                            let r = ui.add(
-                                style::field(&mut pend.pass, "Export passphrase")
-                                    .id(vault_import_pass_id())
-                                    .password(true)
-                                    .desired_width(240.0),
-                            );
+                            let r = ui
+                                .add_enabled_ui(!import_busy, |ui| {
+                                    ui.add(
+                                        style::field(&mut pend.pass, "Export passphrase")
+                                            .id(vault_import_pass_id())
+                                            .password(true)
+                                            .desired_width(240.0),
+                                    )
+                                })
+                                .inner;
                             clear_secret_undoer(&ctx, vault_import_pass_id());
-                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let go = btn(Kind::Primary, "Decrypt & import").small().enabled(!pend.pass.is_empty()).ui(ui).clicked();
-                            if (go || enter) && !pend.pass.is_empty() {
-                                match vault::Vault::import_json_or_encrypted(&pend.raw, Some(&pend.pass)) {
-                                    Ok(v) => {
-                                        self.vault = v;
-                                        self.vault.migrate();
-                                        self.vault.unseal_keys();
-                                        dirty = true;
-                                        msg = Some((true, "Encrypted vault imported.".into()));
-                                        finish = true;
-                                    }
-                                    Err(e) => {
-                                        pend.error = Some(e.to_string());
-                                    }
-                                }
+                            let enter = !import_busy && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let go = btn(Kind::Primary, if import_busy { "Decrypting…" } else { "Decrypt & import" })
+                                .small()
+                                .enabled(!import_busy && !pend.pass.is_empty())
+                                .ui(ui)
+                                .clicked();
+                            if (go || enter) && !import_busy && !pend.pass.is_empty() {
+                                pend.error = None;
+                                start_import = Some((pend.raw.clone(), pend.pass.clone()));
                             }
-                            if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
-                                cancel = true;
+                            if import_busy {
+                                ui.spinner();
+                            } else if btn(Kind::Ghost, "Cancel").small().ui(ui).clicked() {
+                                clear_pending = true;
                             }
                         });
                         if let Some(err) = &pend.error {
                             helper(ui, err, true);
                         }
-                        if finish || cancel {
-                            crate::credentials::wipe(&mut pend.pass);
-                            forget_secret_field(&ctx, vault_import_pass_id());
-                            clear_pending = true;
-                        }
+                    }
+                    if let Some((raw_copy, pass_copy)) = start_import {
+                        self.start_vault_import(&ctx, raw_copy, pass_copy);
                     }
                     if clear_pending {
-                        pending_imp = None;
+                        self.vault_crypto.pending_import = None;
+                        forget_secret_field(&ctx, vault_import_pass_id());
                     }
                     ui.add_space(style::SP_12);
                 });
@@ -2531,23 +2744,16 @@ impl App {
             style::divider(ui);
             srow(ui, "OpenSSH config", "Adds the Host entries from ~/.ssh/config.", |ui| {
                 if btn(Kind::Secondary, "Import ~/.ssh/config").icon(Icon::File).ui(ui).clicked() {
-                    let n = import_ssh_config(&mut self.vault);
-                    dirty = true;
-                    msg = Some((true, format!("Imported {n} host(s) from ~/.ssh/config")));
+                    let m = self.run_ssh_config_import(&ctx);
+                    self.vault_crypto.message = Some(m);
                 }
             });
-            if let Some((ok, m)) = tmp::<(bool, String)>(&ctx, "vault_msg") {
+            if let Some((ok, m)) = self.vault_crypto.message.as_ref() {
                 ui.add_space(style::SP_8);
-                callout(ui, if ok { Tone::Success } else { Tone::Danger }, &m);
+                callout(ui, if *ok { Tone::Success } else { Tone::Danger }, m);
                 ui.add_space(style::SP_8);
             }
         });
-        set_tmp(&ctx, "vault_exp_open", exp_open.then_some(true));
-        set_tmp(&ctx, "vault_exp_pass", exp_open.then_some(exp_pass));
-        set_tmp(&ctx, "vault_imp_pending", pending_imp);
-        if msg.is_some() {
-            set_tmp(&ctx, "vault_msg", msg);
-        }
         if dirty {
             self.mark_dirty(&ctx);
         }
@@ -4011,8 +4217,15 @@ fn extract_jump_host_name(raw: &str) -> &str {
     }
 }
 
-/// Loads a readable OpenSSH private key into `v.keys`, deduplicating against existing keys.
-fn load_or_dedup_identity_key(path: &std::path::Path, v: &mut vault::Vault) -> Option<String> {
+/// Loads a readable OpenSSH private key into `v.keys`, deduplicating against existing keys
+/// and sealing it with `seal_fn` so plaintext private keys never reach the vault file.
+fn load_or_dedup_identity_key(
+    path: &std::path::Path,
+    v: &mut vault::Vault,
+    seal_fn: &mut impl FnMut(&str) -> Result<String, String>,
+    skipped_keys: &mut std::collections::HashSet<std::path::PathBuf>,
+    seal_err: &mut Option<String>,
+) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SSH_KEY_BYTES {
         return None;
@@ -4037,11 +4250,26 @@ fn load_or_dedup_identity_key(path: &std::path::Path, v: &mut vault::Vault) -> O
         (!raw_trimmed.is_empty() && k.private_key.trim() == raw_trimmed)
             || (!pub_trimmed.is_empty() && k.public_key.trim() == pub_trimmed)
     }) {
+        crate::credentials::wipe(&mut candidate.private_key);
         return Some(existing.id.clone());
     }
-    let id = candidate.id.clone();
-    v.keys.push(candidate);
-    Some(id)
+    match seal_fn(&candidate.private_key) {
+        Ok(enc) => {
+            candidate.private_key_enc = enc;
+            candidate.problem = None;
+            let id = candidate.id.clone();
+            v.keys.push(candidate);
+            Some(id)
+        }
+        Err(e) => {
+            crate::credentials::wipe(&mut candidate.private_key);
+            skipped_keys.insert(path.to_path_buf());
+            if seal_err.is_none() {
+                *seal_err = Some(e);
+            }
+            None
+        }
+    }
 }
 
 fn parse_ssh_config_inner(
@@ -4123,7 +4351,14 @@ fn parse_ssh_config_inner(
 
 /// Parses an OpenSSH config (supporting `Host *` defaults, multi-alias `Host`, `ProxyJump`,
 /// `IdentityFile`, and `Include` with a recursion cap) and adds new hosts into `v`.
-fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path::Path, v: &mut vault::Vault) -> usize {
+/// Returns `(hosts_added, skipped_unsealed_keys, first_seal_error)`.
+fn parse_ssh_config_with_seal(
+    text: &str,
+    ssh_dir: &std::path::Path,
+    home_dir: &std::path::Path,
+    v: &mut vault::Vault,
+    mut seal_fn: impl FnMut(&str) -> Result<String, String>,
+) -> (usize, usize, Option<String>) {
     let mut visited = std::collections::HashSet::new();
     let root_cfg = ssh_dir.join("config");
     if root_cfg.is_file() {
@@ -4133,6 +4368,8 @@ fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path:
     parse_ssh_config_inner(text, ssh_dir, home_dir, 0, &mut visited, &mut acc);
 
     let mut added = 0;
+    let mut skipped_keys = std::collections::HashSet::new();
+    let mut seal_err = None;
     let mut pending_jumps: Vec<(usize, String)> = Vec::new();
     for alias in &acc.order {
         if v.hosts.iter().any(|x| x.label == *alias) {
@@ -4160,13 +4397,10 @@ fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path:
         let mut first_unloaded: Option<std::path::PathBuf> = None;
         for id_raw in entry.identity_files.iter().chain(acc.defaults.identity_files.iter()) {
             let path = expand_ssh_path(id_raw, ssh_dir, home_dir);
-            let loaded = load_or_dedup_identity_key(&path, v).or_else(|| {
-                if path.extension().and_then(|e| e.to_str()) == Some("pub") {
-                    load_or_dedup_identity_key(&path.with_extension(""), v)
-                } else {
-                    None
-                }
-            });
+            let mut loaded = load_or_dedup_identity_key(&path, v, &mut seal_fn, &mut skipped_keys, &mut seal_err);
+            if loaded.is_none() && path.extension().and_then(|e| e.to_str()) == Some("pub") {
+                loaded = load_or_dedup_identity_key(&path.with_extension(""), v, &mut seal_fn, &mut skipped_keys, &mut seal_err);
+            }
             if let Some(kid) = loaded {
                 key_id = Some(kid);
                 break;
@@ -4217,19 +4451,20 @@ fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path:
     if added > 0 && !v.groups.contains(&"SSH config".to_string()) {
         v.groups.push("SSH config".into());
     }
-    added
+    (added, skipped_keys.len(), seal_err)
+}
+
+#[cfg(test)]
+fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, home_dir: &std::path::Path, v: &mut vault::Vault) -> usize {
+    parse_ssh_config_with_seal(text, ssh_dir, home_dir, v, vault::seal).0
 }
 
 /// Reads Host blocks from ~/.ssh/config (HostName, User, Port, ProxyJump, IdentityFile, Include).
-fn import_ssh_config(v: &mut vault::Vault) -> usize {
-    let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else { return 0 };
+fn import_ssh_config(v: &mut vault::Vault) -> (usize, usize, Option<String>) {
+    let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else { return (0, 0, None) };
     let ssh_dir = home.join(".ssh");
-    let Ok(text) = std::fs::read_to_string(ssh_dir.join("config")) else { return 0 };
-    let added = parse_ssh_config(&text, &ssh_dir, &home, v);
-    if !cfg!(test) {
-        v.unseal_keys();
-    }
-    added
+    let Ok(text) = std::fs::read_to_string(ssh_dir.join("config")) else { return (0, 0, None) };
+    parse_ssh_config_with_seal(&text, &ssh_dir, &home, v, vault::seal)
 }
 
 #[cfg(test)]
@@ -4257,6 +4492,64 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// An app importing a backup (host "imported"), once the decryption has finished:
+    /// `edit` runs while it is still going.
+    fn import_with(edit: impl FnOnce(&mut App)) -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let opts = crate::Options { demo: Some("test".into()), ..Default::default() };
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), opts);
+        let backup = vault::Vault { hosts: vec![vault::Host { label: "imported".into(), ..Default::default() }], ..Default::default() };
+        let raw = backup.export_encrypted_json("pw").unwrap();
+        app.start_vault_import(&ctx, raw, "pw".into());
+        edit(&mut app);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.vault_crypto.import_job.is_some() {
+            assert!(std::time::Instant::now() < end, "the import never finished");
+            app.vault_crypto_tick(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (app, ctx)
+    }
+
+    /// One frame of the confirm dialog, answered with Escape when `cancel`.
+    fn confirm_frame(app: &mut App, ctx: &egui::Context, cancel: bool) {
+        let mut input = egui::RawInput::default();
+        if cancel {
+            input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+        }
+        let mut out = ctx.run_ui(input, |ui| app.confirm_dialog(&ui.ctx().clone()));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn import_replaces_an_unchanged_vault() {
+        let (app, ctx) = import_with(|_| {});
+        assert_eq!(app.vault.hosts.len(), 1);
+        assert_eq!(app.vault.hosts[0].label, "imported");
+        assert!(app.vault_crypto.ready_import.is_none() && tmp::<Confirm>(&ctx, "confirm").is_none());
+    }
+
+    #[test]
+    fn import_asks_before_discarding_edits_made_meanwhile() {
+        let edit = |app: &mut App| app.vault.hosts.push(vault::Host { label: "added meanwhile".into(), ..Default::default() });
+        let kept = |app: &App| app.vault.hosts.iter().any(|h| h.label == "added meanwhile");
+        let (mut app, ctx) = import_with(edit);
+        assert!(kept(&app), "the edit must survive until the person decides");
+        assert!(tmp::<Confirm>(&ctx, "confirm") == Some(Confirm::ReplaceVault));
+        // Cancelled: the edit stays and the import is gone.
+        confirm_frame(&mut app, &ctx, false);
+        confirm_frame(&mut app, &ctx, true);
+        assert!(kept(&app) && app.vault_crypto.ready_import.is_none());
+        app.vault_crypto_tick(&ctx);
+        assert!(tmp::<Confirm>(&ctx, "confirm").is_none(), "asked once");
+
+        // A question that is already open isn't replaced.
+        let (mut app, ctx) = import_with(|app| edit(app));
+        set_tmp(&ctx, "confirm", Some(Confirm::ClearHistory));
+        app.vault_crypto_tick(&ctx);
+        assert!(tmp::<Confirm>(&ctx, "confirm") == Some(Confirm::ClearHistory));
     }
 
     #[test]
@@ -4416,6 +4709,7 @@ Host gamma
         let n = parse_ssh_config(cfg, &ssh_dir, &td.0, &mut v);
         assert_eq!(n, 3);
         assert_eq!(v.keys.len(), 1, "shared IdentityFile must be deduplicated");
+        assert!(!v.keys[0].private_key_enc.is_empty(), "imported private key must be sealed");
 
         let alpha = v.hosts.iter().find(|h| h.label == "alpha").unwrap();
         let beta = v.hosts.iter().find(|h| h.label == "beta").unwrap();
@@ -4437,6 +4731,32 @@ Host lonely
         assert_eq!(lonely.key_id, None);
         assert!(lonely.notes.contains("missing_only_key"), "notes: {}", lonely.notes);
         assert_eq!(v.keys.len(), 1);
+    }
+
+    #[test]
+    fn parse_ssh_config_skips_unsealable_private_keys() {
+        let td = TestDir::new("unsealable");
+        let ssh_dir = td.0.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let key = generate_key("ed25519").expect("generate ed25519 test key");
+        let key_path = ssh_dir.join("id_unsealable");
+        std::fs::write(&key_path, &key.private_key).unwrap();
+
+        let cfg = r#"
+Host alpha beta
+    HostName 10.0.0.10
+    IdentityFile ~/.ssh/id_unsealable
+"#;
+        let mut v = vault::Vault::default();
+        let (added, skipped, err) = parse_ssh_config_with_seal(cfg, &ssh_dir, &td.0, &mut v, |_| Err("system keychain unavailable".to_string()));
+        assert_eq!(added, 2);
+        assert_eq!(skipped, 1, "same unsealable key path should be counted once");
+        assert_eq!(err.as_deref(), Some("system keychain unavailable"));
+        assert!(v.keys.is_empty(), "unsealable private keys must never be stored in plaintext");
+        for host in &v.hosts {
+            assert_eq!(host.key_id, None);
+            assert!(host.notes.contains("id_unsealable"), "notes: {}", host.notes);
+        }
     }
 
     #[test]

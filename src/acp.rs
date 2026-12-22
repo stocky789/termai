@@ -344,6 +344,25 @@ impl JobStore {
         self.map.iter()
     }
 
+    fn evict_where<F>(&mut self, to_drop: &mut usize, mut pred: F)
+    where
+        F: FnMut(&str, &Job) -> bool,
+    {
+        if *to_drop == 0 {
+            return;
+        }
+        let mut kept = VecDeque::with_capacity(self.order.len());
+        while let Some(k) = self.order.pop_front() {
+            if *to_drop > 0 && self.map.get(&k).is_some_and(|j| pred(&k, j)) {
+                self.map.remove(&k);
+                *to_drop -= 1;
+                continue;
+            }
+            kept.push_back(k);
+        }
+        self.order = kept;
+    }
+
     fn prune(&mut self) {
         self.order.retain(|k| self.map.contains_key(k));
         let finished_count = self.map.iter().filter(|(k, j)| j.finished() || k.starts_with("released-")).count();
@@ -351,28 +370,11 @@ impl JobStore {
             return;
         }
         let mut to_drop = finished_count - MAX_RETAINED_FINISHED_JOBS;
-        let mut kept = VecDeque::with_capacity(self.order.len());
-        while let Some(k) = self.order.pop_front() {
-            if to_drop > 0 && self.map.get(&k).is_some_and(|j| j.finished()) {
-                self.map.remove(&k);
-                to_drop -= 1;
-                continue;
-            }
-            kept.push_back(k);
-        }
-        if to_drop > 0 {
-            let mut kept2 = VecDeque::with_capacity(kept.len());
-            while let Some(k) = kept.pop_front() {
-                if to_drop > 0 && k.starts_with("released-") {
-                    self.map.remove(&k);
-                    to_drop -= 1;
-                    continue;
-                }
-                kept2.push_back(k);
-            }
-            kept = kept2;
-        }
-        self.order = kept;
+        // Evict UI-only `released-*` entries first (finished, then any still winding down)
+        // so agent-owned `term-*` and MCP `run_command` jobs keep their output as long as possible.
+        self.evict_where(&mut to_drop, |k, j| k.starts_with("released-") && j.finished());
+        self.evict_where(&mut to_drop, |k, _| k.starts_with("released-"));
+        self.evict_where(&mut to_drop, |k, j| !k.starts_with("released-") && j.finished());
     }
 }
 
@@ -1947,8 +1949,7 @@ pub fn win_cmd_escape(s: &str) -> String {
             match ch {
                 '\0' | '\r' | '\n' => out.push(' '),
                 '"' => out.push_str("\"\""),
-                '%' => out.push_str("%%"),
-                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '!' => {
+                '^' | '&' | '|' | '%' | '<' | '>' | '(' | ')' | '!' => {
                     out.push('"');
                     out.push('^');
                     out.push(ch);
@@ -2013,10 +2014,91 @@ enum LocalExec {
     Direct { program: String, args: Vec<String>, cwd: Option<String> },
 }
 
-/// Decides how to invoke a `Target::Local` command cleanly: explicit `args` run the
-/// executable directly without shell concatenation (except Windows `cmd.exe` builtins,
-/// which use `win_cmd_escape`); `cwd` is always passed via `Command::current_dir`.
-fn build_local_exec(params: &Value, windows: bool) -> LocalExec {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WinProgramKind {
+    /// Directly runnable executable (`.exe`, `.com`).
+    Direct,
+    /// Batch/script shim (`.cmd`, `.bat`, etc.) that must run through `cmd /S /C`.
+    Batch(std::path::PathBuf),
+    /// Not found on disk.
+    NotFound,
+}
+
+fn win_pathext(raw: Option<&str>) -> Vec<String> {
+    let exts: Vec<String> = raw
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with('.') { lower } else { format!(".{lower}") }
+        })
+        .collect();
+    if exts.is_empty() {
+        vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]
+    } else {
+        exts
+    }
+}
+
+fn classify_win_program(path: std::path::PathBuf) -> WinProgramKind {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "exe" | "com") {
+        WinProgramKind::Direct
+    } else {
+        WinProgramKind::Batch(path)
+    }
+}
+
+/// Resolves a Windows command name against `cwd`, `dirs` (from `PATH`), and `pathext`.
+/// Bare names never match extensionless files (such as npm's POSIX shims next to `.cmd`).
+fn resolve_win_program_in(program: &str, cwd: Option<&str>, dirs: &[std::path::PathBuf], pathext: &[String]) -> WinProgramKind {
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".com") {
+        return WinProgramKind::Direct;
+    }
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return WinProgramKind::Batch(std::path::PathBuf::from(program));
+    }
+    if program.contains('/') || program.contains('\\') || std::path::Path::new(program).is_absolute() {
+        let base = if std::path::Path::new(program).is_absolute() {
+            std::path::PathBuf::from(program)
+        } else if let Some(dir) = cwd {
+            std::path::Path::new(dir).join(program)
+        } else {
+            std::path::PathBuf::from(program)
+        };
+        for ext in pathext {
+            let mut os = base.as_os_str().to_os_string();
+            os.push(ext);
+            let cand = std::path::PathBuf::from(os);
+            if cand.is_file() {
+                return classify_win_program(cand);
+            }
+        }
+        return if base.is_file() { classify_win_program(base) } else { WinProgramKind::NotFound };
+    }
+    let cwd_dir = cwd.map(std::path::PathBuf::from);
+    for dir in cwd_dir.iter().chain(dirs.iter()) {
+        for ext in pathext {
+            let cand = dir.join(format!("{program}{ext}"));
+            if cand.is_file() {
+                return classify_win_program(cand);
+            }
+        }
+    }
+    WinProgramKind::NotFound
+}
+
+fn resolve_win_program(program: &str, cwd: Option<&str>) -> WinProgramKind {
+    let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let pathext_raw = std::env::var("PATHEXT").ok();
+    let pathext = win_pathext(pathext_raw.as_deref());
+    resolve_win_program_in(program, cwd, &dirs, &pathext)
+}
+
+fn build_local_exec_with(params: &Value, windows: bool, resolve: impl Fn(&str, Option<&str>) -> WinProgramKind) -> LocalExec {
     let cmd = params["command"].as_str().unwrap_or("").to_string();
     let args: Vec<String> = params["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let cwd = params["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_string);
@@ -2024,9 +2106,25 @@ fn build_local_exec(params: &Value, windows: bool) -> LocalExec {
         LocalExec::Shell { line: cmd, cwd }
     } else if windows && is_win_cmd_builtin(&cmd) {
         LocalExec::Shell { line: win_cmd_join(&cmd, &args), cwd }
+    } else if windows {
+        match resolve(&cmd, cwd.as_deref()) {
+            WinProgramKind::Batch(resolved) => {
+                let target = resolved.to_string_lossy();
+                LocalExec::Shell { line: win_cmd_join(&target, &args), cwd }
+            }
+            WinProgramKind::Direct | WinProgramKind::NotFound => LocalExec::Direct { program: cmd, args, cwd },
+        }
     } else {
         LocalExec::Direct { program: cmd, args, cwd }
     }
+}
+
+/// Decides how to invoke a `Target::Local` command cleanly: explicit `args` run the
+/// executable directly without shell concatenation (except Windows `cmd.exe` builtins
+/// and `.cmd`/`.bat` shims resolved via `PATHEXT`, which use `win_cmd_escape`);
+/// `cwd` is always passed via `Command::current_dir`.
+fn build_local_exec(params: &Value, windows: bool) -> LocalExec {
+    build_local_exec_with(params, windows, resolve_win_program)
 }
 
 /// The command line to run: command plus quoted arguments, in the requested folder.
@@ -2277,6 +2375,7 @@ async fn clear_sftp(sh: &Shared, bad: &Arc<russh_sftp::client::SftpSession>) {
 }
 
 async fn read_local_file(path: &str, max: u64) -> anyhow::Result<String> {
+    crate::agent_files::check_local_access(&crate::agent_files::Host::Local, path).map_err(anyhow::Error::msg)?;
     let md = tokio::fs::metadata(path).await?;
     if !md.is_file() {
         anyhow::bail!("expected a regular file");
@@ -3029,12 +3128,30 @@ mod tests {
     }
 
     #[test]
+    fn acp_local_file_ops_block_termai_backups() {
+        let bak = crate::agent_files::recovery::backups_dir().join(format!("acp-guard-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(bak.parent().unwrap()).unwrap();
+        std::fs::write(&bak, b"sealed").unwrap();
+        let bak_str = bak.to_string_lossy().to_string();
+
+        runtime().block_on(async {
+            let err = read_local_file(&bak_str, 1024).await.unwrap_err().to_string();
+            assert!(err.contains("blocked"), "{err}");
+            let err = crate::agent_files::write_text(&crate::agent_files::Host::Local, &bak_str, "pwn").await.unwrap_err();
+            assert!(err.contains("blocked"), "{err}");
+        });
+        assert_eq!(std::fs::read(&bak).unwrap(), b"sealed");
+        let _ = std::fs::remove_file(&bak);
+    }
+
+    #[test]
     fn windows_build_command_and_local_exec_escape_metacharacters() {
         assert_eq!(win_cmd_escape("plain_arg-1.txt"), "plain_arg-1.txt");
         assert_eq!(win_cmd_escape("a&b|c^d%e<f>g"), "a^&b^|c^^d^%e^<f^>g");
+        assert_eq!(win_cmd_escape("50% done"), r#""50"^%" done""#);
         let quoted = win_cmd_escape("hello & %PATH% \"x\"");
         assert!(quoted.starts_with('"') && quoted.ends_with('"'), "{quoted}");
-        assert!(quoted.contains("^&") && quoted.contains("%%") && quoted.contains("\"\""), "{quoted}");
+        assert!(quoted.contains("^&") && quoted.contains("\"^%\"") && !quoted.contains("%%") && quoted.contains("\"\""), "{quoted}");
 
         let p = json!({
             "command": "git",
@@ -3043,7 +3160,7 @@ mod tests {
         });
         let line = build_command_for(&p, "C:\\Users\\me", false, None, true);
         assert!(line.starts_with("cd /d \"C:\\Users\\me\\a \"^&\" b\" && git commit -m "), "{line}");
-        assert!(line.contains("^&") && line.contains("^|") && line.contains("%%"), "{line}");
+        assert!(line.contains("^&") && line.contains("^|") && line.contains("\"^%\"") && !line.contains("%%"), "{line}");
 
         // External executable with args runs directly without cmd /C concatenation.
         assert_eq!(
@@ -3071,6 +3188,58 @@ mod tests {
     }
 
     #[test]
+    fn windows_local_exec_routes_cmd_bat_shims_through_shell() {
+        let dir = std::env::temp_dir().join(format!("termai-winexec-{}", uuid::Uuid::new_v4().simple()));
+        let bin = dir.join("bin");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        // Extensionless POSIX shim next to `.cmd` (as npm installs) must resolve to `.cmd`.
+        std::fs::write(bin.join("npm"), "#!/bin/sh\n").unwrap();
+        let npm_cmd = bin.join("npm.cmd");
+        std::fs::write(&npm_cmd, "@echo off\r\n").unwrap();
+        let tool_bat = bin.join("tool.bat");
+        std::fs::write(&tool_bat, "@echo off\r\n").unwrap();
+        let real_exe = bin.join("real.exe");
+        std::fs::write(&real_exe, b"MZ").unwrap();
+        let cwd_bat = work.join("gradlew.bat");
+        std::fs::write(&cwd_bat, "@echo off\r\n").unwrap();
+
+        let pathext = win_pathext(Some(".COM;.EXE;.BAT;.CMD"));
+        let dirs = vec![bin.clone()];
+        let resolve = |prog: &str, cwd: Option<&str>| resolve_win_program_in(prog, cwd, &dirs, &pathext);
+
+        assert_eq!(resolve("npm", None), WinProgramKind::Batch(npm_cmd.clone()));
+        assert_eq!(resolve("tool", None), WinProgramKind::Batch(tool_bat.clone()));
+        assert_eq!(resolve("real", None), WinProgramKind::Direct);
+        assert_eq!(resolve("missing", None), WinProgramKind::NotFound);
+        assert_eq!(resolve("gradlew", work.to_str()), WinProgramKind::Batch(cwd_bat.clone()));
+        assert_eq!(resolve("custom.cmd", None), WinProgramKind::Batch(std::path::PathBuf::from("custom.cmd")));
+        assert_eq!(resolve("custom.exe", None), WinProgramKind::Direct);
+
+        let npm_params = json!({"command": "npm", "args": ["run", "a & %PATH%"], "cwd": work});
+        assert_eq!(
+            build_local_exec_with(&npm_params, true, resolve),
+            LocalExec::Shell {
+                line: win_cmd_join(&npm_cmd.to_string_lossy(), &["run".into(), "a & %PATH%".into()]),
+                cwd: Some(work.to_string_lossy().to_string()),
+            }
+        );
+
+        let exe_params = json!({"command": "real", "args": ["--version"], "cwd": work});
+        assert_eq!(
+            build_local_exec_with(&exe_params, true, resolve),
+            LocalExec::Direct {
+                program: "real".into(),
+                args: vec!["--version".into()],
+                cwd: Some(work.to_string_lossy().to_string()),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn job_store_bounds_finished_and_released_jobs() {
         let mut store = JobStore::default();
         // Keep an active running job to verify running jobs are never evicted.
@@ -3091,6 +3260,60 @@ mod tests {
         }
         for i in 10..total {
             assert!(store.get(&format!("released-term-{i}")).is_some(), "expected released-term-{i} retained");
+        }
+    }
+
+    #[test]
+    fn job_store_evicts_released_before_owned_finished_jobs() {
+        let mut store = JobStore::default();
+        let running = Arc::new(Job { command: "sleep".into(), ..Default::default() });
+        store.insert("term-running".into(), running);
+
+        // Insert older agent-owned finished jobs (`term-*` / MCP `run_command`).
+        let owned = 6;
+        for i in 0..owned {
+            let j = Arc::new(Job { command: format!("owned-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("term-owned-{i}"), j);
+        }
+
+        // Insert enough newer `released-*` jobs to exceed MAX_RETAINED_FINISHED_JOBS.
+        let released = MAX_RETAINED_FINISHED_JOBS + 4;
+        for i in 0..released {
+            let j = Arc::new(Job { command: format!("rel-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("released-term-{i}"), j);
+        }
+
+        assert!(store.get("term-running").is_some(), "running job must be retained");
+        // Every older owned job must survive while `released-*` entries are available to evict.
+        for i in 0..owned {
+            assert!(store.get(&format!("term-owned-{i}")).is_some(), "owned term-owned-{i} must not be evicted before released-* jobs");
+        }
+        let evicted_released = owned + 4;
+        for i in 0..evicted_released {
+            assert!(store.get(&format!("released-term-{i}")).is_none(), "expected released-term-{i} evicted first");
+        }
+        for i in evicted_released..released {
+            assert!(store.get(&format!("released-term-{i}")).is_some(), "expected newest released-term-{i} retained");
+        }
+
+        // Once enough owned finished jobs are inserted to clear all `released-*` entries,
+        // the oldest owned finished jobs are finally evicted to honor the cap.
+        for i in owned..(MAX_RETAINED_FINISHED_JOBS + 5) {
+            let j = Arc::new(Job { command: format!("owned-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("term-owned-{i}"), j);
+        }
+        assert!(store.get("term-running").is_some());
+        for i in 0..released {
+            assert!(store.get(&format!("released-term-{i}")).is_none(), "all released-* must be evicted before any owned job");
+        }
+        for i in 0..5 {
+            assert!(store.get(&format!("term-owned-{i}")).is_none(), "oldest owned term-owned-{i} should be evicted once cap is exceeded with no released-* left");
+        }
+        for i in 5..(MAX_RETAINED_FINISHED_JOBS + 5) {
+            assert!(store.get(&format!("term-owned-{i}")).is_some(), "newest owned term-owned-{i} must be retained");
         }
     }
 

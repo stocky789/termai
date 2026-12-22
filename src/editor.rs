@@ -10,6 +10,7 @@
 //! tabs line up with the indent guides but a tab after other text is not aligned
 //! to the next stop. The status bar's column counts real tab stops.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,8 +29,10 @@ pub const MAX_EDIT_BYTES: u64 = 5 * 1024 * 1024;
 const TAB_W: usize = 4;
 /// Editor font size.
 const FONT_SIZE: f32 = 13.0;
-/// Maximum snapshots kept in the undo stack.
+/// Maximum entries kept in the undo/redo stacks.
 const MAX_UNDO: usize = 200;
+/// Maximum combined byte budget for undo and redo stacks (16 MiB).
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
 /// Typing edits closer than this (in seconds) may coalesce into one undo step.
 const UNDO_COALESCE_SECS: f64 = 0.8;
 /// Unchanged lines shown around each change in the review diff.
@@ -1695,12 +1698,70 @@ fn highlight_job(text: &str, lang: Lang, font: FontId, wrap_w: f32, dark: bool) 
 // The editor
 // =====================================================================
 
-/// One undo/redo snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
-    text: String,
-    cursor: (usize, usize),
-    eol: Eol,
+/// Computes the minimal UTF-8-safe changed byte range `(start, old_end, new_end)`
+/// such that `old[..start] == new[..start]` and `old[old_end..] == new[new_end..]`.
+/// Returns `None` when `old == new`.
+fn diff_range(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let min_len = ob.len().min(nb.len());
+
+    // Fast chunked common-prefix scan so large files aren't scanned byte by byte.
+    let mut prefix = 0;
+    const CHUNK: usize = 64;
+    while prefix + CHUNK <= min_len && ob[prefix..prefix + CHUNK] == nb[prefix..prefix + CHUNK] {
+        prefix += CHUNK;
+    }
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    if prefix == ob.len() && prefix == nb.len() {
+        return None;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let max_suffix = (ob.len() - prefix).min(nb.len() - prefix);
+    let mut suffix = 0;
+    while suffix + CHUNK <= max_suffix
+        && ob[ob.len() - suffix - CHUNK..ob.len() - suffix]
+            == nb[nb.len() - suffix - CHUNK..nb.len() - suffix]
+    {
+        suffix += CHUNK;
+    }
+    while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let mut old_end = ob.len() - suffix;
+    let mut new_end = nb.len() - suffix;
+    while old_end < ob.len() && (!old.is_char_boundary(old_end) || !new.is_char_boundary(new_end)) {
+        old_end += 1;
+        new_end += 1;
+    }
+    Some((prefix, old_end, new_end))
+}
+
+/// One compact undo/redo edit diff (stores only the replaced and inserted slices).
+#[derive(Debug, PartialEq, Eq)]
+struct UndoEntry {
+    /// Byte offset where the edit starts (UTF-8 char boundary).
+    start: usize,
+    /// Text removed by the edit (restored on undo).
+    removed: String,
+    /// Text inserted by the edit (re-applied on redo).
+    inserted: String,
+    before_cursor: (usize, usize),
+    after_cursor: (usize, usize),
+    before_eol: Eol,
+    after_eol: Eol,
+}
+
+impl UndoEntry {
+    fn mem_bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len() + std::mem::size_of::<Self>()
+    }
 }
 
 /// Cache key for the highlighted `LayoutJob` and laid-out `Galley`.
@@ -1789,9 +1850,11 @@ pub struct Editor {
     /// The text at the end of the previous frame/edit (used to capture TextEdit typing for undo).
     prev_text: String,
     prev_cursor: (usize, usize),
-    /// Unified undo and redo stacks covering typing, smart keys, replace, and revert.
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    /// Unified compact-diff undo and redo stacks covering typing, smart keys, replace, revert and reload.
+    undo: VecDeque<UndoEntry>,
+    redo: VecDeque<UndoEntry>,
+    undo_bytes: usize,
+    redo_bytes: usize,
     /// Timestamp and kind of the last typing edit (for coalescing typing bursts).
     last_typing: Option<(f64, bool)>,
     /// The last loaded or saved text.
@@ -1845,8 +1908,10 @@ impl Editor {
             indent: detect_indent(&d.text),
             prev_text: d.text.clone(),
             prev_cursor: (0, 0),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            undo_bytes: 0,
+            redo_bytes: 0,
             last_typing: None,
             base: d.text.clone(),
             text: d.text,
@@ -1923,17 +1988,26 @@ impl Editor {
     }
 
     /// Replace the content from disk (after Reload) — becomes the baseline; Err like `new`.
+    /// If the editor had unsaved changes, they are preserved on the undo stack so Ctrl+Z can recover them.
     pub fn reload(&mut self, bytes: &[u8]) -> Result<(), String> {
         let d = decode(bytes)?;
+        let was_dirty = self.dirty;
+        let before_cursor = self.cursor;
+        let before_eol = self.eol;
+        let pending_undo = if was_dirty {
+            match diff_range(&self.text, &d.text) {
+                Some((s, oe, ne)) => Some((s, self.text[s..oe].to_string(), d.text[s..ne].to_string())),
+                None if before_eol != d.eol => Some((0, String::new(), String::new())),
+                None => None,
+            }
+        } else {
+            None
+        };
         self.lang = Lang::detect(&self.path, &d.text);
         self.indent = detect_indent(&d.text);
         self.base = d.text.clone();
         self.text = d.text;
         self.prev_text = self.text.clone();
-        self.prev_cursor = self.cursor;
-        self.undo.clear();
-        self.redo.clear();
-        self.last_typing = None;
         (self.eol, self.base_eol) = (d.eol, d.eol);
         self.final_newline = d.final_newline;
         self.bom = d.bom;
@@ -1943,59 +2017,171 @@ impl Editor {
         self.ver += 1;
         self.base_ver += 1;
         self.refresh();
+        let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+        self.cursor = after_cursor;
+        self.prev_cursor = after_cursor;
+        if let Some((start, removed, inserted)) = pending_undo {
+            self.push_undo_entry(UndoEntry {
+                start,
+                removed,
+                inserted,
+                before_cursor,
+                after_cursor,
+                before_eol,
+                after_eol: self.eol,
+            });
+        } else {
+            self.undo.clear();
+            self.redo.clear();
+            self.undo_bytes = 0;
+            self.redo_bytes = 0;
+            self.last_typing = None;
+        }
         self.sel = Some(self.cursor);
         Ok(())
     }
 
     /// Replaces the edited text (not the baseline), as if typed; for `--demo` screenshots.
     pub fn set_text(&mut self, text: &str) {
-        self.push_undo_snapshot();
-        self.text = text.replace("\r\n", "\n");
-        self.sync_shadow();
-        self.ver += 1;
-        self.refresh();
-        self.sel = Some(self.cursor);
+        let new_text = text.replace("\r\n", "\n");
+        let before_cursor = self.cursor;
+        if let Some((s, oe, ne)) = diff_range(&self.text, &new_text) {
+            let removed = self.text[s..oe].to_string();
+            let inserted = new_text[s..ne].to_string();
+            self.text = new_text;
+            self.ver += 1;
+            self.refresh();
+            let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+            self.cursor = after_cursor;
+            self.push_undo_entry(UndoEntry {
+                start: s,
+                removed,
+                inserted,
+                before_cursor,
+                after_cursor,
+                before_eol: self.eol,
+                after_eol: self.eol,
+            });
+            self.sync_shadow();
+            self.sel = Some(self.cursor);
+        }
     }
 
-    /// Pushes the current state as a discrete undo step and clears redo.
-    fn push_undo_snapshot(&mut self) {
-        let snap = Snapshot { text: self.text.clone(), cursor: self.cursor, eol: self.eol };
-        if self.undo.last() != Some(&snap) {
-            if self.undo.len() >= MAX_UNDO {
-                self.undo.remove(0);
+    fn trim_undo_budget(&mut self) {
+        while self.undo.len() > MAX_UNDO {
+            if let Some(old) = self.undo.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
             }
-            self.undo.push(snap);
         }
+        while self.redo.len() > MAX_UNDO {
+            if let Some(old) = self.redo.pop_front() {
+                self.redo_bytes = self.redo_bytes.saturating_sub(old.mem_bytes());
+            }
+        }
+        while self.undo_bytes + self.redo_bytes > MAX_UNDO_BYTES {
+            if self.undo.len() > 1 && self.undo_bytes >= self.redo_bytes {
+                if let Some(old) = self.undo.pop_front() {
+                    self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else if self.redo.len() > 1 {
+                if let Some(old) = self.redo.pop_front() {
+                    self.redo_bytes = self.redo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else if self.undo.len() > 1 {
+                if let Some(old) = self.undo.pop_front() {
+                    self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_undo_only(&mut self, entry: UndoEntry) {
+        self.undo_bytes += entry.mem_bytes();
+        self.undo.push_back(entry);
+        self.trim_undo_budget();
+    }
+
+    fn push_redo_entry(&mut self, entry: UndoEntry) {
+        self.redo_bytes += entry.mem_bytes();
+        self.redo.push_back(entry);
+        self.trim_undo_budget();
+    }
+
+    /// Pushes a discrete edit diff onto the undo stack and clears redo.
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
         self.redo.clear();
+        self.redo_bytes = 0;
         self.last_typing = None;
+        self.push_undo_only(entry);
     }
 
     /// Records a typing change made directly by egui's `TextEdit`, coalescing rapid
-    /// same-direction single-character edits into one undo step.
+    /// contiguous same-direction single-character edits into one undo step.
     fn record_typing_edit(&mut self, now: f64) {
-        if self.text == self.prev_text {
+        let Some((start, old_end, new_end)) = diff_range(&self.prev_text, &self.text) else {
             return;
-        }
-        let is_insert = self.text.len() > self.prev_text.len();
-        let len_diff = self.text.len().abs_diff(self.prev_text.len());
-        let is_single_char = len_diff > 0 && len_diff <= 4;
-        let nl_diff = self.text.bytes().filter(|&b| b == b'\n').count() != self.prev_text.bytes().filter(|&b| b == b'\n').count();
-        let coalesce = is_single_char
-            && !nl_diff
-            && self.last_typing.is_some_and(|(t, was_ins)| was_ins == is_insert && now - t <= UNDO_COALESCE_SECS)
-            && !self.undo.is_empty();
-        if !coalesce {
-            let snap = Snapshot { text: std::mem::take(&mut self.prev_text), cursor: self.prev_cursor, eol: self.eol };
-            if self.undo.last() != Some(&snap) {
-                if self.undo.len() >= MAX_UNDO {
-                    self.undo.remove(0);
+        };
+        let removed = self.prev_text[start..old_end].to_string();
+        let inserted = self.text[start..new_end].to_string();
+        self.prev_text.replace_range(start..old_end, &inserted);
+
+        let has_nl = removed.contains('\n') || inserted.contains('\n');
+        let single_insert = removed.is_empty() && inserted.chars().count() == 1;
+        let single_delete = inserted.is_empty() && removed.chars().count() == 1;
+        let is_single_char = single_insert || single_delete;
+        let is_insert = single_insert;
+        let can_coalesce = is_single_char
+            && !has_nl
+            && self.last_typing.is_some_and(|(t, was_ins)| was_ins == is_insert && now - t <= UNDO_COALESCE_SECS);
+
+        let mut coalesced = false;
+        if can_coalesce {
+            if let Some(last) = self.undo.back_mut() {
+                if last.after_eol == self.eol {
+                    if single_insert && last.removed.is_empty() && start == last.start + last.inserted.len() {
+                        last.inserted.push_str(&inserted);
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += inserted.len();
+                        coalesced = true;
+                    } else if single_delete && last.inserted.is_empty() && start + removed.len() == last.start {
+                        // Contiguous Backspace.
+                        last.removed.insert_str(0, &removed);
+                        last.start = start;
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += removed.len();
+                        coalesced = true;
+                    } else if single_delete && last.inserted.is_empty() && start == last.start {
+                        // Contiguous forward Delete.
+                        last.removed.push_str(&removed);
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += removed.len();
+                        coalesced = true;
+                    }
                 }
-                self.undo.push(snap);
             }
         }
-        self.redo.clear();
-        self.last_typing = if is_single_char && !nl_diff { Some((now, is_insert)) } else { None };
-        self.sync_shadow();
+
+        if coalesced {
+            self.redo.clear();
+            self.redo_bytes = 0;
+            self.trim_undo_budget();
+        } else {
+            let entry = UndoEntry {
+                start,
+                removed,
+                inserted,
+                before_cursor: self.prev_cursor,
+                after_cursor: self.cursor,
+                before_eol: self.eol,
+                after_eol: self.eol,
+            };
+            self.push_undo_entry(entry);
+        }
+
+        self.last_typing = if is_single_char && !has_nl { Some((now, is_insert)) } else { None };
+        self.prev_cursor = self.cursor;
     }
 
     fn sync_shadow(&mut self) {
@@ -2004,43 +2190,43 @@ impl Editor {
         self.prev_cursor = self.cursor;
     }
 
-    /// Undoes the last edit across typing, smart keys, replace and revert.
+    /// Undoes the last edit across typing, smart keys, replace, revert and reload.
     pub fn undo(&mut self) -> bool {
-        let Some(snap) = self.undo.pop() else {
+        let Some(entry) = self.undo.pop_back() else {
             return false;
         };
-        let cur = Snapshot { text: std::mem::take(&mut self.text), cursor: self.cursor, eol: self.eol };
-        if self.redo.len() >= MAX_UNDO {
-            self.redo.remove(0);
-        }
-        self.redo.push(cur);
-        self.text = snap.text;
-        self.eol = snap.eol;
+        self.undo_bytes = self.undo_bytes.saturating_sub(entry.mem_bytes());
+        let end = entry.start + entry.inserted.len();
+        self.text.replace_range(entry.start..end, &entry.removed);
+        self.prev_text.replace_range(entry.start..end, &entry.removed);
+        self.eol = entry.before_eol;
+        let cursor = entry.before_cursor;
+        self.push_redo_entry(entry);
         self.last_typing = None;
         self.ver += 1;
         self.refresh();
-        self.select(snap.cursor.0, snap.cursor.1, false);
-        self.sync_shadow();
+        self.select(cursor.0, cursor.1, false);
+        self.prev_cursor = self.cursor;
         true
     }
 
     /// Redoes the last undone edit.
     pub fn redo(&mut self) -> bool {
-        let Some(snap) = self.redo.pop() else {
+        let Some(entry) = self.redo.pop_back() else {
             return false;
         };
-        let cur = Snapshot { text: std::mem::take(&mut self.text), cursor: self.cursor, eol: self.eol };
-        if self.undo.len() >= MAX_UNDO {
-            self.undo.remove(0);
-        }
-        self.undo.push(cur);
-        self.text = snap.text;
-        self.eol = snap.eol;
+        self.redo_bytes = self.redo_bytes.saturating_sub(entry.mem_bytes());
+        let end = entry.start + entry.removed.len();
+        self.text.replace_range(entry.start..end, &entry.inserted);
+        self.prev_text.replace_range(entry.start..end, &entry.inserted);
+        self.eol = entry.after_eol;
+        let cursor = entry.after_cursor;
+        self.push_undo_only(entry);
         self.last_typing = None;
         self.ver += 1;
         self.refresh();
-        self.select(snap.cursor.0, snap.cursor.1, false);
-        self.sync_shadow();
+        self.select(cursor.0, cursor.1, false);
+        self.prev_cursor = self.cursor;
         true
     }
 
@@ -2085,15 +2271,29 @@ impl Editor {
 
     /// Applies an edit, then selects what it says.
     fn apply(&mut self, e: Edit) {
-        self.push_undo_snapshot();
-        let start = self.lines.char_of_byte(&self.text, e.range.start);
+        let before_cursor = self.cursor;
+        let byte_start = e.range.start;
+        let start = self.lines.char_of_byte(&self.text, byte_start);
+        let removed = self.text[e.range.clone()].to_string();
         e.apply(&mut self.text);
-        let a = start + self.text[e.range.start..e.anchor].chars().count();
-        let c = start + self.text[e.range.start..e.caret].chars().count();
+        self.prev_text.replace_range(e.range.clone(), &e.insert);
+        let a = start + self.text[byte_start..e.anchor].chars().count();
+        let c = start + self.text[byte_start..e.caret].chars().count();
+        if !removed.is_empty() || !e.insert.is_empty() {
+            self.push_undo_entry(UndoEntry {
+                start: byte_start,
+                removed,
+                inserted: e.insert,
+                before_cursor,
+                after_cursor: (a, c),
+                before_eol: self.eol,
+                after_eol: self.eol,
+            });
+        }
         self.ver += 1;
         self.refresh();
         self.select(a, c, false);
-        self.sync_shadow();
+        self.prev_cursor = self.cursor;
     }
 
     fn key_edit(&mut self, ctx: &egui::Context, id: Id, k: KeyEdit) {
@@ -2165,13 +2365,29 @@ impl Editor {
         if !self.dirty {
             return;
         }
-        self.push_undo_snapshot();
+        let before_cursor = self.cursor;
+        let before_eol = self.eol;
+        let (start, removed, inserted) = match diff_range(&self.text, &self.base) {
+            Some((s, oe, ne)) => (s, self.text[s..oe].to_string(), self.base[s..ne].to_string()),
+            None => (0, String::new(), String::new()),
+        };
         self.text = self.base.clone();
         self.eol = self.base_eol;
         self.ver += 1;
         self.refresh();
         self.review = false;
-        self.sel = Some(self.cursor);
+        let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+        self.cursor = after_cursor;
+        self.push_undo_entry(UndoEntry {
+            start,
+            removed,
+            inserted,
+            before_cursor,
+            after_cursor,
+            before_eol,
+            after_eol: self.eol,
+        });
+        self.sel = Some(after_cursor);
         self.sync_shadow();
     }
 
@@ -2830,8 +3046,17 @@ impl Editor {
             });
             if let Some(e) = eol {
                 if e != self.eol {
-                    self.push_undo_snapshot();
+                    let before_eol = self.eol;
                     self.eol = e;
+                    self.push_undo_entry(UndoEntry {
+                        start: 0,
+                        removed: String::new(),
+                        inserted: String::new(),
+                        before_cursor: self.cursor,
+                        after_cursor: self.cursor,
+                        before_eol,
+                        after_eol: e,
+                    });
                     self.update_dirty();
                 }
             }
@@ -3088,6 +3313,92 @@ mod tests {
         assert!(ed.redo());
         assert!(!ed.dirty());
         assert!(!ed.redo());
+    }
+
+    #[test]
+    fn undo_compact_diffs_stay_small_respect_byte_cap_and_handle_utf8() {
+        // 1. 200 typing edits on a ~1 MiB file must use kilobytes, not 200 MiB.
+        let big = "a".repeat(1024 * 1024);
+        let mut ed = Editor::new("big.txt".into(), false, big.as_bytes()).unwrap();
+        for i in 0..200 {
+            ed.text.push('z');
+            // Space timestamps > UNDO_COALESCE_SECS so every edit creates its own UndoEntry.
+            ed.record_typing_edit((i as f64) * 2.0);
+        }
+        assert_eq!(ed.undo.len(), MAX_UNDO);
+        assert!(ed.undo_bytes < 64 * 1024, "compact diffs should use <64 KiB, got {}", ed.undo_bytes);
+        for _ in 0..200 {
+            assert!(ed.undo());
+        }
+        assert_eq!(ed.text.len(), big.len());
+        assert!(!ed.dirty());
+        for _ in 0..200 {
+            assert!(ed.redo());
+        }
+        assert_eq!(ed.text.len(), big.len() + 200);
+
+        // 2. Contiguous typing, Backspace, and forward-Delete bursts coalesce cleanly,
+        // and tricky multi-byte UTF-8 replacements stay on char boundaries.
+        let mut ed2 = Editor::new("utf8.txt".into(), false, "abéā".as_bytes()).unwrap();
+        // Coalesced typing burst: "!" then "?" within UNDO_COALESCE_SECS.
+        ed2.text.push('!');
+        ed2.record_typing_edit(1.0);
+        ed2.text.push('?');
+        ed2.record_typing_edit(1.1);
+        assert_eq!(ed2.undo.len(), 1);
+        assert_eq!(ed2.text, "abéā!?");
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā");
+        assert!(ed2.redo());
+        assert_eq!(ed2.text, "abéā!?");
+
+        // Contiguous Backspace burst removes '?' then '!'.
+        ed2.text.pop();
+        ed2.record_typing_edit(3.0);
+        ed2.text.pop();
+        ed2.record_typing_edit(3.1);
+        assert_eq!(ed2.text, "abéā");
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā!?");
+
+        // Multi-byte chars sharing leading (é/è) or trailing (ā/Ё) UTF-8 bytes.
+        ed2.text = "abèЁ!?".into();
+        ed2.record_typing_edit(5.0);
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā!?");
+        assert!(ed2.redo());
+        assert_eq!(ed2.text, "abèЁ!?");
+
+        // 3. Combined byte budget cap evicts old giant diffs instead of blowing up memory.
+        let mut ed3 = Editor::new("cap.txt".into(), false, b"init").unwrap();
+        for i in 0..10u8 {
+            let ch = (b'a' + (i % 26)) as char;
+            let chunk = ch.to_string().repeat(2 * 1024 * 1024);
+            ed3.set_text(&chunk);
+        }
+        assert!(
+            ed3.undo_bytes + ed3.redo_bytes <= MAX_UNDO_BYTES,
+            "undo/redo memory exceeded cap: {}",
+            ed3.undo_bytes + ed3.redo_bytes
+        );
+        let latest = ed3.text.clone();
+        assert!(ed3.undo());
+        assert!(ed3.redo());
+        assert_eq!(ed3.text, latest);
+
+        // 4. Reload on a dirty editor preserves unsaved edits on the undo stack.
+        let mut ed4 = Editor::new("reload.txt".into(), false, b"v1").unwrap();
+        ed4.set_text("my unsaved work");
+        assert!(ed4.dirty());
+        ed4.reload(b"disk v2").unwrap();
+        assert!(!ed4.dirty());
+        assert_eq!(ed4.text, "disk v2");
+        assert!(ed4.undo());
+        assert_eq!(ed4.text, "my unsaved work");
+        assert!(ed4.dirty());
+        assert!(ed4.redo());
+        assert_eq!(ed4.text, "disk v2");
+        assert!(!ed4.dirty());
     }
 
     #[test]

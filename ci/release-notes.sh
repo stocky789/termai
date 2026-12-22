@@ -60,7 +60,7 @@ echo '<details><summary>All downloads (deb, rpm, zip, tar.gz…)</summary>'
 echo
 echo '| Platform | x86-64 | ARM64 |'
 echo '|---|---|---|'
-echo "| Windows | $(join "$(link '*-windows-x86_64.msi' MSI)" "$(link '*-windows-x86_64.exe' EXE)" "$(link '*-windows-x86_64.zip' ZIP)") | $(join "$(link '*-windows-aarch64.msi' MSI)" "$(link '*-windows-aarch64.zip' ZIP)") |"
+echo "| Windows | $(join "$(link '*-windows-x86_64.msi' MSI)" "$(link '*-windows-x86_64.exe' EXE)" "$(link '*-windows-x86_64.zip' ZIP)") | $(join "$(link '*-windows-aarch64.msi' MSI)" "$(link '*-windows-aarch64.exe' EXE)" "$(link '*-windows-aarch64.zip' ZIP)") |"
 echo "| Ubuntu / Debian | $(link '*_amd64.deb' .deb) | |"
 echo "| Fedora / openSUSE | $(link '*.x86_64.rpm' .rpm) | |"
 echo "| Arch Linux | $(link '*.pkg.tar.zst' .pkg.tar.zst) | |"
