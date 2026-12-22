@@ -46,8 +46,10 @@ pub(crate) enum Act {
     /// A coding agent's control: "mode", "model" or "opt:<id>", and the value.
     AcpChoose(String, String),
     /// The model picker: a harness ("builtin" or a coding agent's id) and one of its
-    /// models (empty: just start that agent so its models load).
+    /// models (empty: that agent with its own default).
     PickModel { engine: String, model: String },
+    /// The model picker: ask this coding agent for its models.
+    LoadModels(String),
     StartAgent,
     SlashPick(String),
     SetShowThinking(bool),
@@ -197,7 +199,7 @@ impl App {
             });
         } else {
             // The terminal timeline (blocks and AI cards) and the bottom bar (src/termview.rs).
-            let info = crate::ai_panel::PanelInfo { id, engine: &engine, engine_name: &engine_name, ai: &ai_settings, mentions: &mention_cands };
+            let info = crate::ai_panel::PanelInfo { model_loads: &self.model_loads, id, engine: &engine, engine_name: &engine_name, ai: &ai_settings, mentions: &mention_cands };
             egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme.fill())).show(ui, |ui| {
                 crate::termview::terminal_area(ui, s, &tenv, &info, &mut tacts, &mut acts);
             });
@@ -248,7 +250,7 @@ impl App {
                     }
                 }
                 Act::Permission(item, opt) => self.answer_permission(id, item, opt),
-                a @ (Act::OpenSettings | Act::SetModel(_) | Act::ManageModels | Act::SetAutonomy(_) | Act::SetShowThinking(_)) => self.ai_setting_act(a, &ctx),
+                a @ (Act::OpenSettings | Act::SetModel(_) | Act::ManageModels | Act::LoadModels(_) | Act::SetAutonomy(_) | Act::SetShowThinking(_)) => self.ai_setting_act(a, &ctx),
                 Act::SetEffort(e) => self.set_effort(id, &e, &ctx),
                 Act::SetFast(on) => self.set_fast(id, on, &ctx),
                 Act::AcpChoose(what, value) => self.acp_choose(id, &what, value, &ctx),
@@ -320,7 +322,13 @@ impl App {
     fn pick_model(&mut self, id: u64, engine: String, model: String, ctx: &egui::Context) {
         let Some(agent) = self.remember_model(&engine, &model, ctx) else { return };
         let running = self.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.acp.is_some() && s.acp_engine == engine);
-        if running {
+        let starting = running && self.sessions.iter().any(|s| s.id == id && s.acp.as_ref().is_some_and(|c| !c.started()));
+        if starting {
+            // Its session isn't open yet: it opens with this model.
+            if let Some(c) = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.acp.as_ref()).filter(|_| !model.is_empty()) {
+                c.set_start_model(Some(model.clone()));
+            }
+        } else if running {
             if !model.is_empty() {
                 let (_, _, opt) = self.sessions.iter().find(|s| s.id == id).map(|s| crate::app::agent_models(&s.acp_controls)).unwrap_or_default();
                 match opt {
@@ -394,6 +402,7 @@ impl App {
                 self.page = crate::app::Page::Settings;
                 crate::pages::select_settings_section(ctx, "ai");
             }
+            Act::LoadModels(engine) => self.load_agent_models(&engine, ctx),
             Act::SetAutonomy(a) => {
                 self.set_autonomy(&a);
                 self.mark_dirty(ctx);
@@ -683,7 +692,7 @@ mod tests {
 
         let theme = term::theme_by_name(term::DEFAULT_THEME);
         let ai_settings = crate::vault::AiSettings::default();
-        let info = crate::ai_panel::PanelInfo { id: 1, engine: "builtin", engine_name: "TermAI", ai: &ai_settings, mentions: &[] };
+        let info = crate::ai_panel::PanelInfo { model_loads: &Default::default(), id: 1, engine: "builtin", engine_name: "TermAI", ai: &ai_settings, mentions: &[] };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
 
         let step = |s: &mut Session, events: Vec<egui::Event>, t: f64| {

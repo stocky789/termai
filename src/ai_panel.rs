@@ -19,6 +19,7 @@ use crate::workspace::Act;
 
 /// What the AI views need from the app besides the session.
 pub struct PanelInfo<'a> {
+    pub model_loads: &'a ModelLoads,
     pub id: u64,
     pub engine: &'a str,
     /// The Agent-mode harness by name ("TermAI", "Claude Code"…).
@@ -27,6 +28,19 @@ pub struct PanelInfo<'a> {
     /// What the AI input's @ list offers (empty until an "@" is typed; mentions.rs).
     pub mentions: &'a [crate::mentions::Cand],
 }
+
+/// Where loading a coding agent's models without a session stands (app::load_agent_models).
+/// Loaded models go to the settings (`acp_models`) and leave no entry.
+#[derive(Clone, PartialEq)]
+pub enum ModelLoad {
+    Loading,
+    /// The agent works but has no models to pick from.
+    NoModels,
+    Failed(String),
+}
+
+/// By agent id.
+pub type ModelLoads = std::collections::BTreeMap<String, ModelLoad>;
 
 /// TermAI's own slash commands (shown when the input starts with "/").
 const BUILTIN_SLASH: &[(&str, &str)] = &[
@@ -243,7 +257,11 @@ fn effort_bars(e: &str) -> u8 {
 
 /// Menu popover for a control chip.
 fn chip_menu(r: &egui::Response, title: &str, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Popup::menu(r).frame(style::menu_frame()).gap(4.0).align(egui::RectAlign::TOP_START).show(|ui| {
+    chip_menu_ex(r, title, width, egui::PopupCloseBehavior::CloseOnClick, contents);
+}
+
+fn chip_menu_ex(r: &egui::Response, title: &str, width: f32, close: egui::PopupCloseBehavior, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Popup::menu(r).close_behavior(close).frame(style::menu_frame()).gap(4.0).align(egui::RectAlign::TOP_START).show(|ui| {
         ui.set_min_width(width);
         ui.set_max_width(width + 40.0);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -388,7 +406,8 @@ fn model_picker(ui: &mut egui::Ui, v: &AgentView, info: &PanelInfo, acts: &mut V
         _ => style::ChipMark::Icon(Icon::Sparkle),
     };
     let r = style::control_chip(ui, mark, &shown, None, true).on_hover_text(format!("Model: {harness} · {cur_name}"));
-    chip_menu(&r, "", 320.0, |ui| {
+    // Stays open while an agent's models load; the choices close it themselves.
+    chip_menu_ex(&r, "", 320.0, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
         egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
             // TermAI's own harness.
             let model = ai.current_model().to_string();
@@ -409,6 +428,7 @@ fn model_picker(ui: &mut egui::Ui, v: &AgentView, info: &PanelInfo, acts: &mut V
             }
             if style::menu_item(ui, Some(Icon::Gear), "Choose models…", "", false).clicked() {
                 acts.push(Act::ManageModels);
+                ui.close();
             }
             // Coding agents (Agent mode only).
             if agent_mode {
@@ -423,14 +443,24 @@ fn model_picker(ui: &mut egui::Ui, v: &AgentView, info: &PanelInfo, acts: &mut V
                     let models = if !live.is_empty() { live } else { ai.acp_models.get(&a.id).cloned().unwrap_or_default() };
                     if models.is_empty() {
                         let starting = cur_engine == a.id && v.engine == a.id && v.client.is_some_and(|c| !c.started());
-                        let text = if starting {
-                            format!("Starting {}…", a.name)
-                        } else if v.in_session {
-                            format!("Start {} to load its models", a.name)
-                        } else {
-                            format!("Use {} (its models load when it starts)", a.name)
-                        };
-                        if style::menu_item_ex(ui, Some(Icon::Play), &text, "", false, !starting).clicked() {
+                        let load = info.model_loads.get(&a.id);
+                        if starting || load == Some(&ModelLoad::Loading) {
+                            style::menu_item_ex(ui, Some(Icon::Refresh), "Loading models…", "", false, false);
+                            continue;
+                        }
+                        if let Some(ModelLoad::Failed(e)) = load {
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(e).size(style::TS_MICRO).color(style::WARNING)).wrap());
+                            });
+                        }
+                        if load != Some(&ModelLoad::NoModels) {
+                            let text = if load.is_some() { "Try again" } else { "Show models" };
+                            if style::menu_item(ui, Some(Icon::Refresh), text, "", false).clicked() {
+                                acts.push(Act::LoadModels(a.id.clone()));
+                            }
+                        }
+                        // Without a list the agent can still be used, with its own default model.
+                        if load.is_some() && style::menu_choice(ui, cur_engine == a.id, "Default model", "").clicked() {
                             acts.push(Act::PickModel { engine: a.id.clone(), model: String::new() });
                             ui.close();
                         }

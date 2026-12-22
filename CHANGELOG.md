@@ -21,6 +21,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+### Minor Feature
+
+- **Pick a coding agent's model before it starts**: the model picker can now list the models of Claude Code, Codex and other coding agents without starting a session. Click **Show models** and choose one.
+
+### Bug Fixes
+
+- **First message uses the chosen model**: a coding agent now switches to the model you picked before your first message is sent, instead of sometimes answering it with its default model.
+
 ## [1.5.1] - 2026-12-22
 
 ### Minor Feature

@@ -908,7 +908,7 @@ impl App {
                                             }
                                             // The same controls as the thread's AI input, before it starts.
                                             let agent = mode == DraftMode::Agent;
-                                            let info = crate::ai_panel::PanelInfo { id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai, mentions: &[] };
+                                            let info = crate::ai_panel::PanelInfo { model_loads: &self.model_loads, id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai, mentions: &[] };
                                             let v = crate::ai_panel::AgentView::idle(agent, &no_controls);
                                             egui::ScrollArea::horizontal().id_salt("new_thread_ai_controls").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                                                 ui.horizontal(|ui| {
