@@ -21,6 +21,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.5.2] - 2026-12-22
+
 ### Minor Feature
 
 - **Refresh a coding agent's models**: the model picker has a **Refresh models** button under each coding agent, so a saved list can be updated without starting the agent.
