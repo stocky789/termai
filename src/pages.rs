@@ -2369,7 +2369,7 @@ impl App {
             });
         });
         group(ui, "Threads", |ui| {
-            srow(ui, "Agents work across threads", "An agent can read your other threads, run commands in them and message their agents. Commands follow Permissions.", |ui| {
+            srow(ui, "Agents work across threads", "When you mention another thread or server, an agent can read it, run commands there and message its agent. Commands follow Permissions.", |ui| {
                 style::toggle(ui, &mut ai.cross_threads, "");
             });
         });

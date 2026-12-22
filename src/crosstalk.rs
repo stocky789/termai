@@ -7,6 +7,10 @@
 //! thread it opened, and search every open and saved thread (the archive only when
 //! asked, as a last resort: capped per turn and in what it reads and returns).
 //!
+//! An agent stays in its own session unless the person brings up another thread or machine
+//! (`App::cross_wanted`). That is enforced here, for every agent alike, and not left to
+//! what each model makes of its instructions.
+//!
 //! How it fits together:
 //! - The tools (`defs`) are offered to the built-in agent (ai.rs) and to coding agents
 //!   over the "termai" MCP server (acp.rs). Both end up in `App::cross_call`, on the
@@ -88,13 +92,13 @@ fn defs() -> Vec<(&'static str, &'static str, &'static str, Value)> {
         (
             "list_threads",
             "List TermAI's other threads",
-            "Lists the person's other threads in TermAI: every open one (its id, name, host, whether its shell is idle or what runs there, and whether an agent is working in it), the saved ones that are not connected, and the hosts a new thread can be opened on. Call this before the other thread tools.",
+            "Lists the person's other threads in TermAI: every open one (its id, name, host, whether its shell is idle or what runs there, and whether an agent is working in it), the saved ones that are not connected, and the hosts a new thread can be opened on. Only for a task that involves another thread or machine: not needed for work in your own session.",
             json!({"type": "object", "properties": {}}),
         ),
         (
             "read_thread",
             "Read another thread",
-            "Reads another thread: what was said and done in its conversation and what its terminal shows now. Use it to learn what another agent found, or to check on a command you started there.",
+            "Reads another thread: what was said and done in its conversation and what its terminal shows now. Use it when the person refers to that thread, to learn what its agent found, or to check on a command you started there.",
             json!({"type": "object", "properties": {
                 "thread": thread.clone(),
                 "lines": {"type": "integer", "description": "Terminal lines to return (default 120, at most 400)."}
@@ -103,7 +107,7 @@ fn defs() -> Vec<(&'static str, &'static str, &'static str, Value)> {
         (
             "run_in_thread",
             "Run a command in another thread",
-            "Runs one shell command in another open thread's terminal (its host, its shell: folder, environment and sudo state are that shell's) and returns the output and exit code. The person sees it run there. Only when that shell is idle: if something runs there you are told what, and can wait, type into it with send_to_thread, or ask its agent with message_thread. If it has not finished after timeout_seconds it keeps running there and you get the output so far.",
+            "Runs one shell command in another open thread's terminal, for work on that thread's machine; for your own session use your normal tools (its host, its shell: folder, environment and sudo state are that shell's) and returns the output and exit code. The person sees it run there. Only when that shell is idle: if something runs there you are told what, and can wait, type into it with send_to_thread, or ask its agent with message_thread. If it has not finished after timeout_seconds it keeps running there and you get the output so far.",
             json!({"type": "object", "properties": {
                 "thread": thread.clone(),
                 "command": {"type": "string", "description": "The command line, for that thread's shell and system."},
@@ -135,11 +139,12 @@ fn defs() -> Vec<(&'static str, &'static str, &'static str, Value)> {
         (
             "open_thread",
             "Open another thread",
-            "Opens a new thread on one of the person's saved hosts (or on this computer with host \"local\"), or reconnects a saved thread. With a message, the new thread's agent starts on it at once. Returns the thread's id for the other thread tools.",
+            "Opens a new thread on another of the person's saved hosts (or on this computer with host \"local\"), or reconnects a saved thread. With a message, the new thread's agent starts on it at once. Returns the thread's id for the other thread tools.",
             json!({"type": "object", "properties": {
                 "host": {"type": "string", "description": "A host from list_threads, or \"local\" for a shell on the person's computer."},
                 "thread": {"type": "string", "description": "A saved thread to reconnect, instead of host."},
-                "message": {"type": "string", "description": "A first task or question for the new thread's agent."}
+                "message": {"type": "string", "description": "A first task or question for the new thread's agent."},
+                "same_host": {"type": "boolean", "description": "Only when the person asked for a second thread on the machine your own session is on (refused otherwise)."}
             }}),
         ),
         (
@@ -214,14 +219,15 @@ pub fn builtin_tools() -> Vec<Value> {
 /// first message, with `prefix` "mcp__termai__").
 pub fn rules(prefix: &str) -> String {
     format!(
-        "Other threads: the person may have other TermAI threads open (other servers or shells, some with their own AI agent at work). \
-         {prefix}list_threads shows them. {prefix}read_thread reads one (its conversation and terminal), {prefix}run_in_thread runs a command in its shell, \
+        "Other threads: the person may have other TermAI threads open (other servers or shells, some with their own AI agent at work). They are separate work: leave them alone by default. \
+         Do the task in this session with your normal tools. They already act on the machine the person is talking about, so \"this server\", \"this vm\" or \"here\" always means this session. \
+         TermAI refuses the thread tools until the person's own message brings up another thread or machine; if the task truly needs one, say which and why in your reply. \
+         Don't list, read or search threads to get your bearings, and never open or use a second thread on the machine this session is on to get around a problem here (a password prompt, a busy shell, a failed command): solve it here or tell the person. \
+         When you do need them: {prefix}list_threads shows them, {prefix}read_thread reads one, {prefix}run_in_thread runs a command in its shell, \
          {prefix}send_to_thread types into what runs there, {prefix}message_thread asks or tells its agent something and returns the answer, and {prefix}open_thread opens a thread on another host. \
          {prefix}wait_for_thread waits until one is idle or prints something (don't poll with read_thread), {prefix}run_in_threads runs one command in several at once, \
          {prefix}copy_between_threads moves a file between their hosts, {prefix}stop_thread stops another thread's agent, {prefix}close_thread closes one you opened, \
-         and {prefix}search_threads searches open and saved threads. Only if that finds nothing and the answer is likely in an old conversation, search once more with include_archived \
-         (archived threads: slow and costly, at most twice per turn; use specific words, don't sweep the archive). \
-         Use them when the goal reaches past this session (another server, something another agent already found); your normal tools stay for this session."
+         and {prefix}search_threads searches open and saved threads (include_archived: slow and costly, only after a normal search found nothing, at most twice per turn)."
     )
 }
 
@@ -355,6 +361,51 @@ pub fn brief(tool: &str, args: &Value, done: bool) -> Brief {
         "search_threads" => Brief { verb: if done { "Searched for" } else { "Searching for" }, text: format!("“{}”", threads::headline(&str("query"), 80)), mono: false },
         _ => Brief { verb: if done { "Looked at" } else { "Looking at" }, text: "the open threads".into(), mono: false },
     }
+}
+
+// ---------------------------------------------------------------------
+// When an agent may leave its session
+// ---------------------------------------------------------------------
+
+/// The person's latest messages that count: a mention long ago doesn't open the other
+/// threads for good.
+const WANTED_MESSAGES: usize = 5;
+
+/// What an agent is told when it reaches for other threads on its own.
+const NOT_ASKED: &str = "Refused: the person didn't bring up another thread or machine, so stay in your own session. Your normal tools already act on the machine they mean. If something is in the way (a password prompt, a busy shell, a failed command), solve it there. Don't try the other thread tools. If the task truly can't be done from here, end your turn and say which machine or thread you need and why.";
+
+/// Whether a message brings up other threads or machines. `names`: those of the person's
+/// other hosts and open threads. Errs towards yes: the agent's instructions still apply.
+fn brings_up_others(text: &str, names: &[String]) -> bool {
+    const WHICH: &[&str] = &["other", "others", "another", "both", "all", "every", "each", "second", "different", "these", "those", "between", "across", "multiple", "several", "new", "separate", "two", "three"];
+    const PLACES: &[&str] = &["server", "host", "machine", "vm", "terminal", "session", "tab", "agent", "box", "boxe", "node", "shell", "window", "computer", "pc", "laptop", "desktop", "chat", "conversation"];
+    let words_of = |t: &str| -> Vec<String> { t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect() };
+    let words = words_of(text);
+    let place = |w: &String| PLACES.contains(&w.strip_suffix('s').unwrap_or(w));
+    words.iter().enumerate().any(|(i, w)| {
+        matches!(w.as_str(), "thread" | "threads" | "locally" | "previously")
+            || (w == "last" && words.get(i + 1).is_some_and(|n| n == "time"))
+            || (w == "my" && words.get(i + 1).is_some_and(|n| matches!(n.as_str(), "computer" | "pc" | "laptop" | "desktop" | "mac")))
+            || (WHICH.contains(&w.as_str()) && words[i + 1..].iter().take(3).any(place))
+    }) || names.iter().map(|n| words_of(n)).any(|n| n.concat().chars().count() >= 2 && words.windows(n.len()).any(|w| w == n))
+}
+
+/// "yes", "ok do it": agrees to what the agent just proposed.
+fn agrees(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.len() <= 8 && words.first().is_some_and(|w| matches!(*w, "yes" | "y" | "yep" | "yeah" | "yea" | "sure" | "ok" | "okay" | "k" | "go" | "do" | "please" | "proceed" | "continue" | "fine" | "approved"))
+}
+
+/// Whether the person's latest messages in `chat` bring up other threads or machines, or
+/// agree to an agent's reply that does. (What other threads' agents send doesn't count.)
+fn wanted_in(chat: &[ChatItem], names: &[String]) -> bool {
+    let person = |c: &ChatItem| c.is_message() && c.role == Role::User && c.via.is_none() && !c.is_output;
+    chat.iter().enumerate().rev().filter(|(_, c)| person(c)).take(WANTED_MESSAGES).any(|(i, c)| {
+        !c.refs.is_empty()
+            || brings_up_others(&c.text, names)
+            || (agrees(&c.text) && chat[..i].iter().rev().find(|p| p.is_message()).is_some_and(|p| p.role == Role::Assistant && brings_up_others(&p.text, names)))
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -616,6 +667,20 @@ impl App {
         self.vault.settings.ai.cross_threads
     }
 
+    /// Whether the agent of session `s` may use the thread tools now: they are on, and the
+    /// person brought up another thread or machine.
+    pub(crate) fn cross_wanted(&self, s: &Session) -> bool {
+        if !self.cross_on() {
+            return false;
+        }
+        let own = self.vault.hosts.iter().find(|h| s.host_id.as_ref() == Some(&h.id));
+        let mine = |n: &str| n.eq_ignore_ascii_case(&s.title) || own.is_some_and(|h| n.eq_ignore_ascii_case(&h.title()) || n.eq_ignore_ascii_case(&h.address));
+        let hosts = self.vault.hosts.iter().flat_map(|h| [h.title(), h.address.clone()]);
+        let open = self.sessions.iter().filter(|o| o.id != s.id).flat_map(|o| [o.title.clone(), label(o), format!("t{}", o.id)]);
+        let names: Vec<String> = hosts.chain(open).filter(|n| !mine(n)).collect();
+        wanted_in(&s.chat, &names)
+    }
+
     /// The host as the AI may hear it (Settings › AI › Privacy).
     fn cross_host(&self, s: &Session) -> String {
         if self.vault.settings.ai.send_host_details || s.is_local {
@@ -657,7 +722,8 @@ impl App {
     }
 
     fn cross_list(&self, from: u64) -> String {
-        let mut out = format!("You are in thread t{from}.");
+        let here = self.sessions.iter().find(|s| s.id == from).map(|s| if s.is_local { "this computer".to_string() } else { self.cross_host(s) }).unwrap_or_default();
+        let mut out = format!("You are in thread t{from}, on {here}. Your normal tools work there; the threads below are other work.");
         let open: Vec<String> = self.sessions.iter().filter(|s| s.id != from && s.paused.is_none()).map(|s| format!("- {}", self.cross_describe(s))).collect();
         if open.is_empty() {
             out.push_str("\n\nNo other thread is open.");
@@ -809,6 +875,15 @@ impl App {
         let shown = self.active;
         let details = self.vault.settings.ai.send_host_details;
         let mut name = host.clone();
+        // A second terminal on the machine it already works on is only the person's idea.
+        let own = self.sessions.iter().find(|s| s.id == from).map(|s| (s.is_local, s.host_id.clone()));
+        let again = |same: bool| {
+            if same && args["same_host"].as_bool() != Some(true) {
+                Err("Not opened: your own session is already on that machine. Work there with your normal tools; if something is in the way (a password prompt, a busy shell), solve it there or tell the person.".to_string())
+            } else {
+                Ok(())
+            }
+        };
         if !thread.is_empty() {
             match self.cross_resolve(from, &thread)? {
                 Target::Live(sid) => return Ok(format!("That thread is already open as t{sid}.")),
@@ -832,6 +907,7 @@ impl App {
                 }
             }
         } else if matches!(host.to_lowercase().as_str(), "local" | "localhost" | "this computer") {
+            again(own.as_ref().is_some_and(|o| o.0))?;
             let sid = self.open_local(ctx);
             if let Some(s) = self.session_mut(sid) {
                 s.agent_mode = true;
@@ -856,6 +932,7 @@ impl App {
                 0 => return Err(format!("There is no saved host “{host}”. list_threads shows the hosts.")),
                 _ => return Err(format!("“{host}” fits several hosts ({}). Use the full name.", found.iter().map(|h| h.title()).collect::<Vec<_>>().join(", "))),
             };
+            again(own.as_ref().is_some_and(|o| o.1.as_deref() == Some(h.id.as_str())))?;
             name = h.title();
             let meta = threads::Meta { id: uuid::Uuid::new_v4().to_string(), host_id: Some(h.id.clone()), host: h.title(), created: crate::vault::now_secs(), ..Default::default() };
             let t = threads::Saved { meta, body: threads::Body { agent_mode: true, os_hint: h.os_hint.clone(), ..Default::default() }, then, files: vec![], refs: vec![] };
@@ -949,6 +1026,9 @@ impl App {
         };
         if !self.cross_on() {
             return answer(self, reply, Err("Working across threads is switched off in TermAI's settings (AI › Threads).".into()));
+        }
+        if !self.sessions.iter().find(|s| s.id == from).is_some_and(|s| self.cross_wanted(s)) {
+            return answer(self, reply, Err(NOT_ASKED.into()));
         }
         let peer = self.sessions.iter().find(|s| s.id == from).map(Peer::of).unwrap_or_default();
         match tool {
@@ -1711,7 +1791,95 @@ mod tests {
             assert!(!b.text.is_empty(), "{n}");
         }
         assert!(!is_tool("run_command"));
-        assert!(rules("mcp__termai__").contains("mcp__termai__message_thread"));
+        let r = rules("mcp__termai__");
+        assert!(r.contains("mcp__termai__message_thread") && r.contains("leave them alone by default"));
+    }
+
+    #[test]
+    fn agents_stay_put_until_the_person_brings_up_others() {
+        let names = ["web-02".to_string(), "10.0.0.7".into(), "Backup NAS".into(), "t4".into()];
+        for t in [
+            "can you update the minecraft server running on this vm (its in changeman directory) so the player count is 100 not 20",
+            "restart nginx on my server",
+            "why is this server slow?",
+            "sudo apt update and reboot the host",
+            "read the session logs",
+        ] {
+            assert!(!brings_up_others(t, &names), "{t}");
+        }
+        for t in [
+            "do the same on web-02",
+            "is 10.0.0.7 up?",
+            "copy it to the backup nas",
+            "what did the other thread find?",
+            "update all my servers",
+            "ask the agent in another tab",
+            "how did we fix this last time",
+            "look at t4",
+            "copy the file to my computer",
+        ] {
+            assert!(brings_up_others(t, &names), "{t}");
+        }
+        // Agreeing to what the agent proposed counts; a message from another agent doesn't.
+        let mut chat = vec![ChatItem::user("point the proxy at the new port".into()), ChatItem::assistant("The proxy runs on web-02. Shall I change it there?".into())];
+        assert!(!wanted_in(&chat, &names));
+        chat.push(ChatItem::user("yes do it".into()));
+        assert!(wanted_in(&chat, &names));
+        let mut other = ChatItem::user("check web-02 too".into());
+        other.via = Some(Peer::default());
+        assert!(!wanted_in(&[other], &names));
+        // Long ago: over.
+        let mut chat = vec![ChatItem::user("look at web-02".into())];
+        chat.extend((0..WANTED_MESSAGES).map(|_| ChatItem::user("restart nginx".into())));
+        assert!(!wanted_in(&chat, &names));
+    }
+
+    /// Every agent's thread calls go through `cross_call`: it refuses them in any
+    /// Permissions setting until the person brings up another thread.
+    #[test]
+    fn thread_tools_are_refused_unasked() {
+        let mut a = Archive::new("unasked");
+        let ctx = egui::Context::default();
+        a.app.vault.settings.ai.autonomy = "full".into();
+        let sid = a.sid;
+        a.app.session_mut(sid).unwrap().chat = vec![ChatItem::user("set the player count to 100".into())];
+        let call = |a: &mut Archive, tool: &str| {
+            let (tx, rx) = mpsc::channel();
+            a.app.cross_call(sid, tool, &json!({"host": "local", "query": "nginx"}), Reply::Acp(tx), &ctx);
+            rx.try_recv().unwrap()
+        };
+        let before = a.app.sessions.len();
+        for t in ["list_threads", "search_threads", "open_thread", "read_thread"] {
+            let (ok, text) = call(&mut a, t);
+            assert!(!ok && text.starts_with("Refused"), "{t}: {text}");
+        }
+        assert_eq!(a.app.sessions.len(), before);
+        a.app.session_mut(sid).unwrap().chat.push(ChatItem::user("check my other threads for it".into()));
+        assert!(call(&mut a, "list_threads").0);
+        // TermAI's own agent isn't even given the tools before that.
+        let s = a.app.sessions.iter().find(|s| s.id == sid).unwrap();
+        assert!(a.app.ai_context(s).threads);
+        a.app.session_mut(sid).unwrap().chat.clear();
+        let s = a.app.sessions.iter().find(|s| s.id == sid).unwrap();
+        assert!(!a.app.ai_context(s).threads);
+    }
+
+    #[test]
+    fn a_second_thread_on_the_same_machine_needs_the_person() {
+        let ctx = egui::Context::default();
+        let mut a = Archive::new("samehost");
+        let h = crate::vault::Host { id: "h1".into(), label: "Matchamon".into(), address: "192.0.2.1".into(), ..Default::default() };
+        a.app.vault.hosts.push(h);
+        a.app.vault.settings.ai.send_host_details = true;
+        let s = a.app.session_mut(a.sid).unwrap();
+        (s.is_local, s.host_id) = (false, Some("h1".into()));
+        let before = a.app.sessions.len();
+        let e = a.app.cross_open(a.sid, &json!({"host": "matchamon"}), &ctx).unwrap_err();
+        assert!(e.contains("already on that machine"), "{e}");
+        a.app.session_mut(a.sid).unwrap().is_local = true;
+        let e = a.app.cross_open(a.sid, &json!({"host": "local"}), &ctx).unwrap_err();
+        assert!(e.contains("already on that machine"), "{e}");
+        assert_eq!(a.app.sessions.len(), before);
     }
 
     #[test]

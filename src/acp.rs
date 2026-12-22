@@ -404,7 +404,10 @@ struct Shared {
     mcp_server: Mutex<Option<String>>,
     /// Commands started with that server's run_command (stopped when the turn is cancelled).
     mcp_jobs: Mutex<Vec<String>>,
-    /// The "termai" server offers its server tools (SSH sessions with Claude Code),
+    /// Codex's calls of TermAI's tools that haven't ended, by tool call id: its permission
+    /// questions name only the id (`note_mcp_call`).
+    mcp_calls: Mutex<HashMap<String, (String, Value)>>,
+    /// The "termai" server offers its server tools (SSH sessions, app::needs_server_tools),
     /// the credential tools (SSH sessions) and the thread tools (crosstalk.rs).
     mcp_full: AtomicBool,
     mcp_cred: AtomicBool,
@@ -724,6 +727,7 @@ impl AcpClient {
             shell_ready: AtomicBool::new(false),
             mcp_server: Mutex::new(None),
             mcp_jobs: Mutex::new(Vec::new()),
+            mcp_calls: Mutex::new(HashMap::new()),
             mcp_full: AtomicBool::new(false),
             mcp_cred: AtomicBool::new(false),
             mcp_cross: AtomicBool::new(false),
@@ -801,14 +805,6 @@ impl AcpClient {
 
     pub fn offers_cross_tools(&self) -> bool {
         self.shared.mcp_cross.load(Ordering::SeqCst)
-    }
-
-    /// Offers only TermAI's credential tools (ask_secret, request_credentials,
-    /// send_secret) as the "termai" server, for agents whose own tools already act in
-    /// the right place. Call before the session opens; `offer_server_tools` wins.
-    pub fn offer_credential_tools(&self) {
-        self.shared.mcp_cred.store(true, Ordering::SeqCst);
-        self.serve();
     }
 
     fn session_id(&self) -> Option<String> {
@@ -1094,7 +1090,57 @@ fn terminal_of(content: &Value) -> Option<String> {
     content.as_array()?.iter().find(|c| c["type"] == "terminal").and_then(|c| c["terminalId"].as_str()).map(str::to_string)
 }
 
+/// The TermAI tool and arguments of a tool call as Codex reports it
+/// (`rawInput: {server, tool, arguments}`).
+fn codex_mcp_call(u: &Value) -> Option<(String, Value)> {
+    let raw = &u["rawInput"];
+    let tool = raw["tool"].as_str().filter(|t| raw["server"] == MCP_SERVER_NAME && is_mcp_tool(t))?;
+    Some((tool.to_string(), raw["arguments"].clone()))
+}
+
+/// Remembers Codex's calls of TermAI's tools until they end.
+fn note_mcp_call(sh: &Shared, u: &Value) {
+    let Some(id) = u["toolCallId"].as_str() else { return };
+    if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+        lock_or_recover(&sh.mcp_calls).remove(id);
+    } else if let Some(call) = codex_mcp_call(u) {
+        lock_or_recover(&sh.mcp_calls).insert(id.to_string(), call);
+    }
+}
+
+/// A permission question's tool call, with the tool and arguments filled in when it names
+/// only the id of a call reported before (Codex).
+fn known_tool_call(sh: &Shared, tc: &Value) -> Value {
+    let mut tc = tc.clone();
+    if termai_tool_of(&tc).is_none() && tc["rawInput"].is_null() {
+        if let Some((tool, args)) = tc["toolCallId"].as_str().and_then(|id| lock_or_recover(&sh.mcp_calls).get(id).cloned()) {
+            tc["name"] = format!("{MCP_TOOL_PREFIX}{tool}").into();
+            tc["rawInput"] = args;
+        }
+    }
+    tc
+}
+
+/// What Codex's row for one of TermAI's server tools says ("termai: edit_file" otherwise).
+fn codex_tool_title(u: &Value) -> Option<String> {
+    let (tool, args) = codex_mcp_call(u)?;
+    let path = args["path"].as_str().unwrap_or("");
+    Some(match tool.as_str() {
+        "run_command" => args["command"].as_str()?.to_string(),
+        "command_output" => "Check on a command it started".into(),
+        "stop_command" => "Stop a command it started".into(),
+        "read_file" => format!("Read {path}"),
+        "edit_file" => format!("Edit {path}"),
+        "write_file" => format!("Write {path}"),
+        t if is_cred_tool(t) => "Ask you for a password securely".into(),
+        _ => return None,
+    })
+}
+
 fn handle_update(sh: &Arc<Shared>, u: &Value) {
+    if matches!(u["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update")) {
+        note_mcp_call(sh, u);
+    }
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "agent_message_chunk" => {
             let t = text_of(&u["content"]);
@@ -1105,7 +1151,7 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
         "agent_thought_chunk" => sh.emit(AcpEvent::Thought(text_of(&u["content"]))),
         "tool_call" => sh.emit(AcpEvent::ToolCall {
             id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            title: u["title"].as_str().unwrap_or("Tool").to_string(),
+            title: codex_tool_title(u).unwrap_or_else(|| u["title"].as_str().unwrap_or("Tool").to_string()),
             kind: u["kind"].as_str().unwrap_or("other").to_string(),
             status: u["status"].as_str().unwrap_or("pending").to_string(),
             text: text_of(&u["content"]),
@@ -1113,7 +1159,7 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
         }),
         "tool_call_update" => sh.emit(AcpEvent::ToolUpdate {
             id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            title: u["title"].as_str().map(str::to_string),
+            title: codex_tool_title(u).or_else(|| u["title"].as_str().map(str::to_string)),
             status: u["status"].as_str().map(str::to_string),
             text: if u["content"].is_null() { None } else { Some(text_of(&u["content"])) },
             terminal: terminal_of(&u["content"]),
@@ -1150,7 +1196,7 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
 fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
     match method {
         "session/request_permission" => {
-            let tc = &params["toolCall"];
+            let tc = &known_tool_call(sh, &params["toolCall"]);
             let options = params["options"]
                 .as_array()
                 .map(|a| {
@@ -1466,7 +1512,7 @@ fn is_mcp_tool(name: &str) -> bool {
 /// Which of its tools a "termai" server offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Offer {
-    /// run_command, read_file, … on the server (SSH sessions with Claude Code).
+    /// run_command, read_file, … on the server (SSH sessions, app::needs_server_tools).
     pub server: bool,
     /// ask_secret, request_credentials, send_secret.
     pub cred: bool,
@@ -1750,7 +1796,7 @@ pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
             "supportedVersions": [MCP_PROTOCOL_VERSION],
             "capabilities": {"tools": {}},
             "instructions": if offer.cross && !offer.cred {
-                "TermAI's thread tools: list_threads shows the person's other threads in TermAI (other servers and shells, some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them (archived threads only as a last resort)."
+                "TermAI's thread tools, for the person's OTHER terminals. Leave them alone unless the task names another thread or server, or can't be done from this session. list_threads shows those threads (some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them (archived threads only as a last resort)."
             } else if full {
                 "Tools that act on the server the person is connected to over SSH, as their SSH user: run_command (any shell command, including grep/find/rg), read_file, edit_file, write_file. Paths are POSIX paths on the server. When a command waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret): TermAI asks the person securely and types it in; never ask for secrets in chat."
             } else {
@@ -2618,7 +2664,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
         );
         if p.local_tools_off {
             t.push_str(
-                "- Your own shell and file tools (Bash, Read, Write, Edit, Glob, Grep, …) are switched off in this session because they would act on the person's computer, not the server. \
+                "- Your own shell and file tools (Bash, Read, Write, Edit, Glob, Grep, …) are switched off in this session because they would act on the person's computer, not the server. If one is still there (apply_patch), don't use it. \
                  Use the mcp__termai__* tools instead: they act on the server. mcp__termai__run_command runs a shell command there (also for searching: grep, find, rg, ls), \
                  mcp__termai__read_file / edit_file / write_file read and change files there, and command_output / stop_command follow a command that is still running.\n\
                  - They run as the SSH user, in the person's own shell when it is free (they see the commands), so use sudo where root is needed (plain sudo: when it asks for the password, call mcp__termai__ask_secret), \
@@ -2632,7 +2678,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
                 "- Commands you run with your terminal tool run on the server: in the person's live shell when it is free (they see them in their terminal; cd, environment, virtualenv and sudo state carry over), otherwise in a separate session on the same server. \
                  Use non-interactive flags (-y, --no-pager). Your file read/write tools read and write files on the server.\n\
                  - Your web search and fetch tools (when supported by your model) run on the person's computer and stay available for looking up docs, errors or packages even if the server has no internet access.\n\
-                 - If a tool of yours would run on the person's computer instead (it sees their local files{local}), don't use it for this work. If you can't run something yourself, give it in a ```sh code block and the person can run it with one click.\n",
+                 - If a tool of yours would run on the person's computer instead (it sees their local files{local}), don't use it for this work: use mcp__termai__run_command, read_file, edit_file and write_file, which act on the server. If you have neither, give a command in a ```sh code block and the person can run it with one click.\n",
             ));
         }
         t.push_str("- Prefer small, safe steps and say before doing anything destructive.");
@@ -2640,6 +2686,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
     } else {
         "You are running inside TermAI, a terminal app, beside the user's local shell. Your terminal tool runs on this computer.".to_string()
     };
+    let place = format!("{place}\n\n{}", crate::ai::FOCUS_RULES);
     let place = if p.cred_tools { format!("{place}\n\n{CREDENTIALS_RULES}") } else { place };
     let place = if p.cross_tools { format!("{place}\n\n{}", crate::crosstalk::rules(MCP_TOOL_PREFIX)) } else { place };
     let screen = screen.trim();
@@ -3058,7 +3105,7 @@ mod tests {
     fn real_agents_list_models() {
         let agents = crate::vault::default_acp_agents().into_iter().filter(|a| a.id == "claude-code" || a.id == "codex");
         let loads: Vec<_> = agents.map(|a| (a.id.clone(), {
-            let (launch, env) = crate::app::agent_launch(&a, false, "").unwrap();
+            let (launch, env) = crate::app::agent_launch(&a, false, "", false).unwrap();
             load_controls(launch, env, egui::Context::default())
         })).collect();
         for (id, rx) in loads {
@@ -3180,6 +3227,12 @@ mod tests {
             assert!(r1["result"]["result"]["content"][0]["text"].as_str().unwrap().contains("     1\tport = 8080"), "{r1}");
             let miss = call("tools/call", json!({"name": "command_output", "arguments": {"job_id": "term-nope"}}), &server, None);
             assert_eq!(miss["result"]["result"]["isError"], true);
+            // Codex names the tool in its tool call, and only the id in its question.
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"cx1","kind":"execute","status":"in_progress","title":"termai: run_command","rawInput":{"server":"termai","tool":"run_command","arguments":{"command":"rm -rf /srv/old"}}}}})).unwrap();
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","id":299,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"cx1","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Cancel","kind":"reject_once"}]}})).unwrap();
+            let perm = read();
+            assert_eq!(perm["id"], 299);
+            assert_eq!(perm["result"]["outcome"]["optionId"], "cancel");
             // A permission question for one of the tools.
             writeln!(w, "{}", json!({"jsonrpc":"2.0","id":300,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tu5","name":"mcp__termai__edit_file","title":"mcp__termai__edit_file","rawInput":{"path":p2,"old_text":"host = a","new_text":"host = b"}},"options":[{"optionId":"allow","name":"Yes","kind":"allow_once"},{"optionId":"deny","name":"No","kind":"reject_once"}]}})).unwrap();
             let perm = read();
@@ -3199,6 +3252,11 @@ mod tests {
                 Ok(AcpEvent::Command { tool_call, command, .. }) => {
                     assert!(command.contains("echo termai-mcp"));
                     linked = tool_call.as_deref() == Some("tu1");
+                }
+                Ok(AcpEvent::ToolCall { title, .. }) => assert_eq!(title, "rm -rf /srv/old"),
+                Ok(AcpEvent::Permission { request, title, command, tool, .. }) if tool == "run_command" => {
+                    assert_eq!((title.as_str(), command.as_str()), ("Run on the server", "rm -rf /srv/old"));
+                    c.answer_permission(&request, Some("cancel"));
                 }
                 Ok(AcpEvent::Permission { request, title, command, tool, file, .. }) => {
                     assert_eq!(tool, "edit_file");

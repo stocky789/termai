@@ -1,6 +1,6 @@
 [package]
 name = "termai"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 description = "TermAI - an open-source SSH client and terminal with built-in AI help"
 license = "GPL-3.0-or-later"
