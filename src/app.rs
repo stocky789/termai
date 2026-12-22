@@ -568,6 +568,9 @@ pub struct App {
     pub(crate) cross: crate::crosstalk::Hub,
     /// Built-in updates (update.rs, update_ui.rs).
     pub updater: crate::update::Updater,
+    /// Coding agents asked for their models without a session (the model picker), by id.
+    pub model_loads: crate::ai_panel::ModelLoads,
+    model_load_rx: Vec<(String, std::sync::mpsc::Receiver<Result<crate::acp::Controls, String>>)>,
 }
 
 /// One toast notification.
@@ -666,6 +669,8 @@ impl App {
             backdrop_window: crate::glass::window(cc),
             glass_applied: None,
             popup_was_open: false,
+            model_loads: Default::default(),
+            model_load_rx: vec![],
             updater: crate::update::Updater::new(&cc.egui_ctx, !demo && !crate::policy::get().disable_updates),
         };
         app.after_update(&cc.egui_ctx);
@@ -5005,6 +5010,11 @@ pub fn agent_models(ctl: &crate::acp::Controls) -> (Vec<crate::acp::Choice>, Str
     }
 }
 
+/// The agent's models as the settings remember them: (id, name, description).
+fn model_list(ctl: &crate::acp::Controls) -> Vec<(String, String, String)> {
+    agent_models(ctl).0.into_iter().map(|m| (m.id, m.name, m.description)).collect()
+}
+
 /// The agent's own modes, the current one and the option id when they come as a config option.
 #[allow(dead_code)]
 pub fn agent_modes(ctl: &crate::acp::Controls) -> (Vec<crate::acp::Choice>, String, Option<String>) {
@@ -5138,7 +5148,81 @@ pub(crate) fn acp_scrub(s: &mut Session) {
     }
 }
 
+/// The program and environment that run a coding agent.
+fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
+    let launch = crate::agent_detect::resolve(agent)?;
+    let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut env = vec![];
+    if pass_keys && acp_wants_openai_key(&agent.id, &agent.command, prog) {
+        if let Some(k) = ai::api_key() {
+            env.push(("OPENAI_API_KEY".to_string(), k));
+        }
+    }
+    if is_codex_agent(&agent.id, &agent.command) {
+        let existing = std::env::var("CODEX_CONFIG").ok();
+        if let Some(cfg) = codex_web_search_config(autonomy, existing.as_deref()) {
+            env.push(("CODEX_CONFIG".to_string(), cfg));
+        }
+    }
+    Ok((launch, env))
+}
+
 impl App {
+    /// The model picker's "Show models": asks a coding agent for its models in the background.
+    pub fn load_agent_models(&mut self, engine: &str, ctx: &egui::Context) {
+        use crate::ai_panel::ModelLoad;
+        if matches!(self.model_loads.get(engine), Some(ModelLoad::Loading)) {
+            return;
+        }
+        let ai = &self.vault.settings.ai;
+        let Some(agent) = ai.acp_agents.iter().find(|a| a.id == engine) else { return };
+        let launch = match crate::policy::get().agents_blocked() {
+            Some(e) => Err(e),
+            None => agent_launch(agent, ai.acp_pass_keys && !self.demo, &ai.autonomy),
+        };
+        let state = match launch {
+            Ok((launch, env)) => {
+                self.model_load_rx.push((engine.to_string(), crate::acp::load_controls(launch, env, ctx.clone())));
+                ModelLoad::Loading
+            }
+            Err(e) => ModelLoad::Failed(e),
+        };
+        self.model_loads.insert(engine.to_string(), state);
+    }
+
+    /// Takes the answers to load_agent_models.
+    fn poll_model_loads(&mut self, ctx: &egui::Context) {
+        use crate::ai_panel::ModelLoad;
+        use std::sync::mpsc::TryRecvError;
+        let mut done = vec![];
+        self.model_load_rx.retain(|(engine, rx)| {
+            let r = match rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err("The agent stopped.".into()),
+            };
+            done.push((engine.clone(), r));
+            false
+        });
+        for (engine, r) in done {
+            match r {
+                Ok(ctl) => {
+                    let list = model_list(&ctl);
+                    if list.is_empty() {
+                        self.model_loads.insert(engine, ModelLoad::NoModels);
+                    } else {
+                        self.model_loads.remove(&engine);
+                        self.vault.settings.ai.acp_models.insert(engine, list);
+                        self.mark_dirty(ctx);
+                    }
+                }
+                Err(e) => {
+                    self.model_loads.insert(engine, ModelLoad::Failed(e));
+                }
+            }
+        }
+    }
+
     /// Starts the coding agent for this session (if it isn't running already) and opens
     /// its session, so its modes, models and options show up.
     pub fn start_acp(&mut self, sid: u64, agent: &vault::AcpAgent, ctx: &egui::Context) -> Result<(), String> {
@@ -5150,6 +5234,7 @@ impl App {
         let autonomy = self.vault.settings.ai.autonomy.clone();
         let remote = self.sessions.iter().find(|s| s.id == sid).map(|s| !s.is_local).unwrap_or(false);
         let meta = acp_start_meta(&agent.id, &agent.command, &self.vault.settings.ai, remote);
+        let model = self.vault.settings.ai.acp_choices.get(&format!("{}/model", agent.id)).cloned();
         let Some(s) = self.session_mut(sid) else { return Err("No session.".into()) };
         if s.acp.is_some() && s.acp_engine != agent.id {
             s.acp = None;
@@ -5168,22 +5253,10 @@ impl App {
                 None => return Err("Connect the session first; the agent works through the SSH connection.".into()),
             }
         };
-        let launch = crate::agent_detect::resolve(agent)?;
-        let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let mut env = vec![];
-        if pass_keys && acp_wants_openai_key(&agent.id, &agent.command, prog) {
-            if let Some(k) = ai::api_key() {
-                env.push(("OPENAI_API_KEY".to_string(), k));
-            }
-        }
-        if is_codex_agent(&agent.id, &agent.command) {
-            let existing = std::env::var("CODEX_CONFIG").ok();
-            if let Some(cfg) = codex_web_search_config(&autonomy, existing.as_deref()) {
-                env.push(("CODEX_CONFIG".to_string(), cfg));
-            }
-        }
+        let (launch, env) = agent_launch(agent, pass_keys, &autonomy)?;
         let c = crate::acp::AcpClient::spawn(launch, env, target, ctx.clone())?;
         c.set_start_meta(meta);
+        c.set_start_model(model);
         // Claude Code's own tools act on this PC (switched off over SSH, acp_start_meta):
         // it gets TermAI's tools for the server instead. Other agents use the ACP
         // terminal and file methods, which already act on the server.
@@ -5396,6 +5469,7 @@ impl App {
 
     /// Folds the agents' progress into each session's chat.
     fn acp_poll(&mut self, ctx: &egui::Context) {
+        self.poll_model_loads(ctx);
         self.acp_shell_tick(ctx);
         let now = ctx.input(|i| i.time);
         let ai_settings = self.vault.settings.ai.clone();
@@ -5422,9 +5496,8 @@ impl App {
                     }
                     E::Controls(ctl) => {
                         // Remember this agent's models for the model picker.
-                        let (models, _, _) = agent_models(&ctl);
-                        if !models.is_empty() && !s.acp_engine.is_empty() {
-                            let list: Vec<(String, String, String)> = models.iter().map(|m| (m.id.clone(), m.name.clone(), m.description.clone())).collect();
+                        let list = model_list(&ctl);
+                        if !list.is_empty() && !s.acp_engine.is_empty() {
                             if self.vault.settings.ai.acp_models.get(&s.acp_engine) != Some(&list) {
                                 self.vault.settings.ai.acp_models.insert(s.acp_engine.clone(), list);
                                 models_changed = true;
