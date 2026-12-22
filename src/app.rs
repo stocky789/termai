@@ -5497,11 +5497,9 @@ impl App {
                     E::Controls(ctl) => {
                         // Remember this agent's models for the model picker.
                         let list = model_list(&ctl);
-                        if !list.is_empty() && !s.acp_engine.is_empty() {
-                            if self.vault.settings.ai.acp_models.get(&s.acp_engine) != Some(&list) {
-                                self.vault.settings.ai.acp_models.insert(s.acp_engine.clone(), list);
-                                models_changed = true;
-                            }
+                        if !list.is_empty() && !s.acp_engine.is_empty() && self.vault.settings.ai.acp_models.get(&s.acp_engine) != Some(&list) {
+                            self.vault.settings.ai.acp_models.insert(s.acp_engine.clone(), list);
+                            models_changed = true;
                         }
                         // Put back what the person picked last time for this agent. Its mode
                         // follows TermAI's Permissions setting (sync_agent_permissions below).

@@ -3060,7 +3060,7 @@ mod tests {
         let loads: Vec<_> = agents.map(|a| (a.id.clone(), load_controls(crate::agent_detect::resolve(&a).unwrap(), vec![], egui::Context::default()))).collect();
         for (id, rx) in loads {
             let r = rx.recv_timeout(Duration::from_secs(55)).unwrap();
-            println!("{id}: {:?}", r.as_ref().map(|c| crate::app::agent_models(c)));
+            println!("{id}: {:?}", r.as_ref().map(crate::app::agent_models));
             assert!(!crate::app::agent_models(&r.unwrap()).0.is_empty(), "{id}");
         }
     }
