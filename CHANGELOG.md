@@ -21,6 +21,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.5.0] - 2026-12-22
+
 ### Major Feature
 
 - **Queue messages while the AI is working**: you can keep typing and send follow-up messages (including attachments and `@`-mentions) while the AI or a coding agent is still thinking or running commands. Queued messages appear in a compact tray above the input where you can reorder, edit, remove or clear them, and TermAI sends each one in order as soon as the current turn finishes. Pressing **Stop** pauses the queue instead of discarding it.
