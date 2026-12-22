@@ -440,7 +440,8 @@ fn model_picker(ui: &mut egui::Ui, v: &AgentView, info: &PanelInfo, acts: &mut V
                     } else {
                         vec![]
                     };
-                    let models = if !live.is_empty() { live } else { ai.acp_models.get(&a.id).cloned().unwrap_or_default() };
+                    let running = !live.is_empty();
+                    let models = if running { live } else { ai.acp_models.get(&a.id).cloned().unwrap_or_default() };
                     if models.is_empty() {
                         let starting = cur_engine == a.id && v.engine == a.id && v.client.is_some_and(|c| !c.started());
                         let load = info.model_loads.get(&a.id);
@@ -471,6 +472,22 @@ fn model_picker(ui: &mut egui::Ui, v: &AgentView, info: &PanelInfo, acts: &mut V
                         if style::menu_choice(ui, cur_engine == a.id && cur_id == *mid, label, desc).clicked() {
                             acts.push(Act::PickModel { engine: a.id.clone(), model: mid.clone() });
                             ui.close();
+                        }
+                    }
+                    // A saved list can be out of date; a running agent's own list isn't.
+                    if !running {
+                        let load = info.model_loads.get(&a.id);
+                        if load == Some(&ModelLoad::Loading) {
+                            style::menu_item_ex(ui, Some(Icon::Refresh), "Loading models…", "", false, false);
+                            continue;
+                        }
+                        if let Some(ModelLoad::Failed(e)) = load {
+                            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(e).size(style::TS_MICRO).color(style::WARNING)).wrap());
+                            });
+                        }
+                        if style::menu_item(ui, Some(Icon::Refresh), "Refresh models", "", false).clicked() {
+                            acts.push(Act::LoadModels(a.id.clone()));
                         }
                     }
                 }
