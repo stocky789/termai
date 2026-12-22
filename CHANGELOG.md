@@ -21,6 +21,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.5.3] - 2026-12-22
+
+### Bug Fixes
+
+- **Codex works in your SSH session**: Codex now runs commands and edits files on the server you are connected to, in the thread you asked in. Before, it could only reach the server by opening extra threads. Its own shell, which acts on your computer, is off in SSH sessions.
+- **Agents stay in your session**: no AI agent can look at, use or open other threads until you mention another thread or server (or agree when it suggests one). TermAI enforces this for every agent and Permissions setting. Agents also can't open a second thread on the same machine unless you ask for one.
+- **Every coding agent can use the server's tools over SSH**: agents that accept TermAI's tools can all run commands and edit files on the server you are connected to.
+- **Full auto with Codex**: Full auto now uses Codex's full access mode, so it no longer reviews every step ("Guardian Review").
+- **Clear permission questions from Codex**: when Codex asks to use one of TermAI's tools, the question shows the command or file, and your Permissions setting is applied to it.
+
 ## [1.5.2] - 2026-12-22
 
 ### Minor Feature

@@ -125,6 +125,9 @@ pub struct SessionContext {
 /// Told to the AI when the person chose Full auto: no confirmations, no interactive prompts.
 pub const FULL_AUTO_RULES: &str = "The person has chosen FULL AUTO: they have already approved every command, including ones that change, restart, install or delete things. Do not ask for confirmation or permission and do not stop to warn; just run what the goal needs. Only ask when you truly lack information only the person has (never for a password or other secret: those are asked for securely by TermAI, see Credentials). Keep commands non-interactive so nothing waits for a keypress: use -y / --yes / --noconfirm, DEBIAN_FRONTEND=noninteractive, --no-pager, and avoid editors and pagers.";
 
+/// Told to every agent, TermAI's own and coding agents alike.
+pub const FOCUS_RULES: &str = "Stay on the task: do what the person asked, where they asked it, in the most direct way. Look only at what the task needs, don't explore or change anything unrelated, and stop when it is done. If the direct way is blocked, fix that one thing; if you can't, say what is in the way instead of working around it with something they didn't ask for.";
+
 /// How the built-in agent works (written for TermAI; the behaviour follows what
 /// terminal agents like Warp's do: keep going with tools until the job is done,
 /// watch long-running commands instead of giving up, and talk only at the end).
@@ -238,7 +241,8 @@ fn system_prompt(mode: Mode, ctx: &SessionContext, tools: bool, attachments: boo
     };
     let threads = if mode == Mode::Agent && tools && ctx.threads { format!("\n\n{}", crate::crosstalk::rules("")) } else { String::new() };
     let attached = if attachments && mode != Mode::Command { format!("\n\n{}", crate::attach::RULES) } else { String::new() };
-    format!("{place}\n\n{rules}{permissions}{web}{threads}{attached}{full}")
+    let focus = if mode == Mode::Agent { format!("\n\n{FOCUS_RULES}") } else { String::new() };
+    format!("{place}\n\n{rules}{permissions}{web}{focus}{threads}{attached}{full}")
 }
 
 /// The agent's tools, in OpenAI function-calling form.

@@ -1592,7 +1592,7 @@ impl App {
             shell: if s.is_local { "a local shell".into() } else { "an SSH session".into() },
             screen: crate::credentials::redact(&s.term.context_text(st.context_lines, vault::CONTEXT_MAX_CHARS)).into_owned(),
             autonomy: st.autonomy.clone(),
-            threads: st.cross_threads,
+            threads: self.cross_wanted(s),
         }
     }
 
@@ -4766,6 +4766,13 @@ pub fn is_codex_agent(agent_id: &str, command: &str) -> bool {
     agent_id == "codex" || command.contains("codex-acp")
 }
 
+/// Agents whose own shell and file tools always act on this PC (their adapters never use the
+/// ACP terminal or file methods): over SSH those are switched off (acp_start_meta,
+/// codex_remote_config) and TermAI's server tools take their place.
+pub fn needs_server_tools(agent_id: &str, command: &str) -> bool {
+    is_claude_agent(agent_id, command) || is_codex_agent(agent_id, command)
+}
+
 /// Whether `OPENAI_API_KEY` should be forwarded when `acp_pass_keys` is enabled.
 /// Known non-OpenAI agents (Claude Code, Gemini CLI) are skipped; Codex and custom
 /// agents still receive it.
@@ -4804,6 +4811,18 @@ pub fn codex_web_search_config(autonomy: &str, existing: Option<&str>) -> Option
             serde_json::to_string(&v).ok()
         }
     }
+}
+
+/// `CODEX_CONFIG` for an SSH session: `existing` with Codex's own shell switched off, as it
+/// would run on this PC. None when `existing` isn't a JSON object.
+pub fn codex_remote_config(existing: Option<&str>) -> Option<String> {
+    let mut v: serde_json::Value = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => serde_json::from_str(raw).ok()?,
+        None => serde_json::json!({}),
+    };
+    let features = v.as_object_mut()?.entry("features").or_insert_with(|| serde_json::json!({}));
+    features.as_object_mut()?.insert("shell_tool".into(), false.into());
+    serde_json::to_string(&v).ok()
 }
 
 /// Whether an ACP permission request should be approved automatically for the current
@@ -4891,6 +4910,11 @@ mod acp_start_meta_tests {
         assert_eq!(v["web_search"], "live");
         assert_eq!(codex_web_search_config("full", Some(r#"{"web_search":"disabled"}"#)), None);
         assert_eq!(codex_web_search_config("full", Some("not json")), None);
+        // Over SSH its own shell is off, whatever else is set.
+        assert_eq!(codex_remote_config(None).as_deref(), Some(r#"{"features":{"shell_tool":false}}"#));
+        let v: serde_json::Value = serde_json::from_str(&codex_remote_config(Some(r#"{"web_search":"live","features":{"goals":true}}"#)).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"web_search": "live", "features": {"goals": true, "shell_tool": false}}));
+        assert_eq!(codex_remote_config(Some("not json")), None);
     }
 
     #[test]
@@ -4953,8 +4977,8 @@ mod acp_start_meta_tests {
     }
 }
 
-/// The agent mode that never asks (Claude Code: "bypassPermissions").
-const NO_ASK_MODES: &[&str] = &["bypassPermissions", "bypass_permissions", "yolo", "full-access", "full_access"];
+/// The agent mode that never asks (Claude Code: "bypassPermissions", Codex: "agent-full-access").
+const NO_ASK_MODES: &[&str] = &["bypassPermissions", "bypass_permissions", "yolo", "agent-full-access", "full-access", "full_access"];
 
 /// The agent's asking (default) mode, in order of preference.
 const ASK_MODES: &[&str] = &["default", "ask", "read-only", "read_only"];
@@ -5048,6 +5072,13 @@ mod agent_mode_tests {
         assert_eq!(agent_mode_for("safe", CODEX).as_deref(), Some("auto"));
         assert_eq!(agent_mode_for("full", CODEX).as_deref(), Some("full-access"));
         assert_eq!(agent_mode_for("plan", CODEX).as_deref(), Some("read-only"));
+        // As codex-acp 2.16 names them. "agent" has Codex review itself instead of asking
+        // TermAI, so it is never picked.
+        let now = &["read-only", "workspace-write", "agent", "agent-full-access"];
+        assert_eq!(agent_mode_for("full", now).as_deref(), Some("agent-full-access"));
+        for a in ["ask", "read_only", "safe", "plan"] {
+            assert_eq!(agent_mode_for(a, now).as_deref(), Some("read-only"), "{a}");
+        }
         assert_eq!(agent_mode_for("full", &[]), None);
     }
 }
@@ -5148,8 +5179,8 @@ pub(crate) fn acp_scrub(s: &mut Session) {
     }
 }
 
-/// The program and environment that run a coding agent.
-pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
+/// The program and environment that run a coding agent. `remote`: for an SSH session.
+pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str, remote: bool) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
     let launch = crate::agent_detect::resolve(agent)?;
     let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut env = vec![];
@@ -5160,7 +5191,11 @@ pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &
     }
     if is_codex_agent(&agent.id, &agent.command) {
         let existing = std::env::var("CODEX_CONFIG").ok();
-        if let Some(cfg) = codex_web_search_config(autonomy, existing.as_deref()) {
+        let mut cfg = codex_web_search_config(autonomy, existing.as_deref());
+        if remote {
+            cfg = codex_remote_config(cfg.as_deref().or(existing.as_deref())).or(cfg);
+        }
+        if let Some(cfg) = cfg {
             env.push(("CODEX_CONFIG".to_string(), cfg));
         }
     }
@@ -5183,7 +5218,7 @@ impl App {
         let Some(agent) = ai.acp_agents.iter().find(|a| a.id == engine) else { return };
         let launch = match crate::policy::get().agents_blocked() {
             Some(e) => Err(e),
-            None => agent_launch(agent, ai.acp_pass_keys && !self.demo, &ai.autonomy),
+            None => agent_launch(agent, ai.acp_pass_keys && !self.demo, &ai.autonomy, false),
         };
         let state = match launch {
             Ok((launch, env)) => {
@@ -5258,19 +5293,15 @@ impl App {
                 None => return Err("Connect the session first; the agent works through the SSH connection.".into()),
             }
         };
-        let (launch, env) = agent_launch(agent, pass_keys, &autonomy)?;
+        let (launch, env) = agent_launch(agent, pass_keys, &autonomy, remote)?;
         let c = crate::acp::AcpClient::spawn(launch, env, target, ctx.clone())?;
         c.set_start_meta(meta);
         c.set_start_model(model);
-        // Claude Code's own tools act on this PC (switched off over SSH, acp_start_meta):
-        // it gets TermAI's tools for the server instead. Other agents use the ACP
-        // terminal and file methods, which already act on the server.
-        if remote && is_claude_agent(&agent.id, &agent.command) {
+        // Every agent gets TermAI's tools for the server (with ask_secret, …): many never use
+        // the ACP terminal and file methods, and without a way to act on the server they
+        // go looking for one.
+        if remote {
             c.offer_server_tools();
-        } else if remote {
-            // Every agent gets the credential tools (ask_secret, …) for commands it runs
-            // in the person's shell or on a hidden SSH channel.
-            c.offer_credential_tools();
         }
         // And the thread tools (list_threads, run_in_thread, message_thread, …; crosstalk.rs).
         if cross {
@@ -5343,7 +5374,7 @@ impl App {
             let user = if details { s.host_id.as_ref().and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h)).map(|h| h.username.clone()).unwrap_or_default() } else { String::new() };
             (if details || s.is_local { s.title.clone() } else { "a remote server".into() }, user)
         };
-        let tools_off = is_claude_agent(&agent.id, &agent.command);
+        let tools_off = needs_server_tools(&agent.id, &agent.command);
         if let Err(e) = self.start_acp(sid, &agent, ctx) {
             if let Some(s) = self.session_mut(sid) {
                 if again.is_none() {
