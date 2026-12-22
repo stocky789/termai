@@ -21,6 +21,63 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.5.0] - 2026-12-22
+
+### Major Feature
+
+- **Queue messages while the AI is working**: you can keep typing and send follow-up messages (including attachments and `@`-mentions) while the AI or a coding agent is still thinking or running commands. Queued messages appear in a compact tray above the input where you can reorder, edit, remove or clear them, and TermAI sends each one in order as soon as the current turn finishes. Pressing **Stop** pauses the queue instead of discarding it.
+- **Terminal search (Ctrl+F)**: search terminal output and scrollback with live match highlights, match count, and Enter / Shift+Enter navigation (automatically unfolding matching blocks).
+- **Terminal mouse support and clickable links**: full-screen programs such as `htop`, `tmux`, `vim` and `mc` now respond to clicks, dragging and the scroll wheel. Hold **Shift** while dragging to select text locally instead. Terminal links (OSC 8 and web URLs) open on Ctrl+click, and links in AI answers and web search results are clickable.
+- **SFTP editor upgrades**: syntax highlighting for common languages and configuration files (Shell, JSON, YAML, TOML, INI/Nginx/systemd, Rust, Python, JS/TS, Dockerfile, SQL, Markdown, HTML/XML), unified undo and redo across typing, smart indentation and find/replace, external-change detection before saving, and open SFTP panes and editor tabs now stay intact when an SSH session reconnects.
+
+### Minor Feature
+
+- **Fuller `~/.ssh/config` import**: importing your OpenSSH config now brings in `Host *` defaults, multi-alias `Host` lines, `ProxyJump` jump hosts, `IdentityFile` keys (without duplicating keys already in your vault) and `Include` files.
+- **SSH agent forwarding and OpenSSH host-key compatibility**: forward your local SSH agent to remote servers when using agent authentication, verify servers across multiple host-key algorithms without false key-change warnings, and recognise hosts already trusted in `~/.ssh/known_hosts`.
+- **Faster, more reliable AI conversations**: TermAI automatically retries temporary network and rate-limit errors, keeps system prompts stable so providers can use prompt caching (with cached tokens shown in the usage meter), adjusts context compaction to the model in use, supports `/compact` to free up context on demand, and handles multi-tool replies without dropping extra calls.
+- **Remote clipboard (OSC 52) and IME support**: remote programs such as `tmux` and `neovim` can copy directly to your local clipboard, and IME composition (such as CJK and dead-key input) now works in the terminal.
+- **Optional passphrase-encrypted vault exports**: use **Export encrypted…** in **Settings › Vault & data** to protect exported backups (including SSH private keys) with a passphrase. Importing detects encrypted exports automatically and prompts inline for the passphrase while keeping plain JSON export and import working as before.
+- **Windows ARM64 auto-updates and Linux `ssh://` links**: built-in automatic updates and `install.ps1` now support Windows on ARM64, and clicking `ssh://` links opens directly in TermAI on Linux.
+- **Managed update policy**: administrators can disable automatic and manual updates with `DisableUpdates`, and enforce organisation policies via managed files on Linux (`/etc/termai/policy.json`) and macOS as well as the Windows registry.
+
+### Bug Fixes
+
+- **AI & coding-agent reliability and safety**:
+  - Stricter safety checks catch destructive commands hidden inside shell wrappers (`bash -c`, `sh -c`, `eval`, `pwsh -c`), double-quoted substitutions and extra `sudo`/`env`/`xargs` flags while keeping benign commands running smoothly in **Auto-run safe** and **Full auto**.
+  - Fixed read-only mode edge cases with multiline commands, `find -delete`/`-exec`, `env`, mutating `git` options and typing into running prompts.
+  - Off-screen Enter approval no longer bypasses confirmation for destructive cross-thread commands.
+  - Built-in file tools now back up destination files before overwriting during cross-thread copies, avoid misreporting a completed write as failed if backup renaming hits a temporary lock, and block reading TermAI's own vault and backup files while keeping normal user files (such as `~/.ssh/config` and `.env`) accessible.
+  - Copying a file over 10 MB onto an existing one between threads now keeps the previous version next to it as `name.termai-old`, so a failed copy can no longer lose it. Copies onto pipes and devices are refused instead of hanging, and two copies to the same file no longer mix their contents.
+  - Saved threads, Markdown copies, exported transcripts, cross-thread reads/searches and agent logs now scrub known secret tokens as well as session secrets so credentials aren't persisted or exposed across restarts.
+  - `OPENAI_API_KEY` is no longer passed to non-OpenAI coding agents such as Claude Code and Gemini CLI, and local/LAN/Tailscale AI URL detection now parses the host properly.
+  - Fixed coding-agent (ACP) SFTP recovery after channel drops, bounded retained finished-job memory, fixed `wait_for_exit` thread leaks, and hardened Windows command escaping.
+- **SSH & terminal**:
+  - The secure password card now recognises the `sudo` prompt used by newer Ubuntu releases (`[sudo: authenticate] Password:`), instead of refusing to type the password.
+  - Closing a session connected through a jump host now closes the jump-host connection instead of leaking it, and jump-host tunnels now time out cleanly instead of hanging.
+  - Local shells whose path contains spaces (such as `C:\Program Files\PowerShell\7\pwsh.exe`) now launch properly on Windows.
+  - Starting a port forward or SFTP browser for a host that prompts for a password now attaches to the newly opened session instead of another open tab or dropping the request.
+  - SSH sessions now advertise truecolor support (`COLORTERM=truecolor`), SOCKS5 forwarding reports connection errors accurately instead of closing abruptly, and remote port forwards reject unknown ports cleanly.
+  - Opening an `ssh://` link no longer auto-runs a saved host's startup snippet.
+  - Modern terminal apps (`neovim`, `helix`, `fish`, `delta`) start without waiting on query timeouts thanks to in-stream cursor, device-attribute and theme-colour replies.
+  - Screen and scrollback clear sequences split across network packets now clear cleanly without double-counting evicted rows, dragging to select text starts from the exact character clicked, and `docker ps` / `kubectl` tables handle `sudo -u` flags and CJK/emoji widths cleanly.
+  - Fixed Windows default-terminal handoff handle leaks and registration matching, plus PowerShell/Zsh shell-integration path quoting.
+- **SFTP & editor**:
+  - Cancelling an SFTP replace copy no longer deletes the existing destination file, and saving files from the built-in editor writes safely via a temporary file so a dropped connection can't leave an empty file.
+  - Fixed file loss when copying or moving in the SFTP tab: replacing a file with a hard link to itself no longer empties it, moving items into the same folder through a symlink no longer deletes them, and replacing a folder with something inside it is now refused.
+  - Clicking **Cancel** interrupts stalled SFTP transfers immediately, opening folders with many symlinks no longer floods the server with simultaneous requests, double-clicking on a slow link no longer opens duplicate editor tabs, and "Open the terminal here" quotes Windows remote paths properly.
+  - Binary files with NUL bytes beyond the first 8 KB are now detected cleanly, and case-sensitive remote renames and Windows self-copy guards work accurately.
+- **Updater, vault & settings**:
+  - Updates installed interactively, on quit and via the elevated Windows updater now verify the downloaded file's SHA-256 hash while copying it into place, and elevated Windows updates also re-verify the signed update manifest and target binary before replacing it.
+  - Vault and thread files now write safely via unique temporary files with `fsync`, and thread/draft saves run in the background so the interface stays smooth.
+  - Forgetting a known host while new fingerprints arrive can no longer remove the wrong server, importing an older vault runs migrations before unlocking keys, and installing a public key safely quotes comments and rejects malformed multi-line keys.
+  - Password, passphrase and API key fields no longer leave typed secrets in undo history after closing or saving, and `--purge-data` now cleans up staged updater downloads on Windows as well.
+  - Updated **Settings › Keyboard** so shortcuts match current behaviour (`Ctrl+Shift+N` for new thread, `Ctrl+Shift+L` to show or hide AI in the timeline, and `Ctrl+F` to find in terminal output).
+
+### Miscellaneous
+
+- Improved rendering and scrolling performance by caching terminal themes, table layouts, editor layout jobs and diff computations (linear-space Myers diff for large files).
+- Hardened CI and release pipelines: Windows Clippy checks, pinned and hash-verified Linux packaging tools (`appimagetool` and `cargo-deb`), fail-closed release signing, header-based git authentication in workflows, and domain-separated encryption for agent file backups (fully compatible with existing backups).
+
 ## [1.4.0] - 2026-12-21
 
 ### Minor Feature

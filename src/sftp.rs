@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui::{self, pos2, vec2, CornerRadius, Key, Rect, RichText, Sense, Stroke, UiBuilder};
@@ -36,18 +36,32 @@ pub enum Nav {
     Stay,
 }
 
+/// Metadata snapshot of a file when opened, reloaded, or saved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FileStamp {
+    pub modified: Option<u64>,
+    pub size: u64,
+}
+
+impl FileStamp {
+    fn from_entry(e: &Entry) -> Self {
+        Self { modified: e.modified, size: e.size }
+    }
+}
+
 pub enum SftpEvent {
-    Ready(Arc<SftpSession>, String),
-    Failed(String),
+    Ready(u64, Arc<SftpSession>, String),
+    Failed(u64, String),
     Listing { side: usize, gen: u64, nav: Nav, select: Option<String>, result: Result<(String, Vec<Entry>), String> },
     /// A single change finished (new folder, rename, permissions…): the message,
     /// the panes to list again and a name to select there.
     Done(Result<String, String>, [bool; 2], Option<(usize, String)>),
     JobAsk(u64, Vec<String>, oneshot::Sender<Policy>),
     JobDone(u64, Result<ops::Summary, String>),
-    Opened { side: usize, path: String, result: Result<Vec<u8>, String> },
-    Reloaded(u64, Result<Vec<u8>, String>),
-    Saved(u64, Result<(), String>),
+    Opened { side: usize, path: String, stamp: Option<FileStamp>, result: Result<Vec<u8>, String> },
+    Reloaded(u64, Option<FileStamp>, Result<Vec<u8>, String>),
+    Saved(u64, Result<Option<FileStamp>, String>),
+    SaveConflict { id: u64, current: FileStamp },
     Measured(u64, Result<(u64, u64, u64), String>),
 }
 
@@ -202,18 +216,29 @@ struct PathPrompt {
     path: String,
 }
 
+/// Non-blocking notice shown when a file changed externally before Save.
+struct ExternalConflict {
+    current: FileStamp,
+}
+
 /// An open editor tab.
 struct Tab {
     id: u64,
     side: usize,
     ed: Editor,
     close_after_save: bool,
+    stamp: Option<FileStamp>,
+    conflict: Option<ExternalConflict>,
 }
 
 pub struct SftpView {
     pub session_id: u64,
     pub title: String,
     sftp: Option<Arc<SftpSession>>,
+    /// New SSH session slot waiting to become ready after `rebind_session`.
+    pending_ssh: Option<Arc<Mutex<Option<SshHandle>>>>,
+    /// Incremented on every connection/rebind so stale Ready/Failed events are ignored.
+    conn_gen: u64,
     /// Home folders (local, remote) for "~".
     home: [String; 2],
     panes: [Pane; 2],
@@ -232,6 +257,8 @@ pub struct SftpView {
     props: Option<Props>,
     prompt: Option<PathPrompt>,
     tabs: Vec<Tab>,
+    /// In-flight `(side, path)` opens so double-clicking on a slow link never opens duplicates.
+    opening: HashSet<(usize, String)>,
     /// The editor tab shown; None = the files.
     tab: Option<u64>,
     confirm_close: Option<u64>,
@@ -297,6 +324,8 @@ impl SftpView {
             session_id,
             title,
             sftp: None,
+            pending_ssh: None,
+            conn_gen: 1,
             home: [local_home.clone(), String::new()],
             panes: [Pane::new(local_home), Pane::new(String::new())],
             status: "Opening SFTP…".into(),
@@ -312,6 +341,7 @@ impl SftpView {
             props: None,
             prompt: None,
             tabs: vec![],
+            opening: HashSet::new(),
             tab: None,
             confirm_close: None,
             typeahead: (String::new(), 0.0),
@@ -321,11 +351,10 @@ impl SftpView {
         }
     }
 
-    pub fn open(session_id: u64, title: String, ssh: SshHandle, ctx: egui::Context) -> Self {
-        let mut v = Self::blank(session_id, title);
-        let home = v.home[LOCAL].clone();
-        v.list(LOCAL, home, Nav::Stay, None, &ctx);
-        let tx = v.tx.clone();
+    fn spawn_sftp_connect(&mut self, ssh: SshHandle, ctx: egui::Context) {
+        let gen = self.conn_gen;
+        let tx = self.tx.clone();
+        self.connecting = true;
         runtime().spawn(async move {
             let res = async {
                 let ch = ssh.channel_open_session().await?;
@@ -336,12 +365,46 @@ impl SftpView {
             }
             .await;
             let _ = match res {
-                Ok((s, home)) => tx.send(SftpEvent::Ready(s, home)),
-                Err(e) => tx.send(SftpEvent::Failed(format!("SFTP is not available: {e}"))),
+                Ok((s, home)) => tx.send(SftpEvent::Ready(gen, s, home)),
+                Err(e) => tx.send(SftpEvent::Failed(gen, format!("SFTP is not available: {e}"))),
             };
             ctx.request_repaint();
         });
+    }
+
+    pub fn open(session_id: u64, title: String, ssh: SshHandle, ctx: egui::Context) -> Self {
+        let mut v = Self::blank(session_id, title);
+        let home = v.home[LOCAL].clone();
+        v.list(LOCAL, home, Nav::Stay, None, &ctx);
+        v.spawn_sftp_connect(ssh, ctx);
         v
+    }
+
+    /// Rebinds this SFTP browser to a reconnected SSH session while preserving
+    /// open editor tabs, unsaved edits, and pane directories.
+    pub fn rebind_session(&mut self, new_session_id: u64, new_ssh: Arc<Mutex<Option<SshHandle>>>) {
+        self.session_id = new_session_id;
+        self.conn_gen += 1;
+        self.sftp = None;
+        self.pending_ssh = Some(new_ssh);
+        self.connecting = true;
+        self.opening.retain(|(side, _)| *side != REMOTE);
+        self.cancel_all_jobs();
+        self.say("Reconnecting SFTP…");
+    }
+
+    /// True when any open editor tab has unsaved changes.
+    pub fn has_dirty_tabs(&self) -> bool {
+        self.tabs.iter().any(|t| t.ed.dirty())
+    }
+
+    /// Requests cancellation on all active transfer/delete jobs immediately.
+    pub fn cancel_all_jobs(&self) {
+        for j in &self.jobs {
+            if matches!(j.state, JobState::Running | JobState::Asking(_)) {
+                j.prog.cancel();
+            }
+        }
     }
 
     /// Sample listings, a selection, a job and a changed editor tab for `--demo sftp`
@@ -418,7 +481,7 @@ impl SftpView {
             if let Ok(mut ed) = Editor::new(path, true, old.as_bytes()) {
                 ed.set_text(new);
                 ed.set_review(review);
-                v.tabs.push(Tab { id: 3, side: REMOTE, ed, close_after_save: false });
+                v.tabs.push(Tab { id: 3, side: REMOTE, ed, close_after_save: false, stamp: None, conflict: None });
                 v.tab = Some(3);
             }
         }
@@ -580,11 +643,16 @@ impl SftpView {
         if self.panes[side].entry(name).is_some_and(|e| e.is_dir) {
             return;
         }
+        let open_key = (side, path.clone());
+        if !self.opening.insert(open_key) {
+            return;
+        }
         self.say(format!("Opening {name}…"));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         runtime().spawn(async move {
+            let stamp = fs.stat(&path).await.ok().map(|e| FileStamp::from_entry(&e));
             let result = fs.read_all(&path, MAX_EDIT_BYTES).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(SftpEvent::Opened { side, path, result });
+            let _ = tx.send(SftpEvent::Opened { side, path, stamp, result });
             ctx.request_repaint();
         });
     }
@@ -617,7 +685,8 @@ impl SftpView {
                 anyhow::bail!("{n} already exists");
             }
             fs.write_all(&path, b"").await?;
-            let _ = tx.send(SftpEvent::Opened { side, path, result: Ok(vec![]) });
+            let stamp = fs.stat(&path).await.ok().map(|e| FileStamp::from_entry(&e));
+            let _ = tx.send(SftpEvent::Opened { side, path, stamp, result: Ok(vec![]) });
             c.request_repaint();
             Ok(format!("Created {n}"))
         });
@@ -636,9 +705,20 @@ impl SftpView {
         let dir = &self.panes[side].dir;
         let (from, to) = (fs.join(dir, &old), fs.join(dir, &new));
         let n = new.clone();
+        let remote = fs.is_remote();
         self.run(ctx, format!("Renaming {old}…"), [side == LOCAL, side == REMOTE], Some((side, new)), async move {
-            if fs.lstat(&to).await?.is_some() && !n.eq_ignore_ascii_case(&old) {
-                anyhow::bail!("{n} already exists");
+            if fs.lstat(&to).await?.is_some() {
+                let same = if remote {
+                    false
+                } else {
+                    let (f, t, o, nn) = (from.clone(), to.clone(), old.clone(), n.clone());
+                    tokio::task::spawn_blocking(move || rename_collision_ignored(false, &f, &t, &o, &nn))
+                        .await
+                        .unwrap_or(false)
+                };
+                if !same {
+                    anyhow::bail!("{n} already exists");
+                }
             }
             fs.rename(&from, &to).await?;
             Ok(format!("Renamed {old} to {n}"))
@@ -677,16 +757,29 @@ impl SftpView {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if self.sftp.is_none() {
+            if let Some(ssh) = self.pending_ssh.as_ref().and_then(|slot| slot.lock().ok()?.clone()) {
+                self.pending_ssh = None;
+                self.spawn_sftp_connect(ssh, ctx.clone());
+            }
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                SftpEvent::Ready(s, home) => {
+                SftpEvent::Ready(gen, s, home) => {
+                    if gen != self.conn_gen {
+                        continue;
+                    }
                     self.sftp = Some(s);
                     self.connecting = false;
                     self.say("Connected");
                     self.home[REMOTE] = home.clone();
-                    self.list(REMOTE, home, Nav::Stay, None, ctx);
+                    let target_dir = if self.panes[REMOTE].dir.is_empty() { home } else { self.panes[REMOTE].dir.clone() };
+                    self.list(REMOTE, target_dir, Nav::Stay, None, ctx);
                 }
-                SftpEvent::Failed(msg) => {
+                SftpEvent::Failed(gen, msg) => {
+                    if gen != self.conn_gen {
+                        continue;
+                    }
                     self.connecting = false;
                     self.fail(msg);
                 }
@@ -810,19 +903,28 @@ impl SftpView {
                         self.refresh(s, None, ctx);
                     }
                 }
-                SftpEvent::Opened { side, path, result } => match result.and_then(|b| Editor::new(path.clone(), side == REMOTE, &b)) {
-                    Ok(ed) => {
-                        let id = self.new_id();
-                        self.say(format!("Opened {}", ed.name()));
-                        self.tabs.push(Tab { id, side, ed, close_after_save: false });
-                        self.tab = Some(id);
+                SftpEvent::Opened { side, path, stamp, result } => {
+                    self.opening.remove(&(side, path.clone()));
+                    if let Some(existing) = self.tabs.iter().find(|t| t.side == side && t.ed.path == path) {
+                        self.tab = Some(existing.id);
+                        continue;
                     }
-                    Err(e) => self.fail(e),
-                },
-                SftpEvent::Reloaded(id, result) => {
+                    match result.and_then(|b| Editor::new(path.clone(), side == REMOTE, &b)) {
+                        Ok(ed) => {
+                            let id = self.new_id();
+                            self.say(format!("Opened {}", ed.name()));
+                            self.tabs.push(Tab { id, side, ed, close_after_save: false, stamp, conflict: None });
+                            self.tab = Some(id);
+                        }
+                        Err(e) => self.fail(e),
+                    }
+                }
+                SftpEvent::Reloaded(id, stamp, result) => {
                     let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { continue };
                     match result.and_then(|b| t.ed.reload(&b)) {
                         Ok(()) => {
+                            t.stamp = stamp;
+                            t.conflict = None;
                             let m = format!("Reloaded {}", t.ed.name());
                             self.say(m);
                         }
@@ -833,8 +935,10 @@ impl SftpView {
                     let Some(k) = self.tabs.iter().position(|t| t.id == id) else { continue };
                     let side = self.tabs[k].side;
                     match result {
-                        Ok(()) => {
+                        Ok(new_stamp) => {
                             self.tabs[k].ed.saved();
+                            self.tabs[k].stamp = new_stamp;
+                            self.tabs[k].conflict = None;
                             let m = format!("Saved {}", self.tabs[k].ed.name());
                             self.say(m);
                             if self.tabs[k].close_after_save && !self.tabs[k].ed.dirty() {
@@ -849,6 +953,14 @@ impl SftpView {
                         }
                     }
                 }
+                SftpEvent::SaveConflict { id, current } => {
+                    let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { continue };
+                    t.close_after_save = false;
+                    t.ed.cancel_saving();
+                    t.conflict = Some(ExternalConflict { current });
+                    let name = t.ed.name().to_string();
+                    self.fail(format!("{name} changed on disk since it was opened"));
+                }
                 SftpEvent::Measured(token, r) => {
                     if let Some(p) = self.props.as_mut().filter(|p| p.measuring == Some(token)) {
                         p.measuring = None;
@@ -860,18 +972,46 @@ impl SftpView {
     }
 
     fn save_tab(&mut self, id: u64, bytes: Vec<u8>, ctx: &egui::Context) {
+        self.save_tab_inner(id, bytes, false, ctx);
+    }
+
+    fn save_tab_inner(&mut self, id: u64, bytes: Vec<u8>, force: bool, ctx: &egui::Context) {
         let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return };
         let Some(fs) = self.fs(t.side) else {
             self.fail("Not connected to the server");
             return;
         };
         let path = t.ed.path.clone();
+        let expected_stamp = if force { None } else { t.stamp };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         runtime().spawn(async move {
-            let r = fs.write_all(&path, &bytes).await.map_err(|e| format!("Could not save {path}: {e:#}"));
+            // Best-effort optimistic concurrency check (SFTP has no conditional write).
+            if let Some(exp) = expected_stamp {
+                if let Ok(cur_entry) = fs.stat(&path).await {
+                    let cur = FileStamp::from_entry(&cur_entry);
+                    if cur != exp {
+                        let _ = tx.send(SftpEvent::SaveConflict { id, current: cur });
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let r = match fs.write_all(&path, &bytes).await {
+                Ok(()) => Ok(fs.stat(&path).await.ok().map(|e| FileStamp::from_entry(&e))),
+                Err(e) => Err(format!("Could not save {path}: {e:#}")),
+            };
             let _ = tx.send(SftpEvent::Saved(id, r));
             ctx.request_repaint();
         });
+    }
+
+    /// Clears the external-conflict banner and starts a force-save only if the tab
+    /// is still dirty (`request_save()` returns `Some`), keeping `ed.saving` and
+    /// `ed.base` in sync.
+    fn resolve_conflict_overwrite(&mut self, tid: u64) -> Option<Vec<u8>> {
+        let t = self.tabs.iter_mut().find(|t| t.id == tid)?;
+        t.conflict = None;
+        t.ed.request_save()
     }
 
     fn reload_tab(&mut self, id: u64, ctx: &egui::Context) {
@@ -880,8 +1020,9 @@ impl SftpView {
         let path = t.ed.path.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         runtime().spawn(async move {
+            let stamp = fs.stat(&path).await.ok().map(|e| FileStamp::from_entry(&e));
             let r = fs.read_all(&path, MAX_EDIT_BYTES).await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(SftpEvent::Reloaded(id, r));
+            let _ = tx.send(SftpEvent::Reloaded(id, stamp, r));
             ctx.request_repaint();
         });
     }
@@ -1239,6 +1380,58 @@ fn valid_name(name: &str) -> Result<(), String> {
         Err(format!("\"{name}\" can't be used as a name"))
     } else {
         Ok(())
+    }
+}
+
+/// True when `to` refers to the same local file as `from` on a case-insensitive
+/// filesystem (Windows, or case-insensitive macOS/Unix volumes), so a case-only
+/// rename (`foo` -> `Foo`) is not rejected as a collision. Remote SFTP panes always
+/// return `false` because servers may be case-sensitive and SFTP v3 has no inodes.
+fn rename_collision_ignored(remote: bool, from: &str, to: &str, old: &str, new: &str) -> bool {
+    if remote || old.to_lowercase() != new.to_lowercase() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (from, to);
+        true
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(from), std::fs::symlink_metadata(to)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (from, to);
+        false
+    }
+}
+
+/// Detects a Windows remote path (`C:\...`, `C:/...`, `/C:/...`, or `\\server\share`)
+/// and quotes `cd` cleanly for the target shell without mangling POSIX paths whose
+/// filenames happen to contain backslashes.
+fn cd_command(dir: &str) -> String {
+    let b = dir.as_bytes();
+    let slash_drive = b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && b.get(3).is_none_or(|&c| c == b'/' || c == b'\\');
+    let drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2).is_none_or(|&c| c == b'/' || c == b'\\');
+    let unc = dir.starts_with(r"\\");
+    if slash_drive || drive || unc {
+        let trimmed = if slash_drive { &dir[1..] } else { dir };
+        let win = trimmed.replace('/', "\\");
+        format!("cd {}", crate::complete::quote(&win, crate::cmdspec::Shell::Cmd))
+    } else {
+        format!("cd {}", crate::complete::quote(dir, crate::cmdspec::Shell::Posix))
     }
 }
 
@@ -2006,8 +2199,68 @@ impl App {
             jobs_drawer(ui, f);
         }
         let mut editor_act = None;
+        let mut force_save: Option<(u64, Vec<u8>)> = None;
         let mut panes_rects = [Rect::NOTHING; 2];
         if let Some(tid) = f.tab {
+            let mut banner_act = 0u8; // 1 = reload, 2 = overwrite, 3 = dismiss
+            if let Some((conflict_info, is_dirty)) = f.tabs.iter().find(|t| t.id == tid).and_then(|t| {
+                t.conflict.as_ref().map(|c| {
+                    let detail = match c.current.modified {
+                        Some(m) => format!("Modified {}, {}", when(m), human_size(c.current.size)),
+                        None => human_size(c.current.size),
+                    };
+                    (format!("This file changed on disk since you opened it ({detail})."), t.ed.dirty())
+                })
+            }) {
+                egui::Panel::top("sftp_editor_conflict")
+                    .exact_size(36.0)
+                    .frame(egui::Frame::new().fill(style::warning_soft()).inner_margin(egui::Margin::symmetric(style::SP_12 as i8, 4)))
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = style::SP_8;
+                            style::icon(ui, Icon::Warning, 14.0, style::WARNING);
+                            ui.label(RichText::new(conflict_info).size(style::TS_SMALL).color(style::TEXT_PRIMARY));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = style::SP_4;
+                                if style::icon_btn(ui, Icon::Close, "Dismiss").clicked() {
+                                    banner_act = 3;
+                                }
+                                if btn(Kind::Danger, "Overwrite anyway").small().ui(ui).clicked() {
+                                    banner_act = 2;
+                                }
+                                let reload = btn(Kind::Secondary, "Reload from disk").icon(Icon::Refresh).small().ui(ui);
+                                if is_dirty {
+                                    style::dropdown_menu(&reload, |ui| {
+                                        if style::menu_item(ui, Some(Icon::Refresh), "Discard changes and reload", "", true).clicked() {
+                                            banner_act = 1;
+                                        }
+                                    });
+                                } else if reload.clicked() {
+                                    banner_act = 1;
+                                }
+                            });
+                        });
+                    });
+            }
+            match banner_act {
+                1 => {
+                    if let Some(t) = f.tabs.iter_mut().find(|t| t.id == tid) {
+                        t.conflict = None;
+                    }
+                    editor_act = Some((tid, EditorAct::Reload));
+                }
+                2 => {
+                    if let Some(bytes) = f.resolve_conflict_overwrite(tid) {
+                        force_save = Some((tid, bytes));
+                    }
+                }
+                3 => {
+                    if let Some(t) = f.tabs.iter_mut().find(|t| t.id == tid) {
+                        t.conflict = None;
+                    }
+                }
+                _ => {}
+            }
             egui::CentralPanel::no_frame().frame(style::frame(style::bg_base(), 0)).show(ui, |ui| {
                 if let Some(t) = f.tabs.iter_mut().find(|t| t.id == tid) {
                     if let Some(a) = t.ed.ui(ui) {
@@ -2093,10 +2346,14 @@ impl App {
         for a in acts {
             f.apply(a, &ctx, &mut copied);
         }
-        match editor_act {
-            Some((tid, EditorAct::Save(bytes))) => f.save_tab(tid, bytes, &ctx),
-            Some((tid, EditorAct::Reload)) => f.reload_tab(tid, &ctx),
-            None => {}
+        if let Some((tid, bytes)) = force_save {
+            f.save_tab_inner(tid, bytes, true, &ctx);
+        } else {
+            match editor_act {
+                Some((tid, EditorAct::Save(bytes))) => f.save_tab(tid, bytes, &ctx),
+                Some((tid, EditorAct::Reload)) => f.reload_tab(tid, &ctx),
+                None => {}
+            }
         }
         conflict_dialog(&ctx, f);
         delete_dialog(&ctx, f);
@@ -2113,7 +2370,7 @@ impl App {
             self.toast(&ctx, if many { "Copied the paths" } else { "Copied the path" });
         }
         if let Some(dir) = cd {
-            self.run_command(id, &format!("cd {}", crate::complete::quote(&dir, crate::cmdspec::Shell::Posix)));
+            self.run_command(id, &cd_command(&dir));
             self.active = Active::Session(id);
         } else if back {
             self.active = Active::Session(id);
@@ -2170,14 +2427,7 @@ impl App {
             self.open_sftp(id, &ctx);
         }
         if let Some(h) = connect {
-            let before = self.sessions.len();
-            self.connect_host(h, &ctx);
-            if self.sessions.len() > before {
-                let s = self.sessions.last().unwrap();
-                if !self.pending_sftp.contains(&s.id) {
-                    self.pending_sftp.push(s.id);
-                }
-            }
+            self.open_sftp_for_host(h, &ctx);
         }
     }
 
@@ -2660,7 +2910,7 @@ fn jobs_drawer(ui: &mut egui::Ui, f: &mut SftpView) {
     }
     if let Some(id) = cancel {
         if let Some(j) = f.jobs.iter().find(|j| j.id == id) {
-            j.prog.cancel.store(true, Ordering::Relaxed);
+            j.prog.cancel();
         }
     }
     if let Some(id) = retry {
@@ -2733,5 +2983,122 @@ mod tests {
         assert!(!looks_binary_name("nginx.conf") && !looks_binary_name("Makefile"));
         assert!(valid_name("a/b").is_err() && valid_name("..").is_err() && valid_name("ok.txt").is_ok());
         assert_eq!(crumbs("/var/log", true), [("/".to_string(), "/".to_string()), ("var".into(), "/var".into()), ("log".into(), "/var/log".into())]);
+    }
+
+    #[test]
+    fn case_sensitive_remote_rename_and_cd_quoting() {
+        let dir = std::env::temp_dir().join(format!("termai-sftp-ren-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("foo");
+        let f2 = dir.join("bar");
+        std::fs::write(&f1, "a").unwrap();
+        std::fs::write(&f2, "b").unwrap();
+        let (s1, s2) = (f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned());
+
+        // Remote Linux SFTP must NEVER treat `foo` -> `Foo` as a non-collision.
+        assert!(!rename_collision_ignored(true, &s1, &s1, "foo", "Foo"));
+        // Distinct names are never ignored.
+        assert!(!rename_collision_ignored(false, &s1, &s2, "foo", "bar"));
+        // Local same-inode case-only rename (`foo` -> `Foo`) is allowed on Windows and
+        // case-insensitive Unix filesystems (e.g. macOS APFS).
+        assert!(rename_collision_ignored(false, &s1, &s1, "foo", "Foo"));
+        // On Unix, two distinct inodes are never treated as the same file even if names differ only by case.
+        #[cfg(unix)]
+        assert!(!rename_collision_ignored(false, &s1, &s2, "foo", "Foo"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // POSIX paths (including Linux filenames containing backslashes or colons)
+        assert_eq!(cd_command("/var/log"), "cd /var/log");
+        assert_eq!(cd_command("/var/log/my app"), "cd '/var/log/my app'");
+        assert_eq!(cd_command(r"/srv/a\b"), r"cd '/srv/a\b'");
+        assert_eq!(cd_command(r"/home/me/foo\bar baz"), r"cd '/home/me/foo\bar baz'");
+        assert_eq!(cd_command("/a:b"), "cd /a:b");
+        // Windows remote paths (OpenSSH SFTP `/C:/...`, `C:\...`, UNC)
+        assert_eq!(cd_command(r"C:\Users\Matt"), r"cd C:\Users\Matt");
+        assert_eq!(cd_command(r"C:\Program Files\App"), r#"cd "C:\Program Files\App""#);
+        assert_eq!(cd_command("/C:/Program Files/App"), r#"cd "C:\Program Files\App""#);
+        assert_eq!(cd_command(r"\\server\my share"), r#"cd "\\server\my share""#);
+    }
+
+    #[test]
+    fn save_conflict_overwrite_and_reload_flow() {
+        let mut v = SftpView::demo(1, "web-01".into(), true, false);
+        let ctx = egui::Context::default();
+        let tid = v.tab.unwrap();
+        let tab_idx = v.tabs.iter().position(|t| t.id == tid).unwrap();
+        assert!(v.tabs[tab_idx].ed.dirty());
+
+        // 1. Arm a save, then deliver a SaveConflict from the background worker.
+        let bytes1 = v.tabs[tab_idx].ed.request_save().unwrap();
+        assert!(!bytes1.is_empty());
+        let external = FileStamp { modified: Some(2_000_000_000), size: 999 };
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        assert!(v.tabs[tab_idx].ed.dirty());
+
+        // 2. "Overwrite anyway" while dirty clears conflict, re-arms saving, and returns current bytes.
+        let force_bytes = v.resolve_conflict_overwrite(tid).expect("dirty tab must produce bytes to force-save");
+        assert!(v.tabs[tab_idx].conflict.is_none());
+        let saved_stamp = FileStamp { modified: Some(2_000_000_005), size: force_bytes.len() as u64 };
+        let _ = v.tx.send(SftpEvent::Saved(tid, Ok(Some(saved_stamp))));
+        v.poll(&ctx);
+        assert!(!v.tabs[tab_idx].ed.dirty(), "Saved must update editor baseline");
+        assert_eq!(v.tabs[tab_idx].stamp, Some(saved_stamp));
+
+        // 3. "Overwrite anyway" after the tab became clean must NOT write stale bytes.
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        assert!(v.resolve_conflict_overwrite(tid).is_none(), "clean tab must not write stale bytes");
+        assert!(v.tabs[tab_idx].conflict.is_none());
+
+        // 4. Reload after a conflict on a dirty tab updates baseline, clears conflict,
+        // and preserves the pre-reload edits on the undo stack for Ctrl+Z recovery.
+        v.tabs[tab_idx].ed.set_text("my unsaved edits");
+        assert!(v.tabs[tab_idx].ed.dirty());
+        let _ = v.tx.send(SftpEvent::SaveConflict { id: tid, current: external });
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_some());
+        let _ = v.tx.send(SftpEvent::Reloaded(tid, Some(external), Ok(b"fresh from disk".to_vec())));
+        v.poll(&ctx);
+        assert!(v.tabs[tab_idx].conflict.is_none());
+        assert_eq!(v.tabs[tab_idx].stamp, Some(external));
+        assert!(!v.tabs[tab_idx].ed.dirty());
+        assert!(v.tabs[tab_idx].ed.undo(), "undo after dirty reload must recover unsaved edits");
+        assert!(v.tabs[tab_idx].ed.dirty());
+    }
+
+    #[test]
+    fn rebind_dirty_tabs_and_cancel_all_jobs() {
+        let mut v = SftpView::demo(1, "web-01".into(), true, false);
+        assert!(v.has_dirty_tabs());
+        let saved_dir = v.panes[REMOTE].dir.clone();
+        let tab_count = v.tabs.len();
+
+        let slot = Arc::new(Mutex::new(None));
+        v.rebind_session(42, slot);
+        assert_eq!(v.session_id, 42);
+        assert!(v.connecting);
+        assert!(v.has_dirty_tabs());
+        assert_eq!(v.tabs.len(), tab_count);
+        assert_eq!(v.panes[REMOTE].dir, saved_dir);
+        // Running job must be cancelled immediately.
+        assert!(v.jobs[0].prog.is_cancelled());
+    }
+
+    #[test]
+    fn opening_guard_prevents_duplicate_tabs() {
+        let mut v = SftpView::demo(1, "web-01".into(), false, false);
+        let key = (REMOTE, "/etc/hosts".to_string());
+        assert!(v.opening.insert(key.clone()));
+        assert!(!v.opening.insert(key.clone()), "second double-click while opening must be deduplicated");
+        // Delivering Opened twice should still produce only one tab.
+        let _ = v.tx.send(SftpEvent::Opened { side: REMOTE, path: "/etc/hosts".into(), stamp: None, result: Ok(b"127.0.0.1 localhost\n".to_vec()) });
+        let _ = v.tx.send(SftpEvent::Opened { side: REMOTE, path: "/etc/hosts".into(), stamp: None, result: Ok(b"127.0.0.1 localhost\n".to_vec()) });
+        let ctx = egui::Context::default();
+        v.poll(&ctx);
+        assert!(!v.opening.contains(&key));
+        assert_eq!(v.tabs.iter().filter(|t| t.ed.path == "/etc/hosts").count(), 1);
     }
 }

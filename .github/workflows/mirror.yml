@@ -33,5 +33,7 @@ jobs:
             echo "::error::The GITLAB_TOKEN secret is not set."
             exit 1
           fi
+          gitlab_auth=$(printf 'oauth2:%s' "$GITLAB_TOKEN" | base64 -w0)
           # No force: if the two sides have diverged this fails and someone merges by hand.
-          git push "https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git" "${GITHUB_SHA}:${GITHUB_REF}"
+          git -c "http.https://gitlab.stockhosting.com.au/.extraheader=AUTHORIZATION: basic ${gitlab_auth}" \
+            push "https://gitlab.stockhosting.com.au/stocky789/termai.git" "${GITHUB_SHA}:${GITHUB_REF}"

@@ -92,6 +92,86 @@ impl server::Handler for TestServer {
     }
 }
 
+/// A server whose only use is SFTP, for one connection.
+struct SftpOnly {
+    srv: Option<crate::sftp_ops::tests::server::Srv>,
+    channel: Option<Channel<Msg>>,
+}
+
+impl server::Handler for SftpOnly {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<server::Auth, Self::Error> {
+        Ok(server::Auth::Accept)
+    }
+
+    async fn channel_open_session(&mut self, c: Channel<Msg>, reply: server::ChannelOpenHandle, _s: &mut Session) -> Result<(), Self::Error> {
+        self.channel = Some(c);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(&mut self, channel: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+        match (name, self.channel.take(), self.srv.take()) {
+            ("sftp", Some(c), Some(srv)) => {
+                session.channel_success(channel)?;
+                russh_sftp::server::run(c.into_stream(), srv).await;
+            }
+            _ => session.channel_failure(channel)?,
+        }
+        Ok(())
+    }
+}
+
+/// Connects TermAI's own client to an SSH server that serves files with `srv`.
+/// The connection lasts as long as the returned session.
+pub(crate) fn connect_sftp(srv: crate::sftp_ops::tests::server::Srv) -> (session::SessionHandle, session::SshHandle) {
+    let rt = session::runtime();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(server::Config {
+        keys: vec![russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    rt.spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        if let Ok(running) = server::run_stream(config, sock, SftpOnly { srv: Some(srv), channel: None }).await {
+            let _ = running.await;
+        }
+    });
+    let params = session::ConnectParams {
+        target: session::SshTarget {
+            host: "127.0.0.1".into(),
+            port,
+            auth: session::Auth { username: "tester".into(), password: Some("secret".into()), private_key: None, passphrase: None, use_agent: false, forward_agent: false },
+            keepalive_secs: 0,
+        },
+        jump: None,
+        cols: 80,
+        rows: 24,
+        known_hosts: vec![],
+        env: vec![],
+        startup: None,
+    };
+    let h = session::start_ssh(params, egui::Context::default());
+    let mut ssh = None;
+    assert!(
+        wait_for(&h, 20, |ev| {
+            match ev {
+                SessionEvent::HostKey(mut p) => {
+                    let _ = p.reply.take().unwrap().send(true);
+                }
+                SessionEvent::Closed(m) => panic!("closed early: {m}"),
+                _ => {}
+            }
+            ssh = h.ssh.lock().unwrap().clone();
+            ssh.is_some()
+        }),
+        "not connected"
+    );
+    (h, ssh.unwrap())
+}
+
 fn wait_for(h: &session::SessionHandle, secs: u64, mut f: impl FnMut(SessionEvent) -> bool) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_secs(secs);
     while std::time::Instant::now() < deadline {
@@ -141,7 +221,7 @@ fn ssh_password_shell_and_local_forward() {
         target: session::SshTarget {
             host: "127.0.0.1".into(),
             port: ssh_port,
-            auth: session::Auth { username: "tester".into(), password: Some("secret".into()), private_key: None, passphrase: None, use_agent: false },
+            auth: session::Auth { username: "tester".into(), password: Some("secret".into()), private_key: None, passphrase: None, use_agent: false, forward_agent: false },
             keepalive_secs: 30,
         },
         jump: None,
@@ -216,7 +296,7 @@ fn ssh_password_shell_and_local_forward() {
         target: session::SshTarget {
             host: "127.0.0.1".into(),
             port: ssh_port,
-            auth: session::Auth { username: "tester".into(), password: Some("nope".into()), private_key: None, passphrase: None, use_agent: false },
+            auth: session::Auth { username: "tester".into(), password: Some("nope".into()), private_key: None, passphrase: None, use_agent: false, forward_agent: false },
             keepalive_secs: 0,
         },
         jump: None,
@@ -244,7 +324,7 @@ fn ssh_password_shell_and_local_forward() {
         target: session::SshTarget {
             host: "127.0.0.1".into(),
             port: ssh_port,
-            auth: session::Auth { username: "keyuser".into(), password: None, private_key: Some(pem), passphrase: None, use_agent: false },
+            auth: session::Auth { username: "keyuser".into(), password: None, private_key: Some(pem), passphrase: None, use_agent: false, forward_agent: false },
             keepalive_secs: 0,
         },
         jump: None,
@@ -267,7 +347,7 @@ fn ssh_password_shell_and_local_forward() {
         target: session::SshTarget {
             host: "127.0.0.1".into(),
             port: ssh_port,
-            auth: session::Auth { username: "otpuser".into(), password: None, private_key: None, passphrase: None, use_agent: false },
+            auth: session::Auth { username: "otpuser".into(), password: None, private_key: None, passphrase: None, use_agent: false, forward_agent: false },
             keepalive_secs: 0,
         },
         jump: None,
@@ -301,7 +381,7 @@ fn ssh_password_shell_and_local_forward() {
     let _ = h5.cmd.send(SessionCmd::Close);
 
     // 7. Through a jump host (the same test server tunnels to itself).
-    let pw = session::Auth { username: "tester".into(), password: Some("secret".into()), private_key: None, passphrase: None, use_agent: false };
+    let pw = session::Auth { username: "tester".into(), password: Some("secret".into()), private_key: None, passphrase: None, use_agent: false, forward_agent: false };
     let hop = session::SshTarget { host: "127.0.0.1".into(), port: ssh_port, auth: pw.clone(), keepalive_secs: 0 };
     let jp = session::ConnectParams {
         target: hop.clone(),

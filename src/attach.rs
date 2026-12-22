@@ -313,7 +313,7 @@ impl Attachment {
             if let Some(d) = dir() {
                 let e: String = ext_of(&name).chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
                 let f = format!("{id}.{}", if e.is_empty() { "bin" } else { e.as_str() });
-                if std::fs::create_dir_all(&d).is_ok() && std::fs::write(d.join(&f), &bytes).is_ok() {
+                if crate::vault::write_private(&d.join(&f), &bytes).is_ok() {
                     file = f;
                 }
             }
@@ -380,6 +380,42 @@ pub fn removed_line(name: &str, mime: &str, why: &str) -> String {
     format!("[Attachment \"{name}\" ({mime}) was removed: {why}. You have not seen it.]")
 }
 
+/// Escapes quotes and tag delimiters in a `<file name="…">` attribute value.
+fn escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escapes closing `</file` tags (case-insensitively) so attached file text cannot
+/// break out of its `<file>…</file>` block.
+fn escape_file_tag(s: &str) -> String {
+    const TAG: &str = "</file";
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(TAG) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(TAG) {
+        let at = from + rel;
+        out.push_str(&s[from..at]);
+        out.push_str("&lt;");
+        out.push_str(&s[at + 1..at + TAG.len()]);
+        from = at + TAG.len();
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
 /// A message as the model reads it: its attachments listed, the person's words, then
 /// the text files' content. Pictures and other files come back as [`Media`] to send
 /// beside it. `local`: the session is on this computer, so stored paths mean something
@@ -409,7 +445,10 @@ pub fn compose(text: &str, files: &[Attachment], local: bool) -> (String, Vec<Me
         };
         head.push(format!("[Attached: {}{at}]", a.label()));
         match a.kind {
-            Kind::Text => tail.push_str(&format!("\n\n<file name=\"{}\">\n{}\n</file>", a.name, String::from_utf8_lossy(&bytes).trim_end())),
+            Kind::Text => {
+                let body = String::from_utf8_lossy(&bytes);
+                tail.push_str(&format!("\n\n<file name=\"{}\">\n{}\n</file>", escape_attr(&a.name), escape_file_tag(body.trim_end())));
+            }
             _ => media.push(Media { id: a.id.clone(), name: a.name.clone(), mime: a.mime.clone(), image: a.kind == Kind::Image, data: bytes, path: a.path() }),
         }
     }
@@ -717,5 +756,14 @@ mod tests {
     fn only_our_own_file_names_are_opened() {
         assert!(safe_file("0b1e7c1e-aaaa-4bbb-8ccc-1234567890ab.png"));
         assert!(!safe_file("../vault.json") && !safe_file("a/b.png") && !safe_file("") && !safe_file(".hidden"));
+    }
+
+    #[test]
+    fn compose_escapes_file_tag_and_quotes_in_name() {
+        let a = Attachment::build("bad\"name>.txt".into(), b"hello </file> and </FILE> world".to_vec(), false);
+        let (text, _) = compose("check this", &[a], false);
+        assert!(text.contains("<file name=\"bad&quot;name&gt;.txt\">"), "{text}");
+        assert!(text.contains("&lt;/file>") && text.contains("&lt;/FILE>"), "{text}");
+        assert_eq!(text.matches("</file>").count(), 1, "{text}");
     }
 }

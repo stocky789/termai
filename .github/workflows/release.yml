@@ -76,12 +76,9 @@ jobs:
             Copy-Item assets/fonts/Inter-OFL.txt, assets/fonts/JetBrainsMono-OFL.txt "dist/$name/licenses/"
             Copy-Item assets/agent_icons/LICENSE.txt "dist/$name/licenses/agent-icons-LICENSE.txt"
             Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-            $files = @("$name.zip")
-            if ($arch -eq 'x86_64') {
-              # The bare exe: what the in-app updater and install.ps1 download.
-              Copy-Item $builds[$arch] "dist/$name.exe"
-              $files += "$name.exe"
-            }
+            # The bare exe: what the in-app updater and install.ps1 download.
+            Copy-Item $builds[$arch] "dist/$name.exe"
+            $files = @("$name.zip", "$name.exe")
             foreach ($f in $files) {
               $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
               "$hash  $f" | Out-File -Encoding ascii -NoNewline "dist/$f.sha256"
@@ -120,7 +117,7 @@ jobs:
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        run: cargo install cargo-deb --version 3.8.0 --locked
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Package
@@ -182,8 +179,8 @@ jobs:
           bash ci/version.sh notes "$VERSION" > notes.md
           python3 ci/manifest.py dist "$VERSION" "$TERMAI_BUILD" notes.md "$GITHUB_REPOSITORY" > dist/latest.json
           if [ -z "$UPDATE_SIGNING_KEY" ]; then
-            echo "::warning::UPDATE_SIGNING_KEY is not set: latest.json is unsigned and the app won't install this release."
-            exit 0
+            echo "::error::UPDATE_SIGNING_KEY is not set: refusing to publish an unsigned release."
+            exit 1
           fi
           umask 077
           printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
@@ -200,23 +197,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          bash ci/version.sh notes "$VERSION" > notes.md
+          # Download buttons and a table of the built files, then the changelog section.
+          bash ci/release-notes.sh dist "$VERSION" "$GITHUB_REPOSITORY" > notes.md
           # Move an existing tag to this commit so the release points at what was built.
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$GITHUB_SHA" -F force=true > /dev/null
           fi
           if gh release view "v$VERSION" > /dev/null 2>&1; then
-            # Files first, then the manifest, then its signature right after, so a client
+            # Files first, then the manifest and its signature together, so a client
             # never reads a manifest that points at files not yet replaced.
             files=()
             for f in dist/*; do
               case "$f" in dist/latest.json|dist/latest.json.sig) ;; *) files+=("$f") ;; esac
             done
             gh release upload "v$VERSION" "${files[@]}" --clobber
-            # An unsigned rebuild must not keep the previous build's signature.
-            [ -f dist/latest.json.sig ] || gh release delete-asset "v$VERSION" latest.json.sig -y 2>/dev/null || true
-            gh release upload "v$VERSION" dist/latest.json --clobber
-            [ ! -f dist/latest.json.sig ] || gh release upload "v$VERSION" dist/latest.json.sig --clobber
+            gh release upload "v$VERSION" dist/latest.json dist/latest.json.sig --clobber
             gh release edit "v$VERSION" --title "TermAI v$VERSION" --notes-file notes.md
           else
             gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "TermAI v$VERSION" --notes-file notes.md
@@ -226,8 +221,14 @@ jobs:
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: |
+          if [ -z "$GITLAB_TOKEN" ]; then
+            echo "::error::The GITLAB_TOKEN secret is not set."
+            exit 1
+          fi
+          gitlab_auth=$(printf 'oauth2:%s' "$GITLAB_TOKEN" | base64 -w0)
           git fetch --quiet --force origin "refs/tags/v$VERSION:refs/tags/v$VERSION"
-          git push --force "https://oauth2:${GITLAB_TOKEN}@gitlab.stockhosting.com.au/stocky789/termai.git" "refs/tags/v$VERSION"
+          git -c "http.https://gitlab.stockhosting.com.au/.extraheader=AUTHORIZATION: basic ${gitlab_auth}" \
+            push --force "https://gitlab.stockhosting.com.au/stocky789/termai.git" "refs/tags/v$VERSION"
 
   # Opens a winget-pkgs pull request for the new version. Needs a WINGET_TOKEN secret (a classic
   # GitHub token with public_repo) and a first submission made from packaging/windows/winget/.

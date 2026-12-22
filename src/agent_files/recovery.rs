@@ -1,12 +1,47 @@
 //! Encrypted before-images. Only the UI can request a restore.
-use super::{describe, read_bytes, io_err, sftp_err, FileErr, Host, FILE_MAX_BYTES};
+use super::{describe, io_err, read_bytes, sftp_err, FileErr, Host, FILE_MAX_BYTES};
 use crate::vault;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
+
+/// Orphaned `.pending` files older than this are reconciled: valid backups are
+/// promoted to `.bak` (never age-deleted) and corrupt/unparseable ones are pruned.
+const PENDING_ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
+
+fn in_flight() -> &'static Mutex<HashSet<PathBuf>> {
+    static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightGuard(PathBuf);
+
+impl InFlightGuard {
+    fn new(path: PathBuf) -> Self {
+        if let Ok(mut g) = in_flight().lock() {
+            g.insert(path.clone());
+        }
+        Self(path)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = in_flight().lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+fn is_in_flight(path: &Path) -> bool {
+    in_flight().lock().is_ok_and(|g| g.contains(path))
+}
 
 /// Serialize the read/check/write sequence without blocking unrelated servers.
 pub(super) fn writes(host: &Host) -> &'static tokio::sync::Mutex<()> {
@@ -30,6 +65,10 @@ pub struct Backup {
     body_hash: String,
     #[serde(skip)]
     file: PathBuf,
+}
+
+pub(crate) fn backups_dir() -> PathBuf {
+    directory()
 }
 
 fn directory() -> PathBuf {
@@ -72,13 +111,13 @@ impl Backup {
             // replacement before recognizing a prefix left by a lost connection.
             let mut trailer = String::new();
             r.take(FILE_MAX_BYTES * 2 + 256).read_to_string(&mut trailer).map_err(|e| e.to_string())?;
-            let intended = vault::open(&trailer).ok().and_then(|v| data_encoding::BASE64.decode(v.as_bytes()).ok());
+            let intended = vault::open_for("agent-backup", &trailer).ok().and_then(|v| data_encoding::BASE64.decode(v.as_bytes()).ok());
             if !intended.is_some_and(|v| hash(&v) == self.expected && v.starts_with(current)) {
                 return Err("File has changed since this action. Restore cancelled to preserve newer edits.".into());
             }
         }
         data_encoding::BASE64
-            .decode(vault::open(&data)?.as_bytes())
+            .decode(vault::open_for("agent-backup", &data)?.as_bytes())
             .map_err(|_| "Invalid backup.".into())
     }
 
@@ -91,7 +130,7 @@ impl Backup {
         }
         let current = read_bytes(&host, &self.path).await.map_err(|e| describe(e, &self.path, &host, false))?;
         let original = self.original(&current)?;
-        replace(&host, &self.path, &current, &original, "Restore").await
+        replace(&host, &self.path, &current, &original, "Restore").await.map(|_| ())
     }
 }
 
@@ -121,7 +160,7 @@ pub fn list() -> Result<(Vec<Backup>, usize), String> {
         .filter_map(|file| {
             let mut line = String::new();
             BufReader::new(fs::File::open(&file).ok()?).take(65536).read_line(&mut line).ok()?;
-            let mut row: Backup = serde_json::from_str(&vault::open(line.trim()).ok()?).ok()?;
+            let mut row: Backup = serde_json::from_str(&vault::open_for("agent-backup", line.trim()).ok()?).ok()?;
             row.file = file;
             Some(row)
         })
@@ -138,7 +177,7 @@ fn save(host: &Host, path: &str, old: &[u8], new: &[u8], action: &str) -> Result
     };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let file = directory().join(format!("{:024}-{}.pending", now.as_nanos(), uuid::Uuid::new_v4()));
-    let body = vault::seal(&data_encoding::BASE64.encode(old))?;
+    let body = vault::seal_for("agent-backup", &data_encoding::BASE64.encode(old))?;
     let header = Backup {
         account,
         fingerprint,
@@ -154,7 +193,7 @@ fn save(host: &Host, path: &str, old: &[u8], new: &[u8], action: &str) -> Result
 }
 
 fn write_record(header: &Backup, body: &str, intended: Option<&[u8]>) -> Result<u64, String> {
-    let line = vault::seal(&serde_json::to_string(header).map_err(|e| e.to_string())?)?;
+    let line = vault::seal_for("agent-backup", &serde_json::to_string(header).map_err(|e| e.to_string())?)?;
     if line.len() >= 65535 {
         return Err("Backup path too long.".into());
     }
@@ -162,7 +201,7 @@ fn write_record(header: &Backup, body: &str, intended: Option<&[u8]>) -> Result<
     let len = record.len() as u64;
     if let Some(new) = intended {
         record.push('\n');
-        record.push_str(&vault::seal(&data_encoding::BASE64.encode(new))?);
+        record.push_str(&vault::seal_for("agent-backup", &data_encoding::BASE64.encode(new))?);
     }
     vault::write_private(&header.file, record.as_bytes()).map_err(|e| e.to_string())?;
     Ok(len)
@@ -176,13 +215,72 @@ fn interrupted(mut backup: Backup, old: &[u8], new: &[u8], observed: Option<&[u8
         return;
     }
     if let Some(bytes) = observed.filter(|b| new.starts_with(b)) {
-        if let Ok(body) = vault::seal(&data_encoding::BASE64.encode(old)) {
+        if let Ok(body) = vault::seal_for("agent-backup", &data_encoding::BASE64.encode(old)) {
             backup.expected = hash(bytes);
             backup.body_hash = hash(body.as_bytes());
             let _ = write_record(&backup, &body, None);
         }
     }
     let _ = finish(backup.file, None);
+}
+
+fn is_valid_backup_file(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut r = BufReader::new(file);
+    let mut line = String::new();
+    if r.by_ref().take(65536).read_line(&mut line).is_err() {
+        return false;
+    }
+    let Ok(plain_header) = vault::open_for("agent-backup", line.trim()) else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<Backup>(&plain_header) else {
+        return false;
+    };
+    let mut body = String::new();
+    if r.by_ref().take(FILE_MAX_BYTES * 2 + 256).read_line(&mut body).is_err() {
+        return false;
+    }
+    if body.ends_with('\n') {
+        body.pop();
+    }
+    hash(body.as_bytes()) == header.body_hash
+}
+
+/// Reconciles orphaned `.pending` files older than `min_age` that are not currently
+/// in flight: valid backups are promoted to `.bak` (keeping any partial-write
+/// trailer so crash-recovery backups are never silently age-deleted, while obeying
+/// normal `LIMIT` retention), and corrupt/unparseable leftovers are removed.
+fn reconcile_orphaned_pending(dir: &Path, min_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "pending") {
+            if is_in_flight(&path) {
+                continue;
+            }
+            let expired = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > min_age);
+            if !expired {
+                continue;
+            }
+            if is_valid_backup_file(&path) {
+                let dest = path.with_extension("bak");
+                if !dest.exists() {
+                    let _ = fs::rename(&path, dest);
+                }
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 // Publish in completion order. Pending files survive cancellation and crashes,
@@ -194,6 +292,7 @@ fn finish(file: PathBuf, completed_len: Option<u64>) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let dest = directory().join(format!("{:024}-{}.bak", now.as_nanos(), uuid::Uuid::new_v4()));
     fs::rename(file, dest).map_err(|e| e.to_string())?;
+    reconcile_orphaned_pending(&directory(), PENDING_ORPHAN_AGE);
     if let Ok(paths) = files(false) {
         for p in paths.into_iter().skip(LIMIT) {
             let _ = fs::remove_file(p);
@@ -236,16 +335,24 @@ async fn overwrite(host: &Host, path: &str, old: &[u8], new: &[u8], started: &mu
             f.set_len(0).await.map_err(io_err)?;
             *started = true;
             f.write_all(new).await.map_err(io_err)?;
-            f.flush().await.map_err(io_err)
+            f.flush().await.map_err(io_err)?;
+            if let Err(e) = f.sync_all().await {
+                if e.kind() != std::io::ErrorKind::Unsupported {
+                    return Err(io_err(e));
+                }
+            }
+            Ok(())
         }
         Host::Ssh(ssh) => {
             use russh_sftp::protocol::{FileAttributes, OpenFlags};
             let s = super::sftp(ssh).await?;
-            let mut f = s.open_with_flags(path, OpenFlags::READ | OpenFlags::WRITE).await.map_err(sftp_err)?;
+            let mut f = s.open_with_flags(path, OpenFlags::READ | OpenFlags::WRITE).await.map_err(|e| sftp_err(ssh, e))?;
             verify(&mut f, old).await?;
             // A lost response can mean the server already truncated the file.
             *started = true;
-            f.set_metadata(FileAttributes { size: Some(0), ..Default::default() }).await.map_err(sftp_err)?;
+            f.set_metadata(FileAttributes { size: Some(0), ..Default::default() })
+                .await
+                .map_err(|e| sftp_err(ssh, e))?;
             // SFTP pipelines writes by default. Wait for each packet so a lost
             // connection leaves a prefix, never later packets after a hole.
             let mut remaining = new;
@@ -262,7 +369,19 @@ async fn overwrite(host: &Host, path: &str, old: &[u8], new: &[u8], started: &mu
     }
 }
 
-pub(super) async fn replace(host: &Host, path: &str, old: &[u8], new: &[u8], action: &str) -> Result<(), String> {
+/// Converts a post-write `finish()` result into `Ok(None)` or a non-fatal warning
+/// so the caller never reports `ok = false` after the target file was already written.
+fn finalize_outcome(res: Result<(), String>) -> Result<Option<String>, String> {
+    match res {
+        Ok(()) => Ok(None),
+        Err(e) => Ok(Some(format!("File written, but backup finalization failed. {e}"))),
+    }
+}
+
+/// Replaces `path` after recording an encrypted backup. Returns `Ok(None)` on
+/// full success, or `Ok(Some(warning))` if the file was written cleanly and
+/// only backup finalization (`.pending` -> `.bak`) failed.
+pub(super) async fn replace(host: &Host, path: &str, old: &[u8], new: &[u8], action: &str) -> Result<Option<String>, String> {
     if new.len() as u64 > FILE_MAX_BYTES {
         return Err("Change exceeds the recovery size limit.".into());
     }
@@ -279,7 +398,9 @@ pub(super) async fn replace(host: &Host, path: &str, old: &[u8], new: &[u8], act
             .await
             .map_err(|e| e.to_string())?,
     };
+    super::check_local_access(host, &path)?;
     let (backup, len) = save(host, &path, old, new, action).map_err(|e| format!("Backup failed. Write cancelled. {e}"))?;
+    let _in_flight = InFlightGuard::new(backup.file.clone());
     let mut started = false;
     if let Err(e) = overwrite(host, &path, old, new, &mut started).await {
         if started {
@@ -290,7 +411,7 @@ pub(super) async fn replace(host: &Host, path: &str, old: &[u8], new: &[u8], act
         }
         return Err(describe(e, &path, host, true));
     }
-    finish(backup.file, Some(len)).map_err(|e| format!("File written, but backup finalization failed. {e}"))
+    finalize_outcome(finish(backup.file, Some(len)))
 }
 
 #[cfg(test)]
@@ -419,5 +540,65 @@ mod tests {
         assert!(!runtime().block_on(super::super::run(&call, &Host::Local, path.to_str().unwrap())).0);
         assert_eq!(fs::metadata(&path).unwrap().len(), FILE_MAX_BYTES + 1);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn finish_failure_returns_warning_instead_of_error() {
+        assert_eq!(finalize_outcome(Ok(())), Ok(None));
+        let warn = finalize_outcome(Err("rename denied".into())).unwrap().unwrap();
+        assert!(warn.contains("File written") && warn.contains("rename denied"));
+    }
+
+    #[test]
+    fn reconciles_orphaned_pending_files_safely() {
+        let dir = std::env::temp_dir().join(format!("termai-reconcile-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let old_data = b"important original";
+        let new_data = b"partial replacement";
+        let body = vault::seal_for("agent-backup", &data_encoding::BASE64.encode(old_data)).unwrap();
+        let make_pending = |name: &str| {
+            let file = dir.join(name);
+            let header = Backup {
+                account: "Local".into(),
+                fingerprint: None,
+                path: "/tmp/example".into(),
+                action: "Overwrite".into(),
+                at: 1,
+                expected: hash(new_data),
+                body_hash: hash(body.as_bytes()),
+                file: file.clone(),
+            };
+            write_record(&header, &body, Some(new_data)).unwrap();
+            (file, header)
+        };
+
+        let (orphan_valid, mut orphan_header) = make_pending("0001-orphan.pending");
+        let (inflight_valid, _) = make_pending("0002-inflight.pending");
+        let orphan_corrupt = dir.join("0003-corrupt.pending");
+        let fresh_corrupt = dir.join("0004-fresh.pending");
+        let bak = dir.join("0005-old.bak");
+        fs::write(&orphan_corrupt, b"not a valid backup").unwrap();
+        fs::write(&fresh_corrupt, b"partial write in progress").unwrap();
+        fs::write(&bak, b"existing bak").unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for p in [&orphan_valid, &inflight_valid, &orphan_corrupt, &bak] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        }
+        let _in_flight = InFlightGuard::new(inflight_valid.clone());
+
+        reconcile_orphaned_pending(&dir, PENDING_ORPHAN_AGE);
+
+        let promoted = orphan_valid.with_extension("bak");
+        assert!(!orphan_valid.exists(), "valid orphaned .pending should be renamed to .bak");
+        assert!(promoted.exists(), "valid orphaned .pending must be promoted to .bak, not deleted");
+        orphan_header.file = promoted;
+        assert_eq!(orphan_header.original(b"partial").unwrap(), old_data, "promoted backup must retain partial-write recovery");
+        assert!(inflight_valid.exists() && !inflight_valid.with_extension("bak").exists(), "in-flight .pending must not be touched");
+        assert!(!orphan_corrupt.exists(), "corrupt aged .pending must be cleaned up");
+        assert!(fresh_corrupt.exists(), "fresh .pending must not be touched");
+        assert!(bak.exists(), ".bak files must never be removed by pending reconciliation");
+        drop(_in_flight);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
