@@ -71,6 +71,7 @@ impl App {
             let id = self.new_id();
             let mut s = Session::new(id, format!("Local · {}", p.name), None, std::env::consts::OS.to_string(), true, p.handle, self.vault.settings.scrollback);
             s.handoff = true;
+            s.agent_mode = self.vault.settings.ai.default_agent_mode;
             self.sessions.push(s);
             self.active = Active::Session(id);
         }

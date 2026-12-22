@@ -842,6 +842,7 @@ impl App {
                         attach_errors.extend(crate::attach::add(&mut self.draft.files, crate::attach::intake(ui.ctx()), keep));
                         // The @ list: hosts to run on, and threads to mention (mentions.rs).
                         let mention_cands = if self.draft.text.contains('@') { self.mention_cands(None, true) } else { vec![] };
+                        let mut mode = self.draft.mode(self.vault.settings.ai.default_agent_mode);
                         let d = &mut self.draft;
                         egui::Frame::new()
                             .fill(style::bg_elevated())
@@ -850,7 +851,7 @@ impl App {
                             .inner_margin(egui::Margin { left: 14, right: 10, top: 12, bottom: 10 })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                let hint = match d.mode {
+                                let hint = match mode {
                                     DraftMode::Shell => "A command to run, or leave empty for a prompt",
                                     DraftMode::Agent => "Describe the goal; the agent works on it, running commands",
                                     DraftMode::Chat => "Ask anything; it answers and suggests commands",
@@ -863,14 +864,14 @@ impl App {
                                     }
                                 }
                                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                                if d.mode != DraftMode::Shell {
+                                if mode != DraftMode::Shell {
                                     crate::attach::strip(ui, &mut d.files);
                                 }
                                 let r = ui.add(
                                     egui::TextEdit::multiline(&mut d.text)
                                         .id(composer_id())
                                         .frame(egui::Frame::new())
-                                        .font(if d.mode == DraftMode::Shell { style::mono(style::TS_TITLE) } else { style::ui_font(style::TS_TITLE) })
+                                        .font(if mode == DraftMode::Shell { style::mono(style::TS_TITLE) } else { style::ui_font(style::TS_TITLE) })
                                         .hint_text(RichText::new(hint).size(style::TS_TITLE).color(style::TEXT_TERTIARY))
                                         .desired_rows(2)
                                         .desired_width(f32::INFINITY)
@@ -889,23 +890,25 @@ impl App {
                                 ui.add_space(style::SP_8);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = style::SP_8;
-                                    style::segmented(ui, &mut d.mode, &[(DraftMode::Agent, Some(Icon::Bot), "Agent"), (DraftMode::Chat, Some(Icon::Sparkle), "Chat"), (DraftMode::Shell, Some(Icon::Terminal), "Shell")]);
+                                    if style::segmented(ui, &mut mode, &[(DraftMode::Agent, Some(Icon::Bot), "Agent"), (DraftMode::Chat, Some(Icon::Sparkle), "Chat"), (DraftMode::Shell, Some(Icon::Terminal), "Shell")]) {
+                                        d.mode = Some(mode);
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let tip = if d.mode == DraftMode::Shell { "Open the shell (Enter)" } else { "Start the thread (Enter)" };
-                                        if crate::ai_panel::round_btn(ui, if d.mode == DraftMode::Shell { Icon::Terminal } else { Icon::Send }, true, tip).clicked() {
+                                        let tip = if mode == DraftMode::Shell { "Open the shell (Enter)" } else { "Start the thread (Enter)" };
+                                        if crate::ai_panel::round_btn(ui, if mode == DraftMode::Shell { Icon::Terminal } else { Icon::Send }, true, tip).clicked() {
                                             start = true;
                                         }
-                                        if d.mode != DraftMode::Shell && crate::attach::button(ui) {
+                                        if mode != DraftMode::Shell && crate::attach::button(ui) {
                                             attach_errors.extend(crate::attach::add(&mut d.files, crate::attach::pick(), keep));
                                         }
                                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            if d.mode == DraftMode::Shell {
+                                            if mode == DraftMode::Shell {
                                                 ui.label(RichText::new("Opens the shell, runs this").size(style::TS_SMALL).color(style::TEXT_TERTIARY));
                                                 return;
                                             }
                                             // The same controls as the thread's AI input, before it starts.
-                                            let agent = d.mode == DraftMode::Agent;
-                                            let info = crate::ai_panel::PanelInfo { id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai, mentions: &[] };
+                                            let agent = mode == DraftMode::Agent;
+                                            let info = crate::ai_panel::PanelInfo { model_loads: &self.model_loads, id: 0, engine: &ai.agent_engine, engine_name: &engine_name, ai: &ai, mentions: &[] };
                                             let v = crate::ai_panel::AgentView::idle(agent, &no_controls);
                                             egui::ScrollArea::horizontal().id_salt("new_thread_ai_controls").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                                                 ui.horizontal(|ui| {

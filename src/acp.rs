@@ -380,6 +380,9 @@ impl JobStore {
 
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, Value>>>>>;
 
+/// How the error of a request that got no answer starts.
+const NO_ANSWER: &str = "The agent did not answer";
+
 struct Shared {
     writer: Mutex<Box<dyn Write + Send>>,
     pending: Pending,
@@ -408,6 +411,8 @@ struct Shared {
     mcp_cross: AtomicBool,
     /// The agent takes images in a prompt (`promptCapabilities.image`).
     prompt_images: AtomicBool,
+    /// The model the session opens with (set before anything is sent to it).
+    start_model: Mutex<Option<String>>,
     /// Set when the client drops or the agent exits so waiting threads wake immediately.
     closed: AtomicBool,
 }
@@ -438,7 +443,7 @@ impl Shared {
             Ok(Err(e)) => Err(rpc_error_text(&e)),
             Err(_) => {
                 lock_or_recover(&self.pending).remove(&id);
-                Err(format!("The agent did not answer {method} in time."))
+                Err(format!("{NO_ANSWER} {method} in time."))
             }
         }
     }
@@ -494,7 +499,11 @@ fn ensure_session(sh: &Arc<Shared>, slot: &SessionSlot, meta: &Value) -> Result<
             SessState::Idle => {
                 *st = SessState::Starting;
                 drop(st);
-                let r = setup(sh, meta);
+                let r = setup(sh, meta, true).map(|(id, name, mut controls)| {
+                    // Before the session is Ready, so the first prompt can't overtake it.
+                    apply_start_model(sh, &id, &mut controls);
+                    (id, name, controls)
+                });
                 let mut st = lock_or_recover(m);
                 *st = match &r {
                     Ok((id, _, _)) => SessState::Ready(id.clone()),
@@ -510,6 +519,47 @@ fn ensure_session(sh: &Arc<Shared>, slot: &SessionSlot, meta: &Value) -> Result<
             }
         }
     }
+}
+
+/// Switches a session that just opened to the model picked for it, if it offers it.
+fn apply_start_model(sh: &Arc<Shared>, session: &str, ctl: &mut Controls) {
+    let Some(want) = lock_or_recover(&sh.start_model).clone() else { return };
+    let wait = Duration::from_secs(60);
+    if !ctl.models.is_empty() {
+        if ctl.model != want
+            && ctl.models.iter().any(|m| m.id == want)
+            && sh.request("session/set_model", json!({"sessionId": session, "modelId": want}), wait).is_ok()
+        {
+            ctl.model = want;
+        }
+        return;
+    }
+    let Some(i) = ctl.options.iter().position(|o| o.category == "model") else { return };
+    let o = &ctl.options[i];
+    if o.current == want || !o.choices.iter().any(|c| c.id == want) {
+        return;
+    }
+    if let Ok(v) = sh.request("session/set_config_option", json!({"sessionId": session, "configId": o.id, "value": want}), wait) {
+        // The other options (effort levels) can depend on the model.
+        let opts = parse_config_options(&v["configOptions"]);
+        if opts.is_empty() {
+            ctl.options[i].current = want;
+        } else {
+            ctl.options = opts;
+        }
+    }
+}
+
+/// Asks an agent what it offers (its models) without starting work: it is run in the
+/// background, opens a session, gets no prompt and is stopped again.
+pub fn load_controls(launch: crate::agent_detect::Launch, env: Vec<(String, String)>, ctx: egui::Context) -> mpsc::Receiver<Result<Controls, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let r = AcpClient::spawn(launch, env, Target::Local, ctx.clone()).and_then(|c| c.read_controls());
+        let _ = tx.send(r);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 fn choices_of(list: &Value, id_key: &str) -> Vec<Choice> {
@@ -678,6 +728,7 @@ impl AcpClient {
             mcp_cred: AtomicBool::new(false),
             mcp_cross: AtomicBool::new(false),
             prompt_images: AtomicBool::new(false),
+            start_model: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
         let sh = shared.clone();
@@ -689,6 +740,27 @@ impl AcpClient {
             child: None,
             start_meta: Arc::new(Mutex::new(Value::Null)),
         }
+    }
+
+    /// Opens a session only to read its controls. Never starts a sign-in.
+    fn read_controls(&self) -> Result<Controls, String> {
+        setup(&self.shared, &Value::Null, false).map(|(_, _, c)| c).map_err(|e| {
+            if !e.starts_with(NO_ANSWER) {
+                return e;
+            }
+            // An agent that quit says why in its last event, which follows at once.
+            while let Ok(ev) = self.events.recv_timeout(Duration::from_millis(300)) {
+                if let AcpEvent::Exited(why) = ev {
+                    return why;
+                }
+            }
+            e
+        })
+    }
+
+    /// The model the session opens with (before the session opens).
+    pub fn set_start_model(&self, model: Option<String>) {
+        *lock_or_recover(&self.shared.start_model) = model;
     }
 
     /// Start options passed as `_meta` in session/new (before the session opens).
@@ -890,6 +962,11 @@ impl Drop for AcpClient {
     fn drop(&mut self) {
         self.shared.shutdown_jobs();
         lock_or_recover(&STDERR_TAILS).remove(&(Arc::as_ptr(&self.shared) as usize));
+        // Close its input: behind an npx or .cmd shim, kill() only reaches the shim, and
+        // the agent itself ends when its input does.
+        if let Ok(mut w) = self.shared.writer.try_lock() {
+            *w = Box::new(std::io::sink());
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -897,7 +974,8 @@ impl Drop for AcpClient {
     }
 }
 
-fn setup(sh: &Arc<Shared>, meta: &Value) -> Result<(String, String, Controls), String> {
+/// `sign_in`: start the agent's own sign-in when it asks for one (may open a browser).
+fn setup(sh: &Arc<Shared>, meta: &Value, sign_in: bool) -> Result<(String, String, Controls), String> {
     let init = sh.request(
         "initialize",
         json!({
@@ -925,7 +1003,7 @@ fn setup(sh: &Arc<Shared>, meta: &Value) -> Result<(String, String, Controls), S
     let res = match new_session() {
         Ok(v) => v,
         Err(e) if e.to_lowercase().contains("auth") => {
-            let method = init["authMethods"][0]["id"].as_str().map(str::to_string);
+            let method = init["authMethods"][0]["id"].as_str().filter(|_| sign_in).map(str::to_string);
             match method {
                 Some(m) => {
                     sh.request("authenticate", json!({"methodId": m}), Duration::from_secs(300))
@@ -2900,6 +2978,91 @@ mod tests {
             }
         }
         agent.join().unwrap();
+    }
+
+    /// A client talking to `agent`, a fake that reads and writes JSON lines.
+    fn with_fake(agent: impl FnOnce(&mut dyn FnMut() -> Value, &mut dyn FnMut(Value)) + Send + 'static) -> (AcpClient, std::thread::JoinHandle<()>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut w, _) = l.accept().unwrap();
+            let mut r = BufReader::new(w.try_clone().unwrap());
+            let mut read = || {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            agent(&mut read, &mut |v| writeln!(w, "{v}").unwrap());
+        });
+        let s = std::net::TcpStream::connect(addr).unwrap();
+        let reader = BufReader::new(s.try_clone().unwrap());
+        (AcpClient::from_io(Box::new(reader), Box::new(s), Target::Local, egui::Context::default(), "/home/me".into()), h)
+    }
+
+    /// The picked model is set before the first prompt, whichever way the agent offers models.
+    #[test]
+    fn start_model_comes_before_the_first_prompt() {
+        let option = |cur: &str| json!([{"id":"model","name":"Model","category":"model","type":"select","currentValue":cur,"options":[{"value":"opus","name":"Opus"},{"value":"sonnet","name":"Sonnet"}]}]);
+        let list = json!({"sessionId":"s1","models":{"currentModelId":"opus","availableModels":[{"modelId":"opus","name":"Opus"},{"modelId":"sonnet","name":"Sonnet"}]}});
+        for (new, method, key, answer) in [
+            (list, "session/set_model", "modelId", json!({})),
+            (json!({"sessionId":"s1","configOptions":option("opus")}), "session/set_config_option", "value", json!({"configOptions":option("sonnet")})),
+        ] {
+            let (c, agent) = with_fake(move |read, send| {
+                let m = read();
+                send(json!({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1}}));
+                let m = read();
+                send(json!({"jsonrpc":"2.0","id":m["id"],"result":new}));
+                let m = read();
+                assert_eq!(m["method"], method);
+                assert_eq!(m["params"][key], "sonnet");
+                send(json!({"jsonrpc":"2.0","id":m["id"],"result":answer}));
+                let m = read();
+                assert_eq!(m["method"], "session/prompt");
+                send(json!({"jsonrpc":"2.0","id":m["id"],"result":{"stopReason":"end_turn"}}));
+            });
+            c.set_start_model(Some("sonnet".into()));
+            c.prompt("hi".into(), vec![], None);
+            let mut current = String::new();
+            loop {
+                match c.events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    AcpEvent::Controls(ctl) => current = crate::app::agent_models(&ctl).1,
+                    AcpEvent::TurnDone(_) => break,
+                    AcpEvent::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(current, "sonnet");
+            agent.join().unwrap();
+        }
+    }
+
+    /// Loading an agent's models never starts its sign-in.
+    #[test]
+    fn reading_controls_does_not_sign_in() {
+        let (c, agent) = with_fake(|read, send| {
+            let m = read();
+            send(json!({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1,"authMethods":[{"id":"browser"}]}}));
+            let m = read();
+            assert_eq!(m["method"], "session/new");
+            send(json!({"jsonrpc":"2.0","id":m["id"],"error":{"code":-32000,"message":"Authentication required"}}));
+        });
+        assert!(c.read_controls().unwrap_err().contains("sign in"));
+        agent.join().unwrap();
+    }
+
+    /// Against the agents on this PC (needs them signed in; sends no prompt):
+    /// cargo test real_agents_list_models -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_agents_list_models() {
+        let agents = crate::vault::default_acp_agents().into_iter().filter(|a| a.id == "claude-code" || a.id == "codex");
+        let loads: Vec<_> = agents.map(|a| (a.id.clone(), load_controls(crate::agent_detect::resolve(&a).unwrap(), vec![], egui::Context::default()))).collect();
+        for (id, rx) in loads {
+            let r = rx.recv_timeout(Duration::from_secs(55)).unwrap();
+            println!("{id}: {:?}", r.as_ref().map(crate::app::agent_models));
+            assert!(!crate::app::agent_models(&r.unwrap()).0.is_empty(), "{id}");
+        }
     }
 
     fn mcp_params(extra: Value) -> Value {
