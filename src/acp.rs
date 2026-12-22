@@ -4,11 +4,20 @@
 //! act on the session's machine: over SSH (exec channels and SFTP) for a server,
 //! or on this computer for a local shell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Maximum number of finished/released jobs retained in `Shared::jobs` for UI display.
+const MAX_RETAINED_FINISHED_JOBS: usize = 32;
+/// Maximum time `terminal/wait_for_exit` waits before timing out and releasing its thread.
+const WAIT_FOR_EXIT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 use eframe::egui;
 use russh::ChannelMsg;
@@ -88,10 +97,11 @@ pub enum AcpEvent {
     ToolUpdate { id: String, title: Option<String>, status: Option<String>, text: Option<String>, terminal: Option<String> },
     Plan(Vec<(String, String)>),
     /// `tool`: the short name when it asks for one of TermAI's own tools (`mcp__termai__*`),
-    /// else empty. `file`: for read_file / edit_file / write_file, the call (its id is the
-    /// tool call's, which also keys the diff preview in `agent_files`). `web`: true when the
-    /// agent asks to search the web or fetch a URL.
-    Permission { request: Value, title: String, command: String, options: Vec<PermOption>, tool: String, file: Option<crate::ai::ToolCall>, web: bool },
+    /// else empty. `kind`: normalized ACP tool kind (`read`, `search`, `think`, `fetch`,
+    /// `edit`, `delete`, `execute`, …), or empty if unspecified. `file`: for read_file /
+    /// edit_file / write_file, the call (its id is the tool call's, which also keys the diff
+    /// preview in `agent_files`). `web`: true when the agent asks to search the web or fetch a URL.
+    Permission { request: Value, title: String, command: String, options: Vec<PermOption>, tool: String, kind: String, file: Option<crate::ai::ToolCall>, web: bool },
     /// A command started on the session's machine for the agent (`tool_call`: the agent's
     /// tool call it runs for, when known — TermAI's run_command tool).
     Command { terminal: String, command: String, tool_call: Option<String> },
@@ -184,24 +194,24 @@ impl std::fmt::Debug for ShellRun {
 impl Job {
     /// Replaces the whole output (the shell's block output, re-read as it grows).
     pub fn set_output(&self, s: &str) {
-        let mut o = self.output.lock().unwrap();
+        let mut o = lock_or_recover(&self.output);
         if self.limit > 0 && s.len() > self.limit {
             let mut cut = s.len() - self.limit;
             while !s.is_char_boundary(cut) {
                 cut += 1;
             }
             *o = s[cut..].to_string();
-            *self.truncated.lock().unwrap() = true;
+            *lock_or_recover(&self.truncated) = true;
         } else {
             *o = s.to_string();
         }
     }
     pub fn finished(&self) -> bool {
-        self.exit.lock().unwrap().is_some()
+        lock_or_recover(&self.exit).is_some()
     }
     /// Adds a note the agent reads after the output (never a secret).
     pub fn note(&self, n: &str) {
-        self.notes.lock().unwrap().push(n.to_string());
+        lock_or_recover(&self.notes).push(n.to_string());
     }
     /// Types into the command's stdin (hidden channels); false when it can't take input.
     /// The buffer is zeroed after it is written.
@@ -211,7 +221,7 @@ impl Job {
             crate::credentials::wipe_bytes(&mut b);
             return false;
         }
-        match self.input.lock().unwrap().as_ref() {
+        match lock_or_recover(&self.input).as_ref() {
             Some(tx) => match tx.send(bytes) {
                 Ok(()) => true,
                 Err(e) => {
@@ -229,14 +239,14 @@ impl Job {
     }
     /// Whether it runs where TermAI can type into it.
     pub fn takes_input(&self) -> bool {
-        !self.finished() && (self.in_shell.load(Ordering::SeqCst) || self.input.lock().unwrap().is_some())
+        !self.finished() && (self.in_shell.load(Ordering::SeqCst) || lock_or_recover(&self.input).is_some())
     }
     /// The output as the agent reads it: secrets a program echoed are redacted, and
     /// TermAI's notes follow.
     pub fn output_for_agent(&self) -> String {
-        let out = self.output.lock().unwrap().clone();
+        let out = lock_or_recover(&self.output).clone();
         let mut t = crate::credentials::redact(&out).into_owned();
-        for n in self.notes.lock().unwrap().iter() {
+        for n in lock_or_recover(&self.notes).iter() {
             if !t.is_empty() && !t.ends_with('\n') {
                 t.push('\n');
             }
@@ -245,7 +255,7 @@ impl Job {
         t
     }
     pub fn push(&self, s: &str) {
-        let mut o = self.output.lock().unwrap();
+        let mut o = lock_or_recover(&self.output);
         o.push_str(s);
         if self.limit > 0 && o.len() > self.limit {
             let mut cut = o.len() - self.limit;
@@ -253,41 +263,118 @@ impl Job {
                 cut += 1;
             }
             o.drain(..cut);
-            *self.truncated.lock().unwrap() = true;
+            *lock_or_recover(&self.truncated) = true;
         }
     }
     pub fn finish(&self, code: Option<i64>, signal: Option<String>) {
-        let mut e = self.exit.lock().unwrap();
+        let mut e = lock_or_recover(&self.exit);
         if e.is_none() {
             *e = Some((code, signal));
         }
         self.done.notify_all();
     }
-    fn wait(&self) -> (Option<i64>, Option<String>) {
-        let mut e = self.exit.lock().unwrap();
+    /// Waits up to `timeout` for the job to finish, waking early and returning `None`
+    /// when `closed` becomes true (session dropped or agent exited) or on timeout.
+    fn wait_for_exit(&self, closed: &AtomicBool, timeout: Duration) -> Option<(Option<i64>, Option<String>)> {
+        let until = std::time::Instant::now() + timeout;
+        let mut e = lock_or_recover(&self.exit);
         while e.is_none() {
-            e = self.done.wait(e).unwrap();
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if now >= until {
+                return None;
+            }
+            let step = (until - now).min(Duration::from_secs(1));
+            e = self.done.wait_timeout(e, step).unwrap_or_else(|err| err.into_inner()).0;
         }
-        e.clone().unwrap()
+        e.clone()
     }
     /// Waits at most `d` for the command to end; true when it has.
     fn wait_timeout(&self, d: Duration) -> bool {
         let until = std::time::Instant::now() + d;
-        let mut e = self.exit.lock().unwrap();
+        let mut e = lock_or_recover(&self.exit);
         while e.is_none() {
             let now = std::time::Instant::now();
             if now >= until {
                 return false;
             }
-            e = self.done.wait_timeout(e, until - now).unwrap().0;
+            e = self.done.wait_timeout(e, until - now).unwrap_or_else(|err| err.into_inner()).0;
         }
         true
     }
     fn exit_json(&self) -> Value {
-        match &*self.exit.lock().unwrap() {
+        match &*lock_or_recover(&self.exit) {
             Some((c, s)) => json!({"exitCode": c, "signal": s}),
             None => Value::Null,
         }
+    }
+}
+
+/// Bounded store for ACP terminal jobs: active jobs stay tracked while running,
+/// and oldest finished/released jobs beyond `MAX_RETAINED_FINISHED_JOBS` are evicted.
+#[derive(Default)]
+struct JobStore {
+    map: HashMap<String, Arc<Job>>,
+    order: VecDeque<String>,
+}
+
+impl JobStore {
+    fn insert(&mut self, key: String, job: Arc<Job>) {
+        if self.map.insert(key.clone(), job).is_none() {
+            self.order.push_back(key);
+        }
+        self.prune();
+    }
+
+    fn get(&self, key: &str) -> Option<&Arc<Job>> {
+        self.map.get(key)
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Arc<Job>> {
+        self.map.remove(key)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Arc<Job>> {
+        self.map.values()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &Arc<Job>)> {
+        self.map.iter()
+    }
+
+    fn evict_where<F>(&mut self, to_drop: &mut usize, mut pred: F)
+    where
+        F: FnMut(&str, &Job) -> bool,
+    {
+        if *to_drop == 0 {
+            return;
+        }
+        let mut kept = VecDeque::with_capacity(self.order.len());
+        while let Some(k) = self.order.pop_front() {
+            if *to_drop > 0 && self.map.get(&k).is_some_and(|j| pred(&k, j)) {
+                self.map.remove(&k);
+                *to_drop -= 1;
+                continue;
+            }
+            kept.push_back(k);
+        }
+        self.order = kept;
+    }
+
+    fn prune(&mut self) {
+        self.order.retain(|k| self.map.contains_key(k));
+        let finished_count = self.map.iter().filter(|(k, j)| j.finished() || k.starts_with("released-")).count();
+        if finished_count <= MAX_RETAINED_FINISHED_JOBS {
+            return;
+        }
+        let mut to_drop = finished_count - MAX_RETAINED_FINISHED_JOBS;
+        // Evict UI-only `released-*` entries first (finished, then any still winding down)
+        // so agent-owned `term-*` and MCP `run_command` jobs keep their output as long as possible.
+        self.evict_where(&mut to_drop, |k, j| k.starts_with("released-") && j.finished());
+        self.evict_where(&mut to_drop, |k, _| k.starts_with("released-"));
+        self.evict_where(&mut to_drop, |k, j| !k.starts_with("released-") && j.finished());
     }
 }
 
@@ -300,7 +387,7 @@ struct Shared {
     events: mpsc::Sender<AcpEvent>,
     ctx: egui::Context,
     target: Target,
-    jobs: Mutex<HashMap<String, Arc<Job>>>,
+    jobs: Mutex<JobStore>,
     sftp: tokio::sync::Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
     /// The folder handed to session/new; commands asking for it run in the remote home instead.
     local_cwd: String,
@@ -308,7 +395,7 @@ struct Shared {
     shell_cwd: Mutex<Option<String>>,
     /// The visible shell can take the next agent command (set by the window each frame;
     /// cleared here when a command is handed over so two can't race for it).
-    shell_ready: std::sync::atomic::AtomicBool,
+    shell_ready: AtomicBool,
     /// The serverId of TermAI's own MCP server ("termai", served over this connection
     /// with `mcp/message`), when it is offered to the agent (see `offer_server_tools`).
     mcp_server: Mutex<Option<String>>,
@@ -316,11 +403,13 @@ struct Shared {
     mcp_jobs: Mutex<Vec<String>>,
     /// The "termai" server offers its server tools (SSH sessions with Claude Code),
     /// the credential tools (SSH sessions) and the thread tools (crosstalk.rs).
-    mcp_full: std::sync::atomic::AtomicBool,
-    mcp_cred: std::sync::atomic::AtomicBool,
-    mcp_cross: std::sync::atomic::AtomicBool,
+    mcp_full: AtomicBool,
+    mcp_cred: AtomicBool,
+    mcp_cross: AtomicBool,
     /// The agent takes images in a prompt (`promptCapabilities.image`).
-    prompt_images: std::sync::atomic::AtomicBool,
+    prompt_images: AtomicBool,
+    /// Set when the client drops or the agent exits so waiting threads wake immediately.
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -329,7 +418,7 @@ impl Shared {
         self.ctx.request_repaint();
     }
     fn write(&self, v: &Value) {
-        let mut w = self.writer.lock().unwrap();
+        let mut w = lock_or_recover(&self.writer);
         let _ = writeln!(w, "{v}");
         let _ = w.flush();
     }
@@ -342,19 +431,29 @@ impl Shared {
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        lock_or_recover(&self.pending).insert(id, tx);
         self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         match rx.recv_timeout(timeout) {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(rpc_error_text(&e)),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                lock_or_recover(&self.pending).remove(&id);
                 Err(format!("The agent did not answer {method} in time."))
             }
         }
     }
     fn notify(&self, method: &str, params: Value) {
         self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+    fn shutdown_jobs(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        for j in lock_or_recover(&self.jobs).values() {
+            if let Some(k) = lock_or_recover(&j.kill).take() {
+                let _ = k.send(());
+            }
+            let _g = lock_or_recover(&j.exit);
+            j.done.notify_all();
+        }
     }
 }
 
@@ -387,16 +486,16 @@ pub struct AcpClient {
 /// Opens the ACP session once (initialize, session/new); later callers wait for it.
 fn ensure_session(sh: &Arc<Shared>, slot: &SessionSlot, meta: &Value) -> Result<String, String> {
     let (m, cv) = &**slot;
-    let mut st = m.lock().unwrap();
+    let mut st = lock_or_recover(m);
     loop {
         match &*st {
             SessState::Ready(id) => return Ok(id.clone()),
-            SessState::Starting => st = cv.wait(st).unwrap(),
+            SessState::Starting => st = cv.wait(st).unwrap_or_else(|e| e.into_inner()),
             SessState::Idle => {
                 *st = SessState::Starting;
                 drop(st);
                 let r = setup(sh, meta);
-                let mut st = m.lock().unwrap();
+                let mut st = lock_or_recover(m);
                 *st = match &r {
                     Ok((id, _, _)) => SessState::Ready(id.clone()),
                     Err(_) => SessState::Idle,
@@ -485,7 +584,7 @@ impl AcpClient {
     /// Tells the agent's command runner the shell's current folder (from OSC 7), so
     /// commands that ask for the default folder run there instead of in the home folder.
     pub fn set_shell_cwd(&self, cwd: Option<String>) {
-        let mut c = self.shared.shell_cwd.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.shell_cwd);
         if *c != cwd {
             *c = cwd;
         }
@@ -508,7 +607,7 @@ impl AcpClient {
             run.job.finish(None, Some("SIGINT".into()));
             return;
         }
-        start_job(&self.shared, run.job, run.hidden_line, vec![]);
+        start_job(&self.shared, run.job, run.hidden_line, None, vec![]);
     }
 
     /// Starts the agent program (found by agent_detect::resolve).
@@ -542,7 +641,7 @@ impl AcpClient {
             let t2 = tail.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let mut t = t2.lock().unwrap();
+                    let mut t = lock_or_recover(&t2);
                     t.push_str(&line);
                     t.push('\n');
                     if t.len() > 2000 {
@@ -552,7 +651,7 @@ impl AcpClient {
                     }
                 }
             });
-            STDERR_TAILS.lock().unwrap().insert(Arc::as_ptr(&c.shared) as usize, tail);
+            lock_or_recover(&STDERR_TAILS).insert(Arc::as_ptr(&c.shared) as usize, tail);
         }
         c.child = Some(child);
         Ok(c)
@@ -568,17 +667,18 @@ impl AcpClient {
             events: tx,
             ctx,
             target,
-            jobs: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(JobStore::default()),
             sftp: tokio::sync::Mutex::new(None),
             local_cwd,
             shell_cwd: Mutex::new(None),
-            shell_ready: std::sync::atomic::AtomicBool::new(false),
+            shell_ready: AtomicBool::new(false),
             mcp_server: Mutex::new(None),
             mcp_jobs: Mutex::new(Vec::new()),
-            mcp_full: std::sync::atomic::AtomicBool::new(false),
-            mcp_cred: std::sync::atomic::AtomicBool::new(false),
-            mcp_cross: std::sync::atomic::AtomicBool::new(false),
-            prompt_images: std::sync::atomic::AtomicBool::new(false),
+            mcp_full: AtomicBool::new(false),
+            mcp_cred: AtomicBool::new(false),
+            mcp_cross: AtomicBool::new(false),
+            prompt_images: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         });
         let sh = shared.clone();
         std::thread::spawn(move || read_loop(reader, sh));
@@ -593,7 +693,7 @@ impl AcpClient {
 
     /// Start options passed as `_meta` in session/new (before the session opens).
     pub fn set_start_meta(&self, meta: Value) {
-        *self.start_meta.lock().unwrap() = meta;
+        *lock_or_recover(&self.start_meta) = meta;
     }
 
     /// Offers the agent TermAI's own tools (run_command, read_file, edit_file, …, acting
@@ -608,7 +708,7 @@ impl AcpClient {
 
     /// Declares the "termai" server for session/new (once).
     fn serve(&self) {
-        let mut m = self.shared.mcp_server.lock().unwrap();
+        let mut m = lock_or_recover(&self.shared.mcp_server);
         if m.is_none() {
             *m = Some(format!("{MCP_SERVER_NAME}-{}", uuid::Uuid::new_v4().simple()));
         }
@@ -640,7 +740,7 @@ impl AcpClient {
     }
 
     fn session_id(&self) -> Option<String> {
-        match &*self.session.0.lock().unwrap() {
+        match &*lock_or_recover(&self.session.0) {
             SessState::Ready(id) => Some(id.clone()),
             _ => None,
         }
@@ -650,7 +750,7 @@ impl AcpClient {
     pub fn connect(&self) {
         let sh = self.shared.clone();
         let slot = self.session.clone();
-        let meta = self.start_meta.lock().unwrap().clone();
+        let meta = lock_or_recover(&self.start_meta).clone();
         std::thread::spawn(move || {
             if let Err(e) = ensure_session(&sh, &slot, &meta) {
                 sh.emit(AcpEvent::Error { message: e, retry_gap: None });
@@ -666,7 +766,7 @@ impl AcpClient {
     pub fn prompt(&self, text: String, media: Vec<crate::attach::Media>, retry_gap: Option<usize>) {
         let sh = self.shared.clone();
         let slot = self.session.clone();
-        let meta = self.start_meta.lock().unwrap().clone();
+        let meta = lock_or_recover(&self.start_meta).clone();
         std::thread::spawn(move || {
             let session = match ensure_session(&sh, &slot, &meta) {
                 Ok(s) => s,
@@ -689,7 +789,7 @@ impl AcpClient {
     fn change(&self, method: &'static str, params: impl FnOnce(String) -> Value + Send + 'static, done: impl FnOnce(&Arc<Shared>, Value) + Send + 'static, what: String) {
         let sh = self.shared.clone();
         let slot = self.session.clone();
-        let meta = self.start_meta.lock().unwrap().clone();
+        let meta = lock_or_recover(&self.start_meta).clone();
         std::thread::spawn(move || {
             let session = match ensure_session(&sh, &slot, &meta) {
                 Ok(s) => s,
@@ -749,11 +849,13 @@ impl AcpClient {
         }
         // Commands it started with TermAI's run_command: nothing else stops them once
         // the turn is cancelled (the agent kills its terminal/create ones itself).
-        let tids = std::mem::take(&mut *self.shared.mcp_jobs.lock().unwrap());
+        let tids = std::mem::take(&mut *lock_or_recover(&self.shared.mcp_jobs));
         for t in tids {
             if let Some(j) = find_job(&self.shared, &t).filter(|j| !j.finished()) {
-                if let Some(k) = j.kill.lock().unwrap().take() {
-                    let _ = k.send(());
+                if let Some(k) = lock_or_recover(&j.kill).take() {
+                    if k.send(()).is_err() {
+                        j.finish(None, Some("SIGINT".into()));
+                    }
                 }
             }
         }
@@ -769,7 +871,7 @@ impl AcpClient {
     }
 
     pub fn job(&self, terminal: &str) -> Option<Arc<Job>> {
-        self.shared.jobs.lock().unwrap().get(terminal).cloned()
+        lock_or_recover(&self.shared.jobs).get(terminal).cloned()
     }
 
     pub fn started(&self) -> bool {
@@ -778,7 +880,7 @@ impl AcpClient {
 
     /// The agent program's last error output (empty when it has none).
     pub fn stderr_tail(&self) -> String {
-        STDERR_TAILS.lock().unwrap().get(&(Arc::as_ptr(&self.shared) as usize)).map(|t| t.lock().unwrap().clone()).unwrap_or_default()
+        lock_or_recover(&STDERR_TAILS).get(&(Arc::as_ptr(&self.shared) as usize)).map(|t| lock_or_recover(t).clone()).unwrap_or_default()
     }
 }
 
@@ -786,12 +888,8 @@ static STDERR_TAILS: std::sync::LazyLock<Mutex<HashMap<usize, Arc<Mutex<String>>
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
-        for j in self.shared.jobs.lock().unwrap().values() {
-            if let Some(k) = j.kill.lock().unwrap().take() {
-                let _ = k.send(());
-            }
-        }
-        STDERR_TAILS.lock().unwrap().remove(&(Arc::as_ptr(&self.shared) as usize));
+        self.shared.shutdown_jobs();
+        lock_or_recover(&STDERR_TAILS).remove(&(Arc::as_ptr(&self.shared) as usize));
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -814,7 +912,7 @@ fn setup(sh: &Arc<Shared>, meta: &Value) -> Result<(String, String, Controls), S
     // TermAI's own tools, when offered and the agent takes servers served over ACP
     // (claude-agent-acp advertises `agentCapabilities.mcpCapabilities.acp`).
     let mut servers = vec![];
-    if let Some(id) = sh.mcp_server.lock().unwrap().clone() {
+    if let Some(id) = lock_or_recover(&sh.mcp_server).clone() {
         if init["agentCapabilities"]["mcpCapabilities"]["acp"] == true {
             servers.push(json!({"type": "acp", "name": MCP_SERVER_NAME, "serverId": id}));
         }
@@ -861,7 +959,7 @@ fn read_loop(reader: Box<dyn BufRead + Send>, sh: Arc<Shared>) {
             }
             (None, Some(id)) => {
                 if let Some(n) = id.as_u64() {
-                    if let Some(tx) = sh.pending.lock().unwrap().remove(&n) {
+                    if let Some(tx) = lock_or_recover(&sh.pending).remove(&n) {
                         let _ = tx.send(match msg.get("error") {
                             Some(e) if !e.is_null() => Err(e.clone()),
                             _ => Ok(msg["result"].clone()),
@@ -872,9 +970,10 @@ fn read_loop(reader: Box<dyn BufRead + Send>, sh: Arc<Shared>) {
             _ => {}
         }
     }
-    // The agent closed its output: fail anything still waiting and say why.
-    sh.pending.lock().unwrap().clear();
-    let tail = STDERR_TAILS.lock().unwrap().get(&(Arc::as_ptr(&sh) as usize)).map(|t| t.lock().unwrap().clone()).unwrap_or_default();
+    // The agent closed its output: fail anything still waiting, wake waiters, and say why.
+    lock_or_recover(&sh.pending).clear();
+    sh.shutdown_jobs();
+    let tail = lock_or_recover(&STDERR_TAILS).get(&(Arc::as_ptr(&sh) as usize)).map(|t| lock_or_recover(t).clone()).unwrap_or_default();
     let last: Vec<&str> = tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
     sh.emit(AcpEvent::Exited(if last.is_empty() { "The agent stopped.".into() } else { format!("The agent stopped: {}", last.join(" ")) }));
 }
@@ -987,7 +1086,8 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
                 })
                 .unwrap_or_default();
             let raw = &tc["rawInput"];
-            let mut command = raw["command"].as_str().map(str::to_string).or_else(|| raw["file_path"].as_str().map(str::to_string)).unwrap_or_default();
+            let mut command = permission_command_of(raw);
+            let kind = permission_kind_of(tc);
             let mut title = tc["title"].as_str().unwrap_or("The agent asks to continue").to_string();
             let tool = termai_tool_of(tc).unwrap_or_default();
             let web = is_web_tool_call(tc);
@@ -1040,13 +1140,13 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
                             .unwrap_or_default();
                     }
                     if title == "The agent asks to continue" {
-                        let is_fetch = tc["kind"].as_str() == Some("fetch") || raw["url"].as_str().is_some_and(|s| !s.trim().is_empty());
+                        let is_fetch = kind == "fetch" || raw["url"].as_str().is_some_and(|s| !s.trim().is_empty());
                         title = if is_fetch { "Fetch a web page".into() } else { "Search the web".into() };
                     }
                 }
                 _ => {}
             }
-            sh.emit(AcpEvent::Permission { request: id, title, command, options, tool, file, web });
+            sh.emit(AcpEvent::Permission { request: id, title, command, options, tool, kind, file, web });
         }
         "mcp/message" => handle_mcp(sh, id, params),
         "fs/read_text_file" => {
@@ -1096,37 +1196,44 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
             sh.respond(&id, json!({"terminalId": tid}));
         }
         "terminal/output" => {
-            let job = sh.jobs.lock().unwrap().get(params["terminalId"].as_str().unwrap_or("")).cloned();
+            let job = lock_or_recover(&sh.jobs).get(params["terminalId"].as_str().unwrap_or("")).cloned();
             match job {
                 Some(j) => {
                     let out = j.output_for_agent();
-                    let tr = *j.truncated.lock().unwrap();
+                    let tr = *lock_or_recover(&j.truncated);
                     sh.respond(&id, json!({"output": out, "truncated": tr, "exitStatus": j.exit_json()}));
                 }
                 None => sh.respond_err(&id, -32602, "Unknown terminal"),
             }
         }
         "terminal/wait_for_exit" => {
-            let job = sh.jobs.lock().unwrap().get(params["terminalId"].as_str().unwrap_or("")).cloned();
-            let sh2 = sh.clone();
-            std::thread::spawn(move || match job {
+            let job = lock_or_recover(&sh.jobs).get(params["terminalId"].as_str().unwrap_or("")).cloned();
+            match job {
                 Some(j) => {
-                    let (c, s) = j.wait();
-                    sh2.respond(&id, json!({"exitCode": c, "signal": s}));
+                    let sh2 = sh.clone();
+                    std::thread::spawn(move || {
+                        if let Some((c, s)) = j.wait_for_exit(&sh2.closed, WAIT_FOR_EXIT_TIMEOUT) {
+                            sh2.respond(&id, json!({"exitCode": c, "signal": s}));
+                        } else if !sh2.closed.load(Ordering::SeqCst) {
+                            sh2.respond_err(&id, -32000, "Timed out waiting for terminal to exit");
+                        }
+                    });
                 }
-                None => sh2.respond_err(&id, -32602, "Unknown terminal"),
-            });
+                None => sh.respond_err(&id, -32602, "Unknown terminal"),
+            }
         }
         "terminal/kill" | "terminal/release" => {
             let tid = params["terminalId"].as_str().unwrap_or("").to_string();
-            let job = if method == "terminal/release" { sh.jobs.lock().unwrap().remove(&tid) } else { sh.jobs.lock().unwrap().get(&tid).cloned() };
+            let job = if method == "terminal/release" { lock_or_recover(&sh.jobs).remove(&tid) } else { lock_or_recover(&sh.jobs).get(&tid).cloned() };
             if let Some(j) = job {
-                if let Some(k) = j.kill.lock().unwrap().take() {
-                    let _ = k.send(());
+                if let Some(k) = lock_or_recover(&j.kill).take() {
+                    if k.send(()).is_err() {
+                        j.finish(None, Some("SIGINT".into()));
+                    }
                 }
                 if method == "terminal/release" {
-                    // Keep it for the window to show; it is no longer the agent's.
-                    sh.jobs.lock().unwrap().insert(format!("released-{tid}"), j);
+                    // Keep it for the window to show (bounded by JobStore); it is no longer the agent's.
+                    lock_or_recover(&sh.jobs).insert(format!("released-{tid}"), j);
                 }
             }
             sh.respond(&id, json!({}));
@@ -1140,22 +1247,23 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
 /// channel. The swap keeps a second command from also claiming the shell before the
 /// window sees it. Returns the terminal id (also the job's key in `jobs`) and the job.
 fn launch(sh: &Arc<Shared>, params: &Value, env: Vec<(String, String)>, limit: usize, tool_call: Option<String>) -> (String, Arc<Job>) {
-    let shell_cwd = sh.shell_cwd.lock().unwrap().clone();
+    let shell_cwd = lock_or_recover(&sh.shell_cwd).clone();
     let remote = matches!(sh.target, Target::Ssh(_));
     let line = build_command(params, &sh.local_cwd, remote, shell_cwd.as_deref());
+    let local_exec = if remote { None } else { Some(build_local_exec(params, cfg!(windows))) };
     let tid = format!("term-{}", uuid::Uuid::new_v4().simple());
     let typed = shell_line(params, &sh.local_cwd, shell_cwd.as_deref());
     let in_shell = remote && env.is_empty() && shell_eligible(&typed) && sh.shell_ready.swap(false, Ordering::SeqCst);
     let shown = if in_shell { typed.clone() } else { line.clone() };
     let job = Arc::new(Job { command: shown.clone(), limit, ..Default::default() });
     job.in_shell.store(in_shell, Ordering::SeqCst);
-    sh.jobs.lock().unwrap().insert(tid.clone(), job.clone());
+    lock_or_recover(&sh.jobs).insert(tid.clone(), job.clone());
     if in_shell {
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-        *job.kill.lock().unwrap() = Some(kill_tx);
+        *lock_or_recover(&job.kill) = Some(kill_tx);
         sh.emit(AcpEvent::RunInShell(ShellRun { terminal: tid.clone(), job: job.clone(), line: typed, hidden_line: line, kill: kill_rx }));
     } else {
-        start_job(sh, job.clone(), line, env);
+        start_job(sh, job.clone(), line, local_exec, env);
     }
     sh.emit(AcpEvent::Command { terminal: tid.clone(), command: shown, tool_call });
     (tid, job)
@@ -1385,6 +1493,83 @@ fn termai_tool_of(tc: &Value) -> Option<String> {
         .filter(|t| is_mcp_tool(t))
 }
 
+/// Extracts the normalized ACP tool kind from a permission request's `toolCall`
+/// (e.g. `read`, `search`, `think`, `fetch`, `edit`, `delete`, `execute`).
+pub fn permission_kind_of(tc: &Value) -> String {
+    tc["kind"].as_str().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn format_argv(items: &[String]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let cmd = items[0].as_str();
+    let args = &items[1..];
+    if matches!(cmd, "bash" | "sh" | "/bin/bash" | "/bin/sh") && args.len() == 2 && matches!(args[0].as_str(), "-c" | "-lc") {
+        return args[1].clone();
+    }
+    if matches!(cmd.to_ascii_lowercase().as_str(), "cmd" | "cmd.exe") && args.len() == 2 && args[0].eq_ignore_ascii_case("/c") {
+        return args[1].clone();
+    }
+    if matches!(cmd.to_ascii_lowercase().as_str(), "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe")
+        && args.len() == 2
+        && (args[0].eq_ignore_ascii_case("-c") || args[0].eq_ignore_ascii_case("-command"))
+    {
+        return args[1].clone();
+    }
+    if args.is_empty() {
+        cmd.to_string()
+    } else {
+        std::iter::once(cmd.to_string()).chain(args.iter().map(|a| sh_quote(a))).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn value_to_command(v: &Value, extra_args: Option<&Value>) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(args) = extra_args.and_then(Value::as_array) {
+            let parts: Vec<String> = args.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+            if !parts.is_empty() {
+                let mut full = Vec::with_capacity(parts.len() + 1);
+                full.push(s.to_string());
+                full.extend(parts);
+                return Some(format_argv(&full));
+            }
+        }
+        return Some(s.to_string());
+    }
+    if let Some(arr) = v.as_array() {
+        let parts: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        if !parts.is_empty() {
+            return Some(format_argv(&parts));
+        }
+    }
+    None
+}
+
+/// Extracts the command (or file path, if no command key is present) from a permission
+/// request's `rawInput`, checking `command`, `cmd`, `argv`, `script`, `file_path`, and `path`.
+pub fn permission_command_of(raw: &Value) -> String {
+    let extra_args = raw.get("args");
+    for key in ["command", "cmd"] {
+        if let Some(c) = raw.get(key).and_then(|v| value_to_command(v, extra_args)) {
+            return c;
+        }
+    }
+    if let Some(c) = raw.get("argv").and_then(|v| value_to_command(v, None)) {
+        return c;
+    }
+    for key in ["script", "file_path", "path"] {
+        if let Some(s) = raw.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
 /// Whether an ACP permission request's toolCall is a web search or web fetch
 /// (and not a local file search like Grep or Glob).
 pub fn is_web_tool_call(tc: &Value) -> bool {
@@ -1398,7 +1583,7 @@ pub fn is_web_tool_call(tc: &Value) -> bool {
         return false;
     }
     let raw = &tc["rawInput"];
-    if ["command", "cmd", "argv", "pattern", "path", "file_path", "glob", "directory", "include"]
+    if ["command", "cmd", "argv", "script", "pattern", "path", "file_path", "glob", "directory", "include"]
         .iter()
         .any(|k| raw.get(*k).is_some_and(|v| !v.is_null()))
     {
@@ -1523,7 +1708,7 @@ pub fn mcp_tool_result(ok: bool, text: &str) -> Value {
 }
 
 fn handle_mcp(sh: &Arc<Shared>, id: Value, params: Value) {
-    let ours = sh.mcp_server.lock().unwrap().clone();
+    let ours = lock_or_recover(&sh.mcp_server).clone();
     let server = params["serverId"].as_str().unwrap_or("");
     if server.is_empty() || ours.as_deref() != Some(server) {
         sh.respond_err(&id, -32002, "MCP server registration unavailable");
@@ -1552,7 +1737,7 @@ fn file_target(sh: &Shared, path: &str) -> (crate::agent_files::Host, String) {
     use crate::agent_files::{resolve_path, Host};
     match &sh.target {
         Target::Ssh(ssh) => {
-            let cwd = sh.shell_cwd.lock().unwrap().clone();
+            let cwd = lock_or_recover(&sh.shell_cwd).clone();
             (Host::Ssh(ssh.clone()), resolve_path(path, cwd.as_deref(), None, false))
         }
         Target::Local => {
@@ -1574,10 +1759,10 @@ fn command_report(tid: &str, job: &Job, waited: Duration) -> String {
     let out = job.output_for_agent();
     let out = out.trim_end();
     let mut t = if out.trim().is_empty() { "(no output)".to_string() } else { crate::app::clip_middle(out, MCP_OUTPUT_MAX) };
-    if *job.truncated.lock().unwrap() {
+    if *lock_or_recover(&job.truncated) {
         t = format!("(earlier output was dropped)\n{t}");
     }
-    match &*job.exit.lock().unwrap() {
+    match &*lock_or_recover(&job.exit) {
         Some((Some(c), _)) => t.push_str(&format!("\n\n[exit code {c}]")),
         Some((None, Some(sig))) => t.push_str(&format!("\n\n[ended by {sig}]")),
         Some((None, None)) => t.push_str("\n\n[ended; exit code unknown]"),
@@ -1591,7 +1776,7 @@ fn command_report(tid: &str, job: &Job, waited: Duration) -> String {
 
 /// The credential prompt a running command's output ends with, if any.
 pub fn job_prompt(job: &Job) -> Option<crate::credentials::Detected> {
-    let out = job.output.lock().unwrap().clone();
+    let out = lock_or_recover(&job.output).clone();
     let trimmed = out.trim_end_matches(['\n', '\r']);
     if trimmed.len() != out.len() {
         // A newline after it: the program is not waiting on that line.
@@ -1613,7 +1798,7 @@ fn wait_or_prompt(job: &Job, d: Duration) -> Option<crate::credentials::Detected
         if now >= until || job.wait_timeout((until - now).min(Duration::from_millis(200))) {
             return None;
         }
-        let l = job.output.lock().unwrap().len();
+        let l = lock_or_recover(&job.output).len();
         if l != len {
             (len, since, checked) = (l, std::time::Instant::now(), false);
         } else if !checked && since.elapsed() >= Duration::from_millis(600) {
@@ -1648,14 +1833,15 @@ fn cred_job(sh: &Shared, args: &Value) -> Result<Option<(String, Arc<Job>)>, Str
             None => Err(format!("There is no command with job_id \"{tid}\".")),
         };
     }
-    let mine = sh.mcp_jobs.lock().unwrap().clone();
+    let mine = lock_or_recover(&sh.mcp_jobs).clone();
     for tid in mine.iter().rev() {
         if let Some(j) = find_job(sh, tid).filter(|j| !j.finished()) {
             return Ok(Some((tid.clone(), j)));
         }
     }
-    let jobs = sh.jobs.lock().unwrap();
-    Ok(jobs.iter().find(|(_, j)| !j.finished()).map(|(t, j)| (t.clone(), j.clone())))
+    let jobs = lock_or_recover(&sh.jobs);
+    let active = jobs.iter().find(|(_, j)| !j.finished()).map(|(t, j)| (t.clone(), j.clone()));
+    Ok(active)
 }
 
 /// ask_secret / request_credentials / send_secret: hands the call to the window (which
@@ -1683,7 +1869,7 @@ fn run_cred_tool(sh: &Arc<Shared>, name: &str, args: &Value) -> (bool, String) {
 }
 
 fn find_job(sh: &Shared, tid: &str) -> Option<Arc<Job>> {
-    let jobs = sh.jobs.lock().unwrap();
+    let jobs = lock_or_recover(&sh.jobs);
     jobs.get(tid).or_else(|| jobs.get(&format!("released-{tid}"))).cloned()
 }
 
@@ -1703,7 +1889,7 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
             let wait = secs_arg(args, "timeout_seconds", RUN_DEFAULT_SECS).max(Duration::from_secs(1));
             let (tid, job) = launch(sh, &params, vec![], MCP_JOB_LIMIT, tool_call);
             {
-                let mut l = sh.mcp_jobs.lock().unwrap();
+                let mut l = lock_or_recover(&sh.mcp_jobs);
                 l.retain(|t| find_job(sh, t).is_some_and(|j| !j.finished()));
                 l.push(tid.clone());
             }
@@ -1714,8 +1900,10 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
             let tid = args["job_id"].as_str().unwrap_or("").trim().to_string();
             let Some(job) = find_job(sh, &tid) else { return (false, format!("There is no command with job_id \"{tid}\".")) };
             let wait = if name == "stop_command" {
-                if let Some(k) = job.kill.lock().unwrap().take() {
-                    let _ = k.send(());
+                if let Some(k) = lock_or_recover(&job.kill).take() {
+                    if k.send(()).is_err() {
+                        job.finish(None, Some("SIGINT".into()));
+                    }
                 }
                 Duration::from_secs(10)
             } else {
@@ -1747,13 +1935,209 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
     }
 }
 
+/// Escapes an argument for Windows `cmd.exe` so shell metacharacters (`"`, `&`, `|`,
+/// `^`, `%`, `<`, `>`, `(`, `)`, `!`, whitespace, control chars) cannot inject commands.
+pub fn win_cmd_escape(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./\\:=,@+".contains(c)) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    let needs_quotes = s.is_empty() || s.chars().any(|c| c.is_ascii_whitespace());
+    if needs_quotes {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\0' | '\r' | '\n' => out.push(' '),
+                '"' => out.push_str("\"\""),
+                '^' | '&' | '|' | '%' | '<' | '>' | '(' | ')' | '!' => {
+                    out.push('"');
+                    out.push('^');
+                    out.push(ch);
+                    out.push('"');
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    } else {
+        for ch in s.chars() {
+            match ch {
+                '\0' | '\r' | '\n' => {}
+                '"' | '&' | '|' | '^' | '%' | '<' | '>' | '(' | ')' | '!' => {
+                    out.push('^');
+                    out.push(ch);
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+fn is_win_cmd_builtin(cmd: &str) -> bool {
+    matches!(
+        cmd.trim().to_ascii_lowercase().as_str(),
+        "echo"
+            | "dir"
+            | "type"
+            | "copy"
+            | "move"
+            | "del"
+            | "erase"
+            | "mkdir"
+            | "md"
+            | "rmdir"
+            | "rd"
+            | "ren"
+            | "rename"
+            | "set"
+            | "ver"
+            | "vol"
+            | "assoc"
+            | "ftype"
+            | "mklink"
+            | "cls"
+            | "date"
+            | "time"
+            | "path"
+            | "title"
+    )
+}
+
+fn win_cmd_join(cmd: &str, args: &[String]) -> String {
+    std::iter::once(win_cmd_escape(cmd)).chain(args.iter().map(|a| win_cmd_escape(a))).collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalExec {
+    Shell { line: String, cwd: Option<String> },
+    Direct { program: String, args: Vec<String>, cwd: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WinProgramKind {
+    /// Directly runnable executable (`.exe`, `.com`).
+    Direct,
+    /// Batch/script shim (`.cmd`, `.bat`, etc.) that must run through `cmd /S /C`.
+    Batch(std::path::PathBuf),
+    /// Not found on disk.
+    NotFound,
+}
+
+fn win_pathext(raw: Option<&str>) -> Vec<String> {
+    let exts: Vec<String> = raw
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with('.') { lower } else { format!(".{lower}") }
+        })
+        .collect();
+    if exts.is_empty() {
+        vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]
+    } else {
+        exts
+    }
+}
+
+fn classify_win_program(path: std::path::PathBuf) -> WinProgramKind {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "exe" | "com") {
+        WinProgramKind::Direct
+    } else {
+        WinProgramKind::Batch(path)
+    }
+}
+
+/// Resolves a Windows command name against `cwd`, `dirs` (from `PATH`), and `pathext`.
+/// Bare names never match extensionless files (such as npm's POSIX shims next to `.cmd`).
+fn resolve_win_program_in(program: &str, cwd: Option<&str>, dirs: &[std::path::PathBuf], pathext: &[String]) -> WinProgramKind {
+    let lower = program.to_ascii_lowercase();
+    if lower.ends_with(".exe") || lower.ends_with(".com") {
+        return WinProgramKind::Direct;
+    }
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return WinProgramKind::Batch(std::path::PathBuf::from(program));
+    }
+    if program.contains('/') || program.contains('\\') || std::path::Path::new(program).is_absolute() {
+        let base = if std::path::Path::new(program).is_absolute() {
+            std::path::PathBuf::from(program)
+        } else if let Some(dir) = cwd {
+            std::path::Path::new(dir).join(program)
+        } else {
+            std::path::PathBuf::from(program)
+        };
+        for ext in pathext {
+            let mut os = base.as_os_str().to_os_string();
+            os.push(ext);
+            let cand = std::path::PathBuf::from(os);
+            if cand.is_file() {
+                return classify_win_program(cand);
+            }
+        }
+        return if base.is_file() { classify_win_program(base) } else { WinProgramKind::NotFound };
+    }
+    let cwd_dir = cwd.map(std::path::PathBuf::from);
+    for dir in cwd_dir.iter().chain(dirs.iter()) {
+        for ext in pathext {
+            let cand = dir.join(format!("{program}{ext}"));
+            if cand.is_file() {
+                return classify_win_program(cand);
+            }
+        }
+    }
+    WinProgramKind::NotFound
+}
+
+fn resolve_win_program(program: &str, cwd: Option<&str>) -> WinProgramKind {
+    let dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let pathext_raw = std::env::var("PATHEXT").ok();
+    let pathext = win_pathext(pathext_raw.as_deref());
+    resolve_win_program_in(program, cwd, &dirs, &pathext)
+}
+
+fn build_local_exec_with(params: &Value, windows: bool, resolve: impl Fn(&str, Option<&str>) -> WinProgramKind) -> LocalExec {
+    let cmd = params["command"].as_str().unwrap_or("").to_string();
+    let args: Vec<String> = params["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let cwd = params["cwd"].as_str().filter(|c| !c.is_empty()).map(str::to_string);
+    if args.is_empty() || cmd.is_empty() {
+        LocalExec::Shell { line: cmd, cwd }
+    } else if windows && is_win_cmd_builtin(&cmd) {
+        LocalExec::Shell { line: win_cmd_join(&cmd, &args), cwd }
+    } else if windows {
+        match resolve(&cmd, cwd.as_deref()) {
+            WinProgramKind::Batch(resolved) => {
+                let target = resolved.to_string_lossy();
+                LocalExec::Shell { line: win_cmd_join(&target, &args), cwd }
+            }
+            WinProgramKind::Direct | WinProgramKind::NotFound => LocalExec::Direct { program: cmd, args, cwd },
+        }
+    } else {
+        LocalExec::Direct { program: cmd, args, cwd }
+    }
+}
+
+/// Decides how to invoke a `Target::Local` command cleanly: explicit `args` run the
+/// executable directly without shell concatenation (except Windows `cmd.exe` builtins
+/// and `.cmd`/`.bat` shims resolved via `PATHEXT`, which use `win_cmd_escape`);
+/// `cwd` is always passed via `Command::current_dir`.
+fn build_local_exec(params: &Value, windows: bool) -> LocalExec {
+    build_local_exec_with(params, windows, resolve_win_program)
+}
+
 /// The command line to run: command plus quoted arguments, in the requested folder.
 fn build_command(params: &Value, local_cwd: &str, remote: bool, shell_cwd: Option<&str>) -> String {
+    build_command_for(params, local_cwd, remote, shell_cwd, cfg!(windows))
+}
+
+fn build_command_for(params: &Value, local_cwd: &str, remote: bool, shell_cwd: Option<&str>, windows: bool) -> String {
     let cmd = params["command"].as_str().unwrap_or("").to_string();
     let args: Vec<String> = params["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let mut line = if args.is_empty() {
         cmd
-    } else if remote || !cfg!(windows) {
+    } else if remote || !windows {
         // `bash -c "<script>"` style calls: run the script directly in the login shell.
         if (cmd == "bash" || cmd == "sh" || cmd == "/bin/bash" || cmd == "/bin/sh") && args.len() == 2 && (args[0] == "-c" || args[0] == "-lc") {
             args[1].clone()
@@ -1761,7 +2145,7 @@ fn build_command(params: &Value, local_cwd: &str, remote: bool, shell_cwd: Optio
             std::iter::once(cmd).chain(args.iter().map(|a| sh_quote(a))).collect::<Vec<_>>().join(" ")
         }
     } else {
-        std::iter::once(cmd).chain(args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })).collect::<Vec<_>>().join(" ")
+        win_cmd_join(&cmd, &args)
     };
     // A remote command without its own folder (or asking for the local one) runs in the
     // shell's current folder when the terminal knows it (OSC 7), else in the home folder.
@@ -1773,7 +2157,7 @@ fn build_command(params: &Value, local_cwd: &str, remote: bool, shell_cwd: Optio
     if let Some(cwd) = params["cwd"].as_str() {
         let same_as_local = cwd == local_cwd || cwd.contains(":\\") || cwd.contains(":/");
         if !(remote && same_as_local) && !cwd.is_empty() {
-            line = if remote || !cfg!(windows) { format!("cd {} && {line}", sh_quote(cwd)) } else { format!("cd /d \"{cwd}\" && {line}") };
+            line = if remote || !windows { format!("cd {} && {line}", sh_quote(cwd)) } else { format!("cd /d {} && {line}", win_cmd_escape(cwd)) };
         }
     }
     line
@@ -1823,16 +2207,16 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 /// Runs `line` for `job` on a hidden channel (SSH exec with a dumb PTY) or locally.
-fn start_job(sh: &Arc<Shared>, job: Arc<Job>, line: String, env: Vec<(String, String)>) {
+fn start_job(sh: &Arc<Shared>, job: Arc<Job>, line: String, local_exec: Option<LocalExec>, env: Vec<(String, String)>) {
     let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-    *job.kill.lock().unwrap() = Some(kill_tx);
+    *lock_or_recover(&job.kill) = Some(kill_tx);
     let ctx = sh.ctx.clone();
     match sh.target.clone() {
         Target::Ssh(ssh) => {
             // stdin of the command's terminal: what a credential card types. (Local hidden
             // commands keep stdin closed, so nothing waits on it.)
             let (in_tx, mut in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-            *job.input.lock().unwrap() = Some(in_tx);
+            *lock_or_recover(&job.input) = Some(in_tx);
             runtime().spawn(async move {
                 let ch = match ssh.channel_open_session().await {
                     Ok(c) => c,
@@ -1889,16 +2273,33 @@ fn start_job(sh: &Arc<Shared>, job: Arc<Job>, line: String, env: Vec<(String, St
         }
         Target::Local => {
             std::thread::spawn(move || {
-                let mut cmd = if cfg!(windows) {
-                    let mut c = std::process::Command::new("cmd");
-                    c.arg("/C").arg(&line);
-                    c
-                } else {
-                    let mut c = std::process::Command::new("sh");
-                    c.arg("-c").arg(&line);
-                    c
+                let exec = local_exec.unwrap_or(LocalExec::Shell { line, cwd: None });
+                let (mut cmd, cwd) = match exec {
+                    LocalExec::Direct { program, args, cwd } => {
+                        let mut c = std::process::Command::new(&program);
+                        c.args(&args);
+                        (c, cwd)
+                    }
+                    LocalExec::Shell { line, cwd } => {
+                        #[cfg(windows)]
+                        let c = {
+                            use std::os::windows::process::CommandExt;
+                            let mut c = std::process::Command::new("cmd");
+                            c.arg("/S").arg("/C").raw_arg(format!("\"{line}\""));
+                            c
+                        };
+                        #[cfg(not(windows))]
+                        let c = {
+                            let mut c = std::process::Command::new("sh");
+                            c.arg("-c").arg(&line);
+                            c
+                        };
+                        (c, cwd)
+                    }
                 };
-                if let Some(home) = directories::UserDirs::new() {
+                if let Some(dir) = cwd {
+                    cmd.current_dir(dir);
+                } else if let Some(home) = directories::UserDirs::new() {
                     cmd.current_dir(home.home_dir());
                 }
                 for (k, v) in env {
@@ -1954,25 +2355,107 @@ fn start_job(sh: &Arc<Shared>, job: Arc<Job>, line: String, env: Vec<(String, St
     }
 }
 
-async fn sftp(sh: &Arc<Shared>, ssh: &SshHandle) -> anyhow::Result<Arc<russh_sftp::client::SftpSession>> {
+async fn sftp(sh: &Arc<Shared>, ssh: &SshHandle) -> anyhow::Result<(Arc<russh_sftp::client::SftpSession>, bool)> {
     let mut slot = sh.sftp.lock().await;
     if let Some(s) = slot.as_ref() {
-        return Ok(s.clone());
+        return Ok((s.clone(), true));
     }
     let ch = ssh.channel_open_session().await?;
     ch.request_subsystem(true, "sftp").await?;
     let s = Arc::new(russh_sftp::client::SftpSession::new(ch.into_stream()).await?);
     *slot = Some(s.clone());
-    Ok(s)
+    Ok((s, false))
+}
+
+async fn clear_sftp(sh: &Shared, bad: &Arc<russh_sftp::client::SftpSession>) {
+    let mut slot = sh.sftp.lock().await;
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, bad)) {
+        *slot = None;
+    }
+}
+
+async fn read_local_file(path: &str, max: u64) -> anyhow::Result<String> {
+    crate::agent_files::check_local_access(&crate::agent_files::Host::Local, path).map_err(anyhow::Error::msg)?;
+    let md = tokio::fs::metadata(path).await?;
+    if !md.is_file() {
+        anyhow::bail!("expected a regular file");
+    }
+    if md.len() > max {
+        anyhow::bail!("file is too large ({} bytes, limit {} bytes)", md.len(), max);
+    }
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    // A FIFO could replace the file between stat and open.
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let f = opts.open(path).await?;
+    if !f.metadata().await?.is_file() {
+        anyhow::bail!("expected a regular file");
+    }
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).await?;
+    if bytes.len() as u64 > max {
+        anyhow::bail!("file is too large (exceeds {} bytes)", max);
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn read_sftp_once(s: &russh_sftp::client::SftpSession, path: &str, max: u64) -> Result<String, (anyhow::Error, bool)> {
+    let is_channel_err = |e: &russh_sftp::client::error::Error| !matches!(e, russh_sftp::client::error::Error::Status(_));
+    let md = s.metadata(path).await.map_err(|e| {
+        let drop_ch = is_channel_err(&e);
+        (anyhow::Error::from(e), drop_ch)
+    })?;
+    if md.permissions.is_some() && !md.is_regular() {
+        return Err((anyhow::anyhow!("expected a regular file"), false));
+    }
+    if md.len() > max {
+        return Err((anyhow::anyhow!("file is too large ({} bytes, limit {} bytes)", md.len(), max), false));
+    }
+    let f = s.open(path).await.map_err(|e| {
+        let drop_ch = is_channel_err(&e);
+        (anyhow::Error::from(e), drop_ch)
+    })?;
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes).await.map_err(|e| (anyhow::Error::from(e), true))?;
+    if bytes.len() as u64 > max {
+        return Err((anyhow::anyhow!("file is too large (exceeds {} bytes)", max), false));
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn read_sftp_file(sh: &Arc<Shared>, ssh: &SshHandle, path: &str, max: u64) -> anyhow::Result<String> {
+    let (s, cached) = sftp(sh, ssh).await?;
+    match read_sftp_once(&s, path, max).await {
+        Ok(text) => Ok(text),
+        Err((err, drop_ch)) => {
+            if drop_ch {
+                clear_sftp(sh, &s).await;
+                if cached {
+                    let (s2, _) = sftp(sh, ssh).await?;
+                    return match read_sftp_once(&s2, path, max).await {
+                        Ok(text) => Ok(text),
+                        Err((err2, drop_ch2)) => {
+                            if drop_ch2 {
+                                clear_sftp(sh, &s2).await;
+                            }
+                            Err(err2)
+                        }
+                    };
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn read_file(sh: &Arc<Shared>, path: &str) -> anyhow::Result<String> {
+    let max = crate::agent_files::FILE_MAX_BYTES;
     match &sh.target {
-        Target::Ssh(ssh) => {
-            let s = sftp(sh, ssh).await?;
-            Ok(String::from_utf8_lossy(&s.read(path).await?).to_string())
-        }
-        Target::Local => Ok(tokio::fs::read_to_string(path).await?),
+        Target::Ssh(ssh) => read_sftp_file(sh, ssh, path, max).await,
+        Target::Local => read_local_file(path, max).await,
     }
 }
 
@@ -2306,11 +2789,12 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out");
             match c.events.recv_timeout(Duration::from_secs(20)).unwrap() {
                 AcpEvent::Chunk(t) => got_chunk = t == "Checking.",
-                AcpEvent::Permission { request, command, web, tool, .. } => {
+                AcpEvent::Permission { request, command, web, tool, kind, .. } => {
                     assert_eq!(command, if request == 100 { "echo termai-ok" } else { "rm -rf build" });
                     assert_eq!(web, request == 110);
+                    assert_eq!(kind, if request == 100 { "" } else if request == 110 { "search" } else { "execute" });
                     let ai = crate::vault::AiSettings { autonomy: "safe".into(), ..Default::default() };
-                    let auto = crate::app::acp_permission_auto_allow(&ai, &tool, &command, web);
+                    let auto = crate::app::acp_permission_auto_allow(&ai, &tool, &kind, &command, web);
                     c.answer_permission(&request, Some(if auto { "allow" } else { "deny" }));
                 }
                 AcpEvent::Command { .. } => got_cmd = true,
@@ -2609,6 +3093,7 @@ mod tests {
             json!({"kind": "edit", "name": "web_search"}),
             json!({"kind": "fetch", "rawInput": {"command": "rm -rf /"}}),
             json!({"kind": "search", "rawInput": {"query": "docs", "command": "rm -rf /"}}),
+            json!({"kind": "search", "rawInput": {"query": "docs", "script": "rm -rf /"}}),
             json!({"title": "Web search", "rawInput": {"command": "rm -rf /"}}),
             json!({"name": "Bash", "title": "Web search"}),
             json!({"kind": "search", "title": "Web search", "rawInput": {"path": "/etc", "query": "docs"}}),
@@ -2616,5 +3101,281 @@ mod tests {
             assert!(!is_web_tool_call(&tc), "{tc}");
         }
         assert!(is_web_tool_call(&json!({"kind": "other", "title": "Web search", "rawInput": {"query": "rm -rf /"}})));
+    }
+
+    #[test]
+    fn read_local_file_enforces_size_limit_and_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("termai-acp-read-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("small.txt");
+        let big_path = dir.join("big.txt");
+        std::fs::write(&ok_path, "hello world").unwrap();
+        std::fs::write(&big_path, "x".repeat(64)).unwrap();
+
+        let dir_str = dir.to_string_lossy().to_string();
+        let ok_str = ok_path.to_string_lossy().to_string();
+        let big_str = big_path.to_string_lossy().to_string();
+
+        runtime().block_on(async {
+            assert_eq!(read_local_file(&ok_str, 32).await.unwrap(), "hello world");
+            let err = read_local_file(&big_str, 32).await.unwrap_err().to_string();
+            assert!(err.contains("too large"), "{err}");
+            let err = read_local_file(&dir_str, 32).await.unwrap_err().to_string();
+            assert!(err.contains("regular file"), "{err}");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_local_file_ops_block_termai_backups() {
+        let bak = crate::agent_files::recovery::backups_dir().join(format!("acp-guard-{}.bak", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(bak.parent().unwrap()).unwrap();
+        std::fs::write(&bak, b"sealed").unwrap();
+        let bak_str = bak.to_string_lossy().to_string();
+
+        runtime().block_on(async {
+            let err = read_local_file(&bak_str, 1024).await.unwrap_err().to_string();
+            assert!(err.contains("blocked"), "{err}");
+            let err = crate::agent_files::write_text(&crate::agent_files::Host::Local, &bak_str, "pwn").await.unwrap_err();
+            assert!(err.contains("blocked"), "{err}");
+        });
+        assert_eq!(std::fs::read(&bak).unwrap(), b"sealed");
+        let _ = std::fs::remove_file(&bak);
+    }
+
+    #[test]
+    fn windows_build_command_and_local_exec_escape_metacharacters() {
+        assert_eq!(win_cmd_escape("plain_arg-1.txt"), "plain_arg-1.txt");
+        assert_eq!(win_cmd_escape("a&b|c^d%e<f>g"), "a^&b^|c^^d^%e^<f^>g");
+        assert_eq!(win_cmd_escape("50% done"), r#""50"^%" done""#);
+        let quoted = win_cmd_escape("hello & %PATH% \"x\"");
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'), "{quoted}");
+        assert!(quoted.contains("^&") && quoted.contains("\"^%\"") && !quoted.contains("%%") && quoted.contains("\"\""), "{quoted}");
+
+        let p = json!({
+            "command": "git",
+            "args": ["commit", "-m", "a & b | %USER%"],
+            "cwd": "C:\\Users\\me\\a & b"
+        });
+        let line = build_command_for(&p, "C:\\Users\\me", false, None, true);
+        assert!(line.starts_with("cd /d \"C:\\Users\\me\\a \"^&\" b\" && git commit -m "), "{line}");
+        assert!(line.contains("^&") && line.contains("^|") && line.contains("\"^%\"") && !line.contains("%%"), "{line}");
+
+        // External executable with args runs directly without cmd /C concatenation.
+        assert_eq!(
+            build_local_exec(&p, true),
+            LocalExec::Direct {
+                program: "git".into(),
+                args: vec!["commit".into(), "-m".into(), "a & b | %USER%".into()],
+                cwd: Some("C:\\Users\\me\\a & b".into()),
+            }
+        );
+
+        // Windows cmd builtin with args uses escaped Shell execution with structured cwd.
+        let echo_p = json!({"command": "echo", "args": ["a&calc"], "cwd": "C:\\work"});
+        assert_eq!(
+            build_local_exec(&echo_p, true),
+            LocalExec::Shell { line: "echo a^&calc".into(), cwd: Some("C:\\work".into()) }
+        );
+
+        // Empty args keeps Shell execution with cwd passed via current_dir.
+        let raw_p = json!({"command": "echo termai-ok", "cwd": "C:\\work"});
+        assert_eq!(
+            build_local_exec(&raw_p, true),
+            LocalExec::Shell { line: "echo termai-ok".into(), cwd: Some("C:\\work".into()) }
+        );
+    }
+
+    #[test]
+    fn windows_local_exec_routes_cmd_bat_shims_through_shell() {
+        let dir = std::env::temp_dir().join(format!("termai-winexec-{}", uuid::Uuid::new_v4().simple()));
+        let bin = dir.join("bin");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        // Extensionless POSIX shim next to `.cmd` (as npm installs) must resolve to `.cmd`.
+        std::fs::write(bin.join("npm"), "#!/bin/sh\n").unwrap();
+        let npm_cmd = bin.join("npm.cmd");
+        std::fs::write(&npm_cmd, "@echo off\r\n").unwrap();
+        let tool_bat = bin.join("tool.bat");
+        std::fs::write(&tool_bat, "@echo off\r\n").unwrap();
+        let real_exe = bin.join("real.exe");
+        std::fs::write(&real_exe, b"MZ").unwrap();
+        let cwd_bat = work.join("gradlew.bat");
+        std::fs::write(&cwd_bat, "@echo off\r\n").unwrap();
+
+        let pathext = win_pathext(Some(".COM;.EXE;.BAT;.CMD"));
+        let dirs = vec![bin.clone()];
+        let resolve = |prog: &str, cwd: Option<&str>| resolve_win_program_in(prog, cwd, &dirs, &pathext);
+
+        assert_eq!(resolve("npm", None), WinProgramKind::Batch(npm_cmd.clone()));
+        assert_eq!(resolve("tool", None), WinProgramKind::Batch(tool_bat.clone()));
+        assert_eq!(resolve("real", None), WinProgramKind::Direct);
+        assert_eq!(resolve("missing", None), WinProgramKind::NotFound);
+        assert_eq!(resolve("gradlew", work.to_str()), WinProgramKind::Batch(cwd_bat.clone()));
+        assert_eq!(resolve("custom.cmd", None), WinProgramKind::Batch(std::path::PathBuf::from("custom.cmd")));
+        assert_eq!(resolve("custom.exe", None), WinProgramKind::Direct);
+
+        let npm_params = json!({"command": "npm", "args": ["run", "a & %PATH%"], "cwd": work});
+        assert_eq!(
+            build_local_exec_with(&npm_params, true, resolve),
+            LocalExec::Shell {
+                line: win_cmd_join(&npm_cmd.to_string_lossy(), &["run".into(), "a & %PATH%".into()]),
+                cwd: Some(work.to_string_lossy().to_string()),
+            }
+        );
+
+        let exe_params = json!({"command": "real", "args": ["--version"], "cwd": work});
+        assert_eq!(
+            build_local_exec_with(&exe_params, true, resolve),
+            LocalExec::Direct {
+                program: "real".into(),
+                args: vec!["--version".into()],
+                cwd: Some(work.to_string_lossy().to_string()),
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_store_bounds_finished_and_released_jobs() {
+        let mut store = JobStore::default();
+        // Keep an active running job to verify running jobs are never evicted.
+        let running = Arc::new(Job { command: "sleep".into(), ..Default::default() });
+        store.insert("active-1".into(), running);
+
+        let total = MAX_RETAINED_FINISHED_JOBS + 10;
+        for i in 0..total {
+            let j = Arc::new(Job { command: format!("cmd-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("released-term-{i}"), j);
+        }
+
+        assert!(store.get("active-1").is_some(), "active running job must be retained");
+        // Oldest 10 finished/released jobs must be evicted; newest 32 retained.
+        for i in 0..10 {
+            assert!(store.get(&format!("released-term-{i}")).is_none(), "expected released-term-{i} evicted");
+        }
+        for i in 10..total {
+            assert!(store.get(&format!("released-term-{i}")).is_some(), "expected released-term-{i} retained");
+        }
+    }
+
+    #[test]
+    fn job_store_evicts_released_before_owned_finished_jobs() {
+        let mut store = JobStore::default();
+        let running = Arc::new(Job { command: "sleep".into(), ..Default::default() });
+        store.insert("term-running".into(), running);
+
+        // Insert older agent-owned finished jobs (`term-*` / MCP `run_command`).
+        let owned = 6;
+        for i in 0..owned {
+            let j = Arc::new(Job { command: format!("owned-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("term-owned-{i}"), j);
+        }
+
+        // Insert enough newer `released-*` jobs to exceed MAX_RETAINED_FINISHED_JOBS.
+        let released = MAX_RETAINED_FINISHED_JOBS + 4;
+        for i in 0..released {
+            let j = Arc::new(Job { command: format!("rel-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("released-term-{i}"), j);
+        }
+
+        assert!(store.get("term-running").is_some(), "running job must be retained");
+        // Every older owned job must survive while `released-*` entries are available to evict.
+        for i in 0..owned {
+            assert!(store.get(&format!("term-owned-{i}")).is_some(), "owned term-owned-{i} must not be evicted before released-* jobs");
+        }
+        let evicted_released = owned + 4;
+        for i in 0..evicted_released {
+            assert!(store.get(&format!("released-term-{i}")).is_none(), "expected released-term-{i} evicted first");
+        }
+        for i in evicted_released..released {
+            assert!(store.get(&format!("released-term-{i}")).is_some(), "expected newest released-term-{i} retained");
+        }
+
+        // Once enough owned finished jobs are inserted to clear all `released-*` entries,
+        // the oldest owned finished jobs are finally evicted to honor the cap.
+        for i in owned..(MAX_RETAINED_FINISHED_JOBS + 5) {
+            let j = Arc::new(Job { command: format!("owned-{i}"), ..Default::default() });
+            j.finish(Some(0), None);
+            store.insert(format!("term-owned-{i}"), j);
+        }
+        assert!(store.get("term-running").is_some());
+        for i in 0..released {
+            assert!(store.get(&format!("released-term-{i}")).is_none(), "all released-* must be evicted before any owned job");
+        }
+        for i in 0..5 {
+            assert!(store.get(&format!("term-owned-{i}")).is_none(), "oldest owned term-owned-{i} should be evicted once cap is exceeded with no released-* left");
+        }
+        for i in 5..(MAX_RETAINED_FINISHED_JOBS + 5) {
+            assert!(store.get(&format!("term-owned-{i}")).is_some(), "newest owned term-owned-{i} must be retained");
+        }
+    }
+
+    #[test]
+    fn wait_for_exit_wakes_on_finish_close_and_timeout() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(Job::default());
+        assert_eq!(job.wait_for_exit(&closed, Duration::from_millis(20)), None);
+
+        // Closing wakes a blocked waiter promptly.
+        let j2 = job.clone();
+        let c2 = closed.clone();
+        let t = std::thread::spawn(move || j2.wait_for_exit(&c2, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(30));
+        closed.store(true, Ordering::SeqCst);
+        {
+            let _g = lock_or_recover(&job.exit);
+            job.done.notify_all();
+        }
+        assert_eq!(t.join().unwrap(), None);
+
+        // Finishing returns the exit status.
+        let closed2 = AtomicBool::new(false);
+        let job2 = Arc::new(Job::default());
+        let j3 = job2.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            j3.finish(Some(42), None);
+        });
+        assert_eq!(job2.wait_for_exit(&closed2, Duration::from_secs(5)), Some((Some(42), None)));
+    }
+
+    #[test]
+    fn job_recovers_from_poisoned_mutex() {
+        let job = Arc::new(Job::default());
+        let j2 = job.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = j2.output.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(job.output.is_poisoned());
+        job.push("recovered");
+        assert_eq!(job.output_for_agent(), "recovered");
+    }
+
+    #[test]
+    fn permission_parsing_extracts_kind_and_rich_command_keys() {
+        assert_eq!(permission_kind_of(&json!({"kind": "Execute"})), "execute");
+        assert_eq!(permission_kind_of(&json!({"kind": " read "})), "read");
+        assert_eq!(permission_kind_of(&json!({})), "");
+
+        assert_eq!(permission_command_of(&json!({"command": "rm -rf /tmp/x"})), "rm -rf /tmp/x");
+        assert_eq!(permission_command_of(&json!({"cmd": "rm -rf /tmp/x"})), "rm -rf /tmp/x");
+        assert_eq!(permission_command_of(&json!({"cmd": ["bash", "-lc", "rm -rf /tmp/x"]})), "rm -rf /tmp/x");
+        assert_eq!(permission_command_of(&json!({"argv": ["rm", "-rf", "/var/data"]})), "rm -rf /var/data");
+        assert_eq!(permission_command_of(&json!({"argv": ["sh", "-c", "dd if=/dev/zero of=/dev/sda"]})), "dd if=/dev/zero of=/dev/sda");
+        assert_eq!(permission_command_of(&json!({"command": "rm", "args": ["-rf", "/tmp/a b"]})), "rm -rf '/tmp/a b'");
+        assert_eq!(permission_command_of(&json!({"script": "rm -rf /opt/old"})), "rm -rf /opt/old");
+        assert_eq!(permission_command_of(&json!({"file_path": "/etc/nginx/nginx.conf"})), "/etc/nginx/nginx.conf");
+        assert_eq!(permission_command_of(&json!({"path": "/etc/hosts"})), "/etc/hosts");
+        // Command keys take priority over path keys.
+        assert_eq!(permission_command_of(&json!({"path": "/tmp", "cmd": "rm -rf /tmp/x"})), "rm -rf /tmp/x");
     }
 }

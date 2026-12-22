@@ -10,11 +10,13 @@
 //! tabs line up with the indent guides but a tab after other text is not aligned
 //! to the next stop. The status bar's column counts real tab stops.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Event, FontId, Id, Key, Layout, Modifiers, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, UiBuilder};
-use egui::text::{CCursor, CCursorRange, CharIndex, Galley, LayoutJob};
+use egui::text::{CCursor, CCursorRange, CharIndex, Galley, LayoutJob, TextFormat};
 use egui::text_edit::TextEditState;
 
 use crate::agent_files::{line_ops, Op};
@@ -27,8 +29,12 @@ pub const MAX_EDIT_BYTES: u64 = 5 * 1024 * 1024;
 const TAB_W: usize = 4;
 /// Editor font size.
 const FONT_SIZE: f32 = 13.0;
-/// A NUL byte in this many leading bytes means the file is binary.
-const SNIFF_BYTES: usize = 8 * 1024;
+/// Maximum entries kept in the undo/redo stacks.
+const MAX_UNDO: usize = 200;
+/// Maximum combined byte budget for undo and redo stacks (16 MiB).
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+/// Typing edits closer than this (in seconds) may coalesce into one undo step.
+const UNDO_COALESCE_SECS: f64 = 0.8;
 /// Unchanged lines shown around each change in the review diff.
 const CONTEXT: usize = 3;
 /// Find stops counting after this many matches.
@@ -119,10 +125,10 @@ struct Decoded {
     bom: bool,
 }
 
-/// Reads file bytes for editing: refuses binary and non-UTF-8 files (a lossy
-/// decode would corrupt them on save), strips a BOM and normalises CRLF.
+/// Reads file bytes for editing: refuses binary (any NUL byte) and non-UTF-8
+/// files (a lossy decode would corrupt them on save), strips a BOM and normalises CRLF.
 fn decode(bytes: &[u8]) -> Result<Decoded, String> {
-    if bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) {
+    if bytes.contains(&0) {
         return Err("This looks like a binary file, so it can't be opened in the editor.".into());
     }
     let (bom, body) = match bytes.strip_prefix(BOM) {
@@ -628,8 +634,1154 @@ fn elide_start(text: &str, max: usize) -> String {
 }
 
 // =====================================================================
+// Syntax highlighting (zero-dependency, O(N) linear-time tokenizer)
+// =====================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lang {
+    Plain,
+    Shell,
+    Json,
+    Yaml,
+    Toml,
+    Ini,
+    Rust,
+    Python,
+    Js,
+    Dockerfile,
+    Sql,
+    Markdown,
+    Markup,
+}
+
+impl Lang {
+    fn detect(path: &str, text: &str) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+        if name == "dockerfile" || name.starts_with("dockerfile.") || name.ends_with(".dockerfile") || name == "containerfile" {
+            return Self::Dockerfile;
+        }
+        if name == "cargo.lock" {
+            return Self::Toml;
+        }
+        if matches!(
+            name.as_str(),
+            ".bashrc" | ".bash_profile" | ".bash_logout" | ".profile" | ".zshrc" | ".zprofile" | ".zshenv" | "bashrc" | "zshrc" | "profile" | ".env"
+        ) || name.starts_with(".env.")
+        {
+            return Self::Shell;
+        }
+        if matches!(name.as_str(), "sshd_config" | "ssh_config" | "nginx.conf" | "hosts" | "fstab" | "crontab" | ".gitconfig" | "gitconfig") {
+            return Self::Ini;
+        }
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            match ext {
+                "sh" | "bash" | "zsh" | "ksh" | "fish" | "ash" | "dash" => return Self::Shell,
+                "json" | "jsonc" | "jsonl" | "geojson" => return Self::Json,
+                "yaml" | "yml" => return Self::Yaml,
+                "toml" => return Self::Toml,
+                "ini" | "cfg" | "conf" | "cnf" | "service" | "socket" | "timer" | "target" | "mount" | "path" | "slice" | "unit" | "properties" | "desktop" | "env" => return Self::Ini,
+                "rs" => return Self::Rust,
+                "py" | "pyi" | "pyw" => return Self::Python,
+                "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => return Self::Js,
+                "sql" => return Self::Sql,
+                "md" | "markdown" | "mdx" => return Self::Markdown,
+                "html" | "htm" | "xhtml" | "xml" | "svg" | "plist" | "csproj" | "xaml" | "xsd" => return Self::Markup,
+                _ => {}
+            }
+        }
+        if let Some(first) = text.lines().next().and_then(|l| l.strip_prefix("#!")) {
+            let f = first.to_ascii_lowercase();
+            if f.contains("python") {
+                return Self::Python;
+            }
+            if f.contains("node") || f.contains("deno") || f.contains("bun") {
+                return Self::Js;
+            }
+            if f.contains("sh") || f.contains("bash") || f.contains("zsh") || f.contains("fish") {
+                return Self::Shell;
+            }
+        }
+        Self::Plain
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain Text",
+            Self::Shell => "Shell",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Ini => "Config",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::Js => "JS / TS",
+            Self::Dockerfile => "Dockerfile",
+            Self::Sql => "SQL",
+            Self::Markdown => "Markdown",
+            Self::Markup => "HTML / XML",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tok {
+    Plain,
+    Keyword,
+    Type,
+    String,
+    Number,
+    Comment,
+    Key,
+    Punct,
+    Heading,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    plain: Color32,
+    keyword: Color32,
+    ty: Color32,
+    string: Color32,
+    number: Color32,
+    comment: Color32,
+    key: Color32,
+    punct: Color32,
+    heading: Color32,
+}
+
+impl Palette {
+    fn for_theme(dark: bool) -> Self {
+        if dark {
+            Self {
+                plain: style::TEXT_PRIMARY,
+                keyword: Color32::from_rgb(0xC6, 0x95, 0xFF),
+                ty: Color32::from_rgb(0x79, 0xC0, 0xFF),
+                string: Color32::from_rgb(0x98, 0xC9, 0x8F),
+                number: Color32::from_rgb(0xF0, 0xB2, 0x7A),
+                comment: Color32::from_rgb(0x76, 0x83, 0x90),
+                key: Color32::from_rgb(0x7D, 0xCF, 0xFF),
+                punct: style::TEXT_SECONDARY,
+                heading: Color32::from_rgb(0x58, 0xA6, 0xFF),
+            }
+        } else {
+            Self {
+                plain: Color32::from_rgb(0x1F, 0x23, 0x28),
+                keyword: Color32::from_rgb(0x82, 0x50, 0xDF),
+                ty: Color32::from_rgb(0x05, 0x50, 0xAE),
+                string: Color32::from_rgb(0x11, 0x63, 0x29),
+                number: Color32::from_rgb(0x95, 0x38, 0x00),
+                comment: Color32::from_rgb(0x6E, 0x77, 0x81),
+                key: Color32::from_rgb(0x0A, 0x66, 0xC2),
+                punct: Color32::from_rgb(0x57, 0x60, 0x6A),
+                heading: Color32::from_rgb(0x09, 0x69, 0xDA),
+            }
+        }
+    }
+
+    fn color(self, tok: Tok) -> Color32 {
+        match tok {
+            Tok::Plain => self.plain,
+            Tok::Keyword => self.keyword,
+            Tok::Type => self.ty,
+            Tok::String => self.string,
+            Tok::Number => self.number,
+            Tok::Comment => self.comment,
+            Tok::Key => self.key,
+            Tok::Punct => self.punct,
+            Tok::Heading => self.heading,
+        }
+    }
+}
+
+/// Builds a contiguous, coalesced `LayoutJob` covering every byte of `text` in order.
+struct SpanWriter<'a> {
+    text: &'a str,
+    job: LayoutJob,
+    font: FontId,
+    pal: Palette,
+    cur_tok: Option<Tok>,
+    cur_start: usize,
+    pos: usize,
+}
+
+impl<'a> SpanWriter<'a> {
+    fn new(text: &'a str, font: FontId, wrap_w: f32, dark: bool) -> Self {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap_w;
+        job.keep_trailing_whitespace = true;
+        job.text.reserve(text.len());
+        Self { text, job, font, pal: Palette::for_theme(dark), cur_tok: None, cur_start: 0, pos: 0 }
+    }
+
+    fn emit(&mut self, start: usize, end: usize, tok: Tok) {
+        if start < self.pos || start >= end {
+            return;
+        }
+        if start > self.pos {
+            self.push_slice(self.pos, start, Tok::Plain);
+        }
+        self.push_slice(start, end, tok);
+        self.pos = end;
+    }
+
+    fn push_slice(&mut self, start: usize, end: usize, tok: Tok) {
+        if start >= end {
+            return;
+        }
+        if self.cur_tok == Some(tok) {
+            return;
+        }
+        if let Some(prev) = self.cur_tok {
+            let slice = &self.text[self.cur_start..start];
+            if !slice.is_empty() {
+                self.job.append(slice, 0.0, TextFormat::simple(self.font.clone(), self.pal.color(prev)));
+            }
+        }
+        self.cur_tok = Some(tok);
+        self.cur_start = start;
+    }
+
+    fn finish(mut self) -> LayoutJob {
+        if self.pos < self.text.len() {
+            self.push_slice(self.pos, self.text.len(), Tok::Plain);
+        }
+        if let Some(prev) = self.cur_tok {
+            let slice = &self.text[self.cur_start..self.text.len()];
+            if !slice.is_empty() {
+                self.job.append(slice, 0.0, TextFormat::simple(self.font.clone(), self.pal.color(prev)));
+            }
+        }
+        self.job
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Scans a quoted string starting at `i` (where `bytes[i] == quote`), returning the end byte offset.
+fn scan_quoted(bytes: &[u8], i: usize, quote: u8, escape: bool, multiline: bool) -> usize {
+    let mut j = i + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if escape && b == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if b == quote {
+            return j + 1;
+        }
+        if !multiline && b == b'\n' {
+            return j;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn scan_number(bytes: &[u8], i: usize) -> usize {
+    let mut j = i;
+    if j < bytes.len() && bytes[j] == b'-' {
+        j += 1;
+    }
+    if j + 1 < bytes.len() && bytes[j] == b'0' && matches!(bytes[j + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+        j += 2;
+        while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_') {
+            j += 1;
+        }
+        return j;
+    }
+    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+        j += 1;
+    }
+    if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+            j += 1;
+        }
+    }
+    if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
+        let k = j + 1;
+        let k = if k < bytes.len() && matches!(bytes[k], b'+' | b'-') { k + 1 } else { k };
+        if k < bytes.len() && bytes[k].is_ascii_digit() {
+            j = k;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                j += 1;
+            }
+        }
+    }
+    j
+}
+
+fn line_end_byte(bytes: &[u8], i: usize) -> usize {
+    bytes[i..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |off| i + off)
+}
+
+fn scan_block_comment(bytes: &[u8], i: usize) -> usize {
+    let mut j = i + 2;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+            return j + 2;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn highlight_json(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => {
+                let end = line_end_byte(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                let end = scan_block_comment(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'"' => {
+                let end = scan_quoted(b, i, b'"', true, false);
+                let mut k = end;
+                while k < b.len() && matches!(b[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                let tok = if k < b.len() && b[k] == b':' { Tok::Key } else { Tok::String };
+                w.emit(i, end, tok);
+                i = end;
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
+                w.emit(i, i + 1, Tok::Punct);
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let end = scan_number(b, i);
+                w.emit(i, end, Tok::Number);
+                i = end;
+            }
+            b'-' if i + 1 < b.len() && b[i + 1].is_ascii_digit() => {
+                let end = scan_number(b, i);
+                w.emit(i, end, Tok::Number);
+                i = end;
+            }
+            c if c.is_ascii_alphabetic() => {
+                let mut end = i + 1;
+                while end < b.len() && b[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                if matches!(&text[i..end], "true" | "false" | "null") {
+                    w.emit(i, end, Tok::Keyword);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn highlight_value_inline(text: &str, mut i: usize, end: usize, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    while i < end {
+        match b[i] {
+            b'#' => {
+                w.emit(i, end, Tok::Comment);
+                return;
+            }
+            b'"' | b'\'' => {
+                let q = b[i];
+                let s_end = scan_quoted(&b[..end], i, q, q == b'"', false);
+                w.emit(i, s_end, Tok::String);
+                i = s_end;
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b'=' | b';' => {
+                w.emit(i, i + 1, Tok::Punct);
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let prev_ok = i == 0 || !is_ident_cont(b[i - 1]);
+                let n_end = scan_number(&b[..end], i);
+                if prev_ok && (n_end == end || !is_ident_cont(b[n_end])) {
+                    w.emit(i, n_end, Tok::Number);
+                }
+                i = n_end;
+            }
+            c if is_ident_start(c) => {
+                let mut w_end = i + 1;
+                while w_end < end && (is_ident_cont(b[w_end]) || b[w_end] == b'-') {
+                    w_end += 1;
+                }
+                let word = &text[i..w_end];
+                if matches!(word, "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "True" | "False" | "None") {
+                    w.emit(i, w_end, Tok::Keyword);
+                }
+                i = w_end;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn highlight_yaml(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut line_start = 0;
+    while line_start < b.len() {
+        let le = line_end_byte(b, line_start);
+        let mut i = line_start;
+        while i < le && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < le {
+            if b[i] == b'#' {
+                w.emit(i, le, Tok::Comment);
+            } else if &text[i..le] == "---" || &text[i..le] == "..." {
+                w.emit(i, le, Tok::Punct);
+            } else {
+                if b[i] == b'-' && (i + 1 == le || b[i + 1] == b' ') {
+                    w.emit(i, i + 1, Tok::Punct);
+                    i += 1;
+                    while i < le && b[i] == b' ' {
+                        i += 1;
+                    }
+                }
+                // Find unquoted `key:` on this line.
+                let mut colon = None;
+                let mut j = i;
+                let mut in_q = 0u8;
+                while j < le {
+                    let c = b[j];
+                    if in_q != 0 {
+                        if c == b'\\' && in_q == b'"' && j + 1 < le {
+                            j += 2;
+                            continue;
+                        }
+                        if c == in_q {
+                            in_q = 0;
+                        }
+                    } else if c == b'"' || c == b'\'' {
+                        in_q = c;
+                    } else if c == b'#' {
+                        break;
+                    } else if c == b':' && (j + 1 == le || matches!(b[j + 1], b' ' | b'\t')) {
+                        colon = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(cpos) = colon {
+                    w.emit(i, cpos, Tok::Key);
+                    w.emit(cpos, cpos + 1, Tok::Punct);
+                    highlight_value_inline(text, cpos + 1, le, w);
+                } else {
+                    highlight_value_inline(text, i, le, w);
+                }
+            }
+        }
+        line_start = (le + 1).min(b.len());
+    }
+}
+
+fn highlight_toml(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut line_start = 0;
+    while line_start < b.len() {
+        let le = line_end_byte(b, line_start);
+        let mut i = line_start;
+        while i < le && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < le {
+            if b[i] == b'#' {
+                w.emit(i, le, Tok::Comment);
+            } else if b[i] == b'[' {
+                let end = b[i..le].iter().rposition(|&c| c == b']').map_or(le, |off| i + off + 1);
+                w.emit(i, end, Tok::Type);
+                if end < le {
+                    highlight_value_inline(text, end, le, w);
+                }
+            } else if let Some(eq) = b[i..le].iter().position(|&c| c == b'=') {
+                let eq = i + eq;
+                w.emit(i, eq, Tok::Key);
+                w.emit(eq, eq + 1, Tok::Punct);
+                highlight_value_inline(text, eq + 1, le, w);
+            } else {
+                highlight_value_inline(text, i, le, w);
+            }
+        }
+        line_start = (le + 1).min(b.len());
+    }
+}
+
+fn highlight_ini(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut line_start = 0;
+    while line_start < b.len() {
+        let le = line_end_byte(b, line_start);
+        let mut i = line_start;
+        while i < le && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < le {
+            if b[i] == b'#' || b[i] == b';' {
+                w.emit(i, le, Tok::Comment);
+            } else if b[i] == b'[' {
+                let end = b[i..le].iter().rposition(|&c| c == b']').map_or(le, |off| i + off + 1);
+                w.emit(i, end, Tok::Type);
+            } else if let Some(eq) = b[i..le].iter().position(|&c| c == b'=') {
+                let eq = i + eq;
+                w.emit(i, eq, Tok::Key);
+                w.emit(eq, eq + 1, Tok::Punct);
+                highlight_value_inline(text, eq + 1, le, w);
+            } else if is_ident_start(b[i]) {
+                // Nginx / sshd_config directive style: `directive args;`
+                let mut end = i + 1;
+                while end < le && (is_ident_cont(b[end]) || b[end] == b'-' || b[end] == b'.') {
+                    end += 1;
+                }
+                let word = &text[i..end];
+                let tok = if matches!(word, "server" | "location" | "http" | "events" | "upstream" | "Host" | "Match" | "if") {
+                    Tok::Keyword
+                } else {
+                    Tok::Key
+                };
+                w.emit(i, end, tok);
+                highlight_value_inline(text, end, le, w);
+            } else {
+                highlight_value_inline(text, i, le, w);
+            }
+        }
+        line_start = (le + 1).min(b.len());
+    }
+}
+
+fn highlight_shell(text: &str, w: &mut SpanWriter<'_>) {
+    const KW: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "function", "return", "local", "export", "unset", "readonly", "shift", "exit", "break", "continue", "set", "source", "sudo", "true", "false", "eval", "exec", "trap",
+    ];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|') => {
+                let end = line_end_byte(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'\'' => {
+                let end = scan_quoted(b, i, b'\'', false, true);
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'"' => {
+                let end = scan_quoted(b, i, b'"', true, true);
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'$' => {
+                let mut end = i + 1;
+                if end < b.len() && b[end] == b'{' {
+                    end += 1;
+                    while end < b.len() && b[end] != b'}' && b[end] != b'\n' {
+                        end += 1;
+                    }
+                    if end < b.len() && b[end] == b'}' {
+                        end += 1;
+                    }
+                } else if end < b.len() && matches!(b[end], b'?' | b'!' | b'$' | b'#' | b'@' | b'*' | b'-' | b'0'..=b'9') {
+                    end += 1;
+                } else {
+                    while end < b.len() && is_ident_cont(b[end]) {
+                        end += 1;
+                    }
+                }
+                w.emit(i, end, Tok::Key);
+                i = end;
+            }
+            b'-' if i > 0 && matches!(b[i - 1], b' ' | b'\t') && i + 1 < b.len() && (b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'-') => {
+                let mut end = i + 1;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'-' || b[end] == b'_') {
+                    end += 1;
+                }
+                w.emit(i, end, Tok::Type);
+                i = end;
+            }
+            b'|' | b'&' | b';' | b'>' | b'<' | b'=' => {
+                w.emit(i, i + 1, Tok::Punct);
+                i += 1;
+            }
+            c if is_ident_start(c) => {
+                let mut end = i + 1;
+                while end < b.len() && is_ident_cont(b[end]) {
+                    end += 1;
+                }
+                let word = &text[i..end];
+                if end < b.len() && b[end] == b'=' {
+                    w.emit(i, end, Tok::Key);
+                } else if KW.contains(&word) {
+                    w.emit(i, end, Tok::Keyword);
+                }
+                i = end;
+            }
+            b'0'..=b'9' if i == 0 || !is_ident_cont(b[i - 1]) => {
+                let end = scan_number(b, i);
+                if end == b.len() || !is_ident_cont(b[end]) {
+                    w.emit(i, end, Tok::Number);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn highlight_dockerfile(text: &str, w: &mut SpanWriter<'_>) {
+    const INSTR: &[&str] = &[
+        "FROM", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT", "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL",
+    ];
+    let b = text.as_bytes();
+    let mut line_start = 0;
+    while line_start < b.len() {
+        let le = line_end_byte(b, line_start);
+        let mut i = line_start;
+        while i < le && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < le {
+            if b[i] == b'#' {
+                w.emit(i, le, Tok::Comment);
+            } else {
+                let mut end = i;
+                while end < le && b[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                if end > i && INSTR.iter().any(|k| k.eq_ignore_ascii_case(&text[i..end])) {
+                    w.emit(i, end, Tok::Keyword);
+                    i = end;
+                }
+                while i < le {
+                    match b[i] {
+                        b'"' | b'\'' => {
+                            let q = b[i];
+                            let s_end = scan_quoted(&b[..le], i, q, true, false);
+                            w.emit(i, s_end, Tok::String);
+                            i = s_end;
+                        }
+                        b'$' => {
+                            let mut v_end = i + 1;
+                            if v_end < le && b[v_end] == b'{' {
+                                v_end += 1;
+                                while v_end < le && b[v_end] != b'}' {
+                                    v_end += 1;
+                                }
+                                if v_end < le {
+                                    v_end += 1;
+                                }
+                            } else {
+                                while v_end < le && is_ident_cont(b[v_end]) {
+                                    v_end += 1;
+                                }
+                            }
+                            w.emit(i, v_end, Tok::Key);
+                            i = v_end;
+                        }
+                        b'-' if i + 1 < le && b[i + 1] == b'-' => {
+                            let mut f_end = i + 2;
+                            while f_end < le && (b[f_end].is_ascii_alphanumeric() || b[f_end] == b'-') {
+                                f_end += 1;
+                            }
+                            w.emit(i, f_end, Tok::Type);
+                            i = f_end;
+                        }
+                        b'A' | b'a' if i + 2 <= le && b[i..i + 2].eq_ignore_ascii_case(b"as") && (i == 0 || b[i - 1] == b' ') && (i + 2 == le || b[i + 2] == b' ') => {
+                            w.emit(i, i + 2, Tok::Keyword);
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+        }
+        line_start = (le + 1).min(b.len());
+    }
+}
+
+fn highlight_code(text: &str, lang: Lang, w: &mut SpanWriter<'_>) {
+    const RUST_KW: &[&str] = &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+    ];
+    const RUST_TY: &[&str] = &[
+        "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "String", "Vec", "Option", "Result", "Box", "Arc", "Rc", "HashMap", "HashSet", "Path", "PathBuf", "Some", "None", "Ok", "Err",
+    ];
+    const PY_KW: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match", "case", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    ];
+    const PY_TY: &[&str] = &["int", "float", "str", "bool", "bytes", "list", "dict", "set", "tuple", "object", "type", "self", "cls", "Exception", "ValueError", "KeyError", "TypeError", "RuntimeError"];
+    const JS_KW: &[&str] = &[
+        "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from", "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "of", "private", "protected", "public", "readonly", "return", "set", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof", "undefined", "var", "void", "while", "with", "yield",
+    ];
+    const JS_TY: &[&str] = &["any", "boolean", "never", "number", "object", "string", "symbol", "unknown", "Array", "Promise", "Map", "Set", "Record", "Date", "Error", "RegExp", "JSON", "Math", "console"];
+
+    let (kws, tys) = match lang {
+        Lang::Rust => (RUST_KW, RUST_TY),
+        Lang::Python => (PY_KW, PY_TY),
+        _ => (JS_KW, JS_TY),
+    };
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' if lang == Lang::Python => {
+                let end = line_end_byte(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'#' if lang == Lang::Rust && i + 1 < b.len() && (b[i + 1] == b'[' || (b[i + 1] == b'!' && i + 2 < b.len() && b[i + 2] == b'[')) => {
+                let mut end = if b[i + 1] == b'!' { i + 3 } else { i + 2 };
+                let mut depth = 1usize;
+                while end < b.len() && depth > 0 && b[end] != b'\n' {
+                    if b[end] == b'[' {
+                        depth += 1;
+                    } else if b[end] == b']' {
+                        depth -= 1;
+                    }
+                    end += 1;
+                }
+                w.emit(i, end, Tok::Type);
+                i = end;
+            }
+            b'@' if lang == Lang::Python || lang == Lang::Js => {
+                let mut end = i + 1;
+                while end < b.len() && (is_ident_cont(b[end]) || b[end] == b'.') {
+                    end += 1;
+                }
+                w.emit(i, end, Tok::Type);
+                i = end;
+            }
+            b'/' if lang != Lang::Python && i + 1 < b.len() && b[i + 1] == b'/' => {
+                let end = line_end_byte(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'/' if lang != Lang::Python && i + 1 < b.len() && b[i + 1] == b'*' => {
+                let end = scan_block_comment(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'"' | b'\'' if lang == Lang::Python && i + 2 < b.len() && b[i + 1] == b[i] && b[i + 2] == b[i] => {
+                let q = b[i];
+                let mut end = i + 3;
+                let mut closed = false;
+                while end + 2 < b.len() {
+                    if b[end] == b'\\' {
+                        end += 2;
+                        continue;
+                    }
+                    if b[end] == q && b[end + 1] == q && b[end + 2] == q {
+                        end += 3;
+                        closed = true;
+                        break;
+                    }
+                    end += 1;
+                }
+                if !closed {
+                    end = b.len();
+                }
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'"' => {
+                let end = scan_quoted(b, i, b'"', true, lang == Lang::Rust);
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'`' if lang == Lang::Js => {
+                let end = scan_quoted(b, i, b'`', true, true);
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'\'' if lang == Lang::Rust => {
+                // Distinguish char literal ('a', '\n', '\x7f') from lifetime ('a, 'static).
+                let is_char = (i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 2] == b'\'')
+                    || (i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'');
+                if is_char {
+                    let end = scan_quoted(b, i, b'\'', true, false);
+                    w.emit(i, end, Tok::String);
+                    i = end;
+                } else if i + 1 < b.len() && is_ident_start(b[i + 1]) {
+                    let mut end = i + 2;
+                    while end < b.len() && is_ident_cont(b[end]) {
+                        end += 1;
+                    }
+                    w.emit(i, end, Tok::Type);
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                let end = scan_quoted(b, i, b'\'', true, false);
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'0'..=b'9' if i == 0 || !is_ident_cont(b[i - 1]) => {
+                let mut end = scan_number(b, i);
+                if lang == Lang::Rust {
+                    while end < b.len() && is_ident_cont(b[end]) {
+                        end += 1;
+                    }
+                }
+                w.emit(i, end, Tok::Number);
+                i = end;
+            }
+            c if is_ident_start(c) => {
+                let mut end = i + 1;
+                while end < b.len() && is_ident_cont(b[end]) {
+                    end += 1;
+                }
+                let word = &text[i..end];
+                if lang == Lang::Rust && end < b.len() && b[end] == b'!' {
+                    w.emit(i, end + 1, Tok::Heading);
+                    i = end + 1;
+                    continue;
+                }
+                if kws.contains(&word) {
+                    w.emit(i, end, Tok::Keyword);
+                } else if tys.contains(&word) || (word.len() > 1 && word.as_bytes()[0].is_ascii_uppercase() && word.bytes().any(|c| c.is_ascii_lowercase())) {
+                    w.emit(i, end, Tok::Type);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn highlight_sql(text: &str, w: &mut SpanWriter<'_>) {
+    const KW: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "FULL", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "ALTER", "DROP", "TABLE", "INDEX", "VIEW", "DATABASE", "SCHEMA", "IF", "EXISTS", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "GROUP", "ORDER", "BY", "ASC", "DESC", "LIMIT", "OFFSET", "HAVING", "DISTINCT", "UNION", "ALL", "CASE", "WHEN", "THEN", "ELSE", "END", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "COUNT", "SUM", "AVG", "MIN", "MAX", "LIKE", "ILIKE", "BETWEEN", "RETURNING", "WITH", "DEFAULT", "UNIQUE", "CHECK", "CONSTRAINT", "GRANT", "REVOKE", "EXPLAIN", "ANALYZE",
+    ];
+    const TY: &[&str] = &[
+        "INT", "INTEGER", "BIGINT", "SMALLINT", "TEXT", "VARCHAR", "CHAR", "BOOLEAN", "BOOL", "FLOAT", "DOUBLE", "NUMERIC", "DECIMAL", "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "JSON", "JSONB", "UUID", "BYTEA", "BLOB", "SERIAL", "BIGSERIAL",
+    ];
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
+                let end = line_end_byte(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                let end = scan_block_comment(b, i);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+            }
+            b'\'' => {
+                let mut end = i + 1;
+                while end < b.len() {
+                    if b[end] == b'\'' {
+                        if end + 1 < b.len() && b[end + 1] == b'\'' {
+                            end += 2;
+                            continue;
+                        }
+                        end += 1;
+                        break;
+                    }
+                    end += 1;
+                }
+                w.emit(i, end, Tok::String);
+                i = end;
+            }
+            b'"' => {
+                let end = scan_quoted(b, i, b'"', true, false);
+                w.emit(i, end, Tok::Key);
+                i = end;
+            }
+            b'0'..=b'9' if i == 0 || !is_ident_cont(b[i - 1]) => {
+                let end = scan_number(b, i);
+                w.emit(i, end, Tok::Number);
+                i = end;
+            }
+            c if is_ident_start(c) => {
+                let mut end = i + 1;
+                while end < b.len() && is_ident_cont(b[end]) {
+                    end += 1;
+                }
+                let word = &text[i..end];
+                if KW.iter().any(|k| k.eq_ignore_ascii_case(word)) {
+                    w.emit(i, end, Tok::Keyword);
+                } else if TY.iter().any(|t| t.eq_ignore_ascii_case(word)) {
+                    w.emit(i, end, Tok::Type);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn highlight_markdown(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut in_fence = false;
+    let mut line_start = 0;
+    while line_start < b.len() {
+        let le = line_end_byte(b, line_start);
+        let mut i = line_start;
+        while i < le && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i + 2 < le && &b[i..i + 3] == b"```" {
+            in_fence = !in_fence;
+            w.emit(i, le, Tok::Punct);
+        } else if in_fence {
+            w.emit(line_start, le, Tok::String);
+        } else if i < le && b[i] == b'#' {
+            w.emit(i, le, Tok::Heading);
+        } else if i < le && b[i] == b'>' {
+            w.emit(i, le, Tok::Comment);
+        } else {
+            if i + 1 < le && matches!(b[i], b'-' | b'*' | b'+') && b[i + 1] == b' ' {
+                w.emit(i, i + 1, Tok::Keyword);
+                i += 1;
+            }
+            while i < le {
+                match b[i] {
+                    b'`' => {
+                        let mut end = i + 1;
+                        while end < le && b[end] != b'`' {
+                            end += 1;
+                        }
+                        if end < le {
+                            end += 1;
+                            w.emit(i, end, Tok::String);
+                            i = end;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    b'*' if i + 1 < le && b[i + 1] == b'*' => {
+                        if let Some(rel) = text[i + 2..le].find("**") {
+                            let end = i + 2 + rel + 2;
+                            w.emit(i, end, Tok::Type);
+                            i = end;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'[' => {
+                        if let Some(close) = b[i + 1..le].iter().position(|&c| c == b']') {
+                            let close = i + 1 + close;
+                            w.emit(i, close + 1, Tok::Key);
+                            i = close + 1;
+                            if i < le && b[i] == b'(' {
+                                if let Some(pe) = b[i + 1..le].iter().position(|&c| c == b')') {
+                                    let pe = i + 1 + pe + 1;
+                                    w.emit(i, pe, Tok::Comment);
+                                    i = pe;
+                                }
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+        line_start = (le + 1).min(b.len());
+    }
+}
+
+fn highlight_markup(text: &str, w: &mut SpanWriter<'_>) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'<' {
+            if i + 3 < b.len() && &b[i..i + 4] == b"<!--" {
+                let end = text[i + 4..].find("-->").map_or(b.len(), |off| i + 4 + off + 3);
+                w.emit(i, end, Tok::Comment);
+                i = end;
+                continue;
+            }
+            if i + 1 < b.len() && matches!(b[i + 1], b'!' | b'?') {
+                let end = b[i + 2..].iter().position(|&c| c == b'>').map_or(b.len(), |off| i + 2 + off + 1);
+                w.emit(i, end, Tok::Keyword);
+                i = end;
+                continue;
+            }
+            let close_slash = i + 1 < b.len() && b[i + 1] == b'/';
+            let p_end = i + if close_slash { 2 } else { 1 };
+            w.emit(i, p_end, Tok::Punct);
+            i = p_end;
+            let name_start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_' | b':')) {
+                i += 1;
+            }
+            if i > name_start {
+                w.emit(name_start, i, Tok::Type);
+            }
+            while i < b.len() && b[i] != b'>' {
+                match b[i] {
+                    b'"' | b'\'' => {
+                        let q = b[i];
+                        let end = scan_quoted(b, i, q, false, true);
+                        w.emit(i, end, Tok::String);
+                        i = end;
+                    }
+                    b'=' | b'/' => {
+                        w.emit(i, i + 1, Tok::Punct);
+                        i += 1;
+                    }
+                    c if is_ident_start(c) => {
+                        let mut end = i + 1;
+                        while end < b.len() && (is_ident_cont(b[end]) || matches!(b[end], b'-' | b':')) {
+                            end += 1;
+                        }
+                        w.emit(i, end, Tok::Key);
+                        i = end;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if i < b.len() && b[i] == b'>' {
+                w.emit(i, i + 1, Tok::Punct);
+                i += 1;
+            }
+        } else if b[i] == b'&' {
+            let mut end = i + 1;
+            while end < b.len() && end - i <= 12 && (b[end].is_ascii_alphanumeric() || b[end] == b'#') {
+                end += 1;
+            }
+            if end < b.len() && b[end] == b';' && end > i + 1 {
+                w.emit(i, end + 1, Tok::Number);
+                i = end + 1;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn highlight_job(text: &str, lang: Lang, font: FontId, wrap_w: f32, dark: bool) -> LayoutJob {
+    if lang == Lang::Plain || text.is_empty() {
+        let mut job = LayoutJob::simple(text.to_owned(), font, Palette::for_theme(dark).plain, wrap_w);
+        job.keep_trailing_whitespace = true;
+        return job;
+    }
+    let mut w = SpanWriter::new(text, font, wrap_w, dark);
+    match lang {
+        Lang::Plain => unreachable!(),
+        Lang::Json => highlight_json(text, &mut w),
+        Lang::Yaml => highlight_yaml(text, &mut w),
+        Lang::Toml => highlight_toml(text, &mut w),
+        Lang::Ini => highlight_ini(text, &mut w),
+        Lang::Shell => highlight_shell(text, &mut w),
+        Lang::Dockerfile => highlight_dockerfile(text, &mut w),
+        Lang::Rust | Lang::Python | Lang::Js => highlight_code(text, lang, &mut w),
+        Lang::Sql => highlight_sql(text, &mut w),
+        Lang::Markdown => highlight_markdown(text, &mut w),
+        Lang::Markup => highlight_markup(text, &mut w),
+    }
+    w.finish()
+}
+
+// =====================================================================
 // The editor
 // =====================================================================
+
+/// Computes the minimal UTF-8-safe changed byte range `(start, old_end, new_end)`
+/// such that `old[..start] == new[..start]` and `old[old_end..] == new[new_end..]`.
+/// Returns `None` when `old == new`.
+fn diff_range(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let min_len = ob.len().min(nb.len());
+
+    // Fast chunked common-prefix scan so large files aren't scanned byte by byte.
+    let mut prefix = 0;
+    const CHUNK: usize = 64;
+    while prefix + CHUNK <= min_len && ob[prefix..prefix + CHUNK] == nb[prefix..prefix + CHUNK] {
+        prefix += CHUNK;
+    }
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    if prefix == ob.len() && prefix == nb.len() {
+        return None;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let max_suffix = (ob.len() - prefix).min(nb.len() - prefix);
+    let mut suffix = 0;
+    while suffix + CHUNK <= max_suffix
+        && ob[ob.len() - suffix - CHUNK..ob.len() - suffix]
+            == nb[nb.len() - suffix - CHUNK..nb.len() - suffix]
+    {
+        suffix += CHUNK;
+    }
+    while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let mut old_end = ob.len() - suffix;
+    let mut new_end = nb.len() - suffix;
+    while old_end < ob.len() && (!old.is_char_boundary(old_end) || !new.is_char_boundary(new_end)) {
+        old_end += 1;
+        new_end += 1;
+    }
+    Some((prefix, old_end, new_end))
+}
+
+/// One compact undo/redo edit diff (stores only the replaced and inserted slices).
+#[derive(Debug, PartialEq, Eq)]
+struct UndoEntry {
+    /// Byte offset where the edit starts (UTF-8 char boundary).
+    start: usize,
+    /// Text removed by the edit (restored on undo).
+    removed: String,
+    /// Text inserted by the edit (re-applied on redo).
+    inserted: String,
+    before_cursor: (usize, usize),
+    after_cursor: (usize, usize),
+    before_eol: Eol,
+    after_eol: Eol,
+}
+
+impl UndoEntry {
+    fn mem_bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len() + std::mem::size_of::<Self>()
+    }
+}
+
+/// Cache key for the highlighted `LayoutJob` and laid-out `Galley`.
+#[derive(Clone, PartialEq, Eq)]
+struct LayoutKey {
+    ver: u64,
+    lang: Lang,
+    wrap_w_bits: u32,
+    font_size_bits: u32,
+    ppp_bits: u32,
+    dark: bool,
+    bg_rgba: [u8; 4],
+    find_key: (bool, usize, Option<usize>),
+}
+
+struct CachedLayout {
+    key: LayoutKey,
+    job: LayoutJob,
+    galley: Arc<Galley>,
+}
 
 /// A find match, in bytes (for replacing) and chars (for the cursor and highlights).
 struct Match {
@@ -691,8 +1843,20 @@ pub struct Editor {
     pub path: String,
     pub remote: bool,
     uid: u64,
+    /// Detected language for syntax highlighting.
+    lang: Lang,
     /// The text being edited (`\n` endings, no final newline).
     text: String,
+    /// The text at the end of the previous frame/edit (used to capture TextEdit typing for undo).
+    prev_text: String,
+    prev_cursor: (usize, usize),
+    /// Unified compact-diff undo and redo stacks covering typing, smart keys, replace, revert and reload.
+    undo: VecDeque<UndoEntry>,
+    redo: VecDeque<UndoEntry>,
+    undo_bytes: usize,
+    redo_bytes: usize,
+    /// Timestamp and kind of the last typing edit (for coalescing typing bursts).
+    last_typing: Option<(f64, bool)>,
     /// The last loaded or saved text.
     base: String,
     eol: Eol,
@@ -715,6 +1879,7 @@ pub struct Editor {
     wrap: bool,
     review: bool,
     review_cache: Option<Review>,
+    layout_cache: Option<CachedLayout>,
     find: Find,
     /// The go-to-line field, when open.
     goto: Option<String>,
@@ -731,14 +1896,23 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// Err("…looks like a binary file…") when a NUL byte is in the first 8 KB; Err for invalid UTF-8 (never lossy: saving would corrupt the file).
+    /// Err("…looks like a binary file…") when a NUL byte is anywhere in `bytes`; Err for invalid UTF-8 (never lossy: saving would corrupt the file).
     pub fn new(path: String, remote: bool, bytes: &[u8]) -> Result<Editor, String> {
         let d = decode(bytes)?;
+        let lang = Lang::detect(&path, &d.text);
         let mut ed = Editor {
             path,
             remote,
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            lang,
             indent: detect_indent(&d.text),
+            prev_text: d.text.clone(),
+            prev_cursor: (0, 0),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            undo_bytes: 0,
+            redo_bytes: 0,
+            last_typing: None,
             base: d.text.clone(),
             text: d.text,
             eol: d.eol,
@@ -756,6 +1930,7 @@ impl Editor {
             wrap: false,
             review: false,
             review_cache: None,
+            layout_cache: None,
             find: Find::default(),
             goto: None,
             sel: None,
@@ -806,30 +1981,253 @@ impl Editor {
         self.error = Some(err);
     }
 
+    /// Cancels an in-flight save without setting an error (e.g. when pausing to warn
+    /// that the file changed externally on disk).
+    pub fn cancel_saving(&mut self) {
+        self.saving = None;
+    }
+
     /// Replace the content from disk (after Reload) — becomes the baseline; Err like `new`.
+    /// If the editor had unsaved changes, they are preserved on the undo stack so Ctrl+Z can recover them.
     pub fn reload(&mut self, bytes: &[u8]) -> Result<(), String> {
         let d = decode(bytes)?;
+        let was_dirty = self.dirty;
+        let before_cursor = self.cursor;
+        let before_eol = self.eol;
+        let pending_undo = if was_dirty {
+            match diff_range(&self.text, &d.text) {
+                Some((s, oe, ne)) => Some((s, self.text[s..oe].to_string(), d.text[s..ne].to_string())),
+                None if before_eol != d.eol => Some((0, String::new(), String::new())),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.lang = Lang::detect(&self.path, &d.text);
         self.indent = detect_indent(&d.text);
         self.base = d.text.clone();
         self.text = d.text;
+        self.prev_text = self.text.clone();
         (self.eol, self.base_eol) = (d.eol, d.eol);
         self.final_newline = d.final_newline;
         self.bom = d.bom;
         self.saving = None;
         self.error = None;
+        self.layout_cache = None;
         self.ver += 1;
         self.base_ver += 1;
         self.refresh();
+        let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+        self.cursor = after_cursor;
+        self.prev_cursor = after_cursor;
+        if let Some((start, removed, inserted)) = pending_undo {
+            self.push_undo_entry(UndoEntry {
+                start,
+                removed,
+                inserted,
+                before_cursor,
+                after_cursor,
+                before_eol,
+                after_eol: self.eol,
+            });
+        } else {
+            self.undo.clear();
+            self.redo.clear();
+            self.undo_bytes = 0;
+            self.redo_bytes = 0;
+            self.last_typing = None;
+        }
         self.sel = Some(self.cursor);
         Ok(())
     }
 
     /// Replaces the edited text (not the baseline), as if typed; for `--demo` screenshots.
     pub fn set_text(&mut self, text: &str) {
-        self.text = text.replace("\r\n", "\n");
+        let new_text = text.replace("\r\n", "\n");
+        let before_cursor = self.cursor;
+        if let Some((s, oe, ne)) = diff_range(&self.text, &new_text) {
+            let removed = self.text[s..oe].to_string();
+            let inserted = new_text[s..ne].to_string();
+            self.text = new_text;
+            self.ver += 1;
+            self.refresh();
+            let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+            self.cursor = after_cursor;
+            self.push_undo_entry(UndoEntry {
+                start: s,
+                removed,
+                inserted,
+                before_cursor,
+                after_cursor,
+                before_eol: self.eol,
+                after_eol: self.eol,
+            });
+            self.sync_shadow();
+            self.sel = Some(self.cursor);
+        }
+    }
+
+    fn trim_undo_budget(&mut self) {
+        while self.undo.len() > MAX_UNDO {
+            if let Some(old) = self.undo.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
+            }
+        }
+        while self.redo.len() > MAX_UNDO {
+            if let Some(old) = self.redo.pop_front() {
+                self.redo_bytes = self.redo_bytes.saturating_sub(old.mem_bytes());
+            }
+        }
+        while self.undo_bytes + self.redo_bytes > MAX_UNDO_BYTES {
+            if self.undo.len() > 1 && self.undo_bytes >= self.redo_bytes {
+                if let Some(old) = self.undo.pop_front() {
+                    self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else if self.redo.len() > 1 {
+                if let Some(old) = self.redo.pop_front() {
+                    self.redo_bytes = self.redo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else if self.undo.len() > 1 {
+                if let Some(old) = self.undo.pop_front() {
+                    self.undo_bytes = self.undo_bytes.saturating_sub(old.mem_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_undo_only(&mut self, entry: UndoEntry) {
+        self.undo_bytes += entry.mem_bytes();
+        self.undo.push_back(entry);
+        self.trim_undo_budget();
+    }
+
+    fn push_redo_entry(&mut self, entry: UndoEntry) {
+        self.redo_bytes += entry.mem_bytes();
+        self.redo.push_back(entry);
+        self.trim_undo_budget();
+    }
+
+    /// Pushes a discrete edit diff onto the undo stack and clears redo.
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
+        self.redo.clear();
+        self.redo_bytes = 0;
+        self.last_typing = None;
+        self.push_undo_only(entry);
+    }
+
+    /// Records a typing change made directly by egui's `TextEdit`, coalescing rapid
+    /// contiguous same-direction single-character edits into one undo step.
+    fn record_typing_edit(&mut self, now: f64) {
+        let Some((start, old_end, new_end)) = diff_range(&self.prev_text, &self.text) else {
+            return;
+        };
+        let removed = self.prev_text[start..old_end].to_string();
+        let inserted = self.text[start..new_end].to_string();
+        self.prev_text.replace_range(start..old_end, &inserted);
+
+        let has_nl = removed.contains('\n') || inserted.contains('\n');
+        let single_insert = removed.is_empty() && inserted.chars().count() == 1;
+        let single_delete = inserted.is_empty() && removed.chars().count() == 1;
+        let is_single_char = single_insert || single_delete;
+        let is_insert = single_insert;
+        let can_coalesce = is_single_char
+            && !has_nl
+            && self.last_typing.is_some_and(|(t, was_ins)| was_ins == is_insert && now - t <= UNDO_COALESCE_SECS);
+
+        let mut coalesced = false;
+        if can_coalesce {
+            if let Some(last) = self.undo.back_mut() {
+                if last.after_eol == self.eol {
+                    if single_insert && last.removed.is_empty() && start == last.start + last.inserted.len() {
+                        last.inserted.push_str(&inserted);
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += inserted.len();
+                        coalesced = true;
+                    } else if single_delete && last.inserted.is_empty() && start + removed.len() == last.start {
+                        // Contiguous Backspace.
+                        last.removed.insert_str(0, &removed);
+                        last.start = start;
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += removed.len();
+                        coalesced = true;
+                    } else if single_delete && last.inserted.is_empty() && start == last.start {
+                        // Contiguous forward Delete.
+                        last.removed.push_str(&removed);
+                        last.after_cursor = self.cursor;
+                        self.undo_bytes += removed.len();
+                        coalesced = true;
+                    }
+                }
+            }
+        }
+
+        if coalesced {
+            self.redo.clear();
+            self.redo_bytes = 0;
+            self.trim_undo_budget();
+        } else {
+            let entry = UndoEntry {
+                start,
+                removed,
+                inserted,
+                before_cursor: self.prev_cursor,
+                after_cursor: self.cursor,
+                before_eol: self.eol,
+                after_eol: self.eol,
+            };
+            self.push_undo_entry(entry);
+        }
+
+        self.last_typing = if is_single_char && !has_nl { Some((now, is_insert)) } else { None };
+        self.prev_cursor = self.cursor;
+    }
+
+    fn sync_shadow(&mut self) {
+        self.prev_text.clear();
+        self.prev_text.push_str(&self.text);
+        self.prev_cursor = self.cursor;
+    }
+
+    /// Undoes the last edit across typing, smart keys, replace, revert and reload.
+    pub fn undo(&mut self) -> bool {
+        let Some(entry) = self.undo.pop_back() else {
+            return false;
+        };
+        self.undo_bytes = self.undo_bytes.saturating_sub(entry.mem_bytes());
+        let end = entry.start + entry.inserted.len();
+        self.text.replace_range(entry.start..end, &entry.removed);
+        self.prev_text.replace_range(entry.start..end, &entry.removed);
+        self.eol = entry.before_eol;
+        let cursor = entry.before_cursor;
+        self.push_redo_entry(entry);
+        self.last_typing = None;
         self.ver += 1;
         self.refresh();
-        self.sel = Some(self.cursor);
+        self.select(cursor.0, cursor.1, false);
+        self.prev_cursor = self.cursor;
+        true
+    }
+
+    /// Redoes the last undone edit.
+    pub fn redo(&mut self) -> bool {
+        let Some(entry) = self.redo.pop_back() else {
+            return false;
+        };
+        self.redo_bytes = self.redo_bytes.saturating_sub(entry.mem_bytes());
+        let end = entry.start + entry.removed.len();
+        self.text.replace_range(entry.start..end, &entry.inserted);
+        self.prev_text.replace_range(entry.start..end, &entry.inserted);
+        self.eol = entry.after_eol;
+        let cursor = entry.after_cursor;
+        self.push_undo_only(entry);
+        self.last_typing = None;
+        self.ver += 1;
+        self.refresh();
+        self.select(cursor.0, cursor.1, false);
+        self.prev_cursor = self.cursor;
+        true
     }
 
     /// Shows or hides the Review changes diff.
@@ -873,13 +2271,29 @@ impl Editor {
 
     /// Applies an edit, then selects what it says.
     fn apply(&mut self, e: Edit) {
-        let start = self.lines.char_of_byte(&self.text, e.range.start);
+        let before_cursor = self.cursor;
+        let byte_start = e.range.start;
+        let start = self.lines.char_of_byte(&self.text, byte_start);
+        let removed = self.text[e.range.clone()].to_string();
         e.apply(&mut self.text);
-        let a = start + self.text[e.range.start..e.anchor].chars().count();
-        let c = start + self.text[e.range.start..e.caret].chars().count();
+        self.prev_text.replace_range(e.range.clone(), &e.insert);
+        let a = start + self.text[byte_start..e.anchor].chars().count();
+        let c = start + self.text[byte_start..e.caret].chars().count();
+        if !removed.is_empty() || !e.insert.is_empty() {
+            self.push_undo_entry(UndoEntry {
+                start: byte_start,
+                removed,
+                inserted: e.insert,
+                before_cursor,
+                after_cursor: (a, c),
+                before_eol: self.eol,
+                after_eol: self.eol,
+            });
+        }
         self.ver += 1;
         self.refresh();
         self.select(a, c, false);
+        self.prev_cursor = self.cursor;
     }
 
     fn key_edit(&mut self, ctx: &egui::Context, id: Id, k: KeyEdit) {
@@ -948,12 +2362,33 @@ impl Editor {
     }
 
     fn revert(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let before_cursor = self.cursor;
+        let before_eol = self.eol;
+        let (start, removed, inserted) = match diff_range(&self.text, &self.base) {
+            Some((s, oe, ne)) => (s, self.text[s..oe].to_string(), self.base[s..ne].to_string()),
+            None => (0, String::new(), String::new()),
+        };
         self.text = self.base.clone();
         self.eol = self.base_eol;
         self.ver += 1;
         self.refresh();
         self.review = false;
-        self.sel = Some(self.cursor);
+        let after_cursor = (self.cursor.0.min(self.lines.total), self.cursor.1.min(self.lines.total));
+        self.cursor = after_cursor;
+        self.push_undo_entry(UndoEntry {
+            start,
+            removed,
+            inserted,
+            before_cursor,
+            after_cursor,
+            before_eol,
+            after_eol: self.eol,
+        });
+        self.sel = Some(after_cursor);
+        self.sync_shadow();
     }
 
     fn open_find(&mut self, ctx: &egui::Context, ids: Ids, replace: bool) {
@@ -1090,6 +2525,14 @@ impl Editor {
     /// Editor shortcuts; only called while the editor is the active widget.
     fn shortcuts(&mut self, ctx: &egui::Context, ids: Ids, focused: Option<Id>, act: &mut Option<EditorAct>) {
         let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let in_aux_field = matches!(focused, Some(f) if f == ids.find || f == ids.repl || f == ids.goto);
+        if !in_aux_field && !self.review {
+            if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) {
+                self.redo();
+            } else if key(Modifiers::COMMAND, Key::Z) {
+                self.undo();
+            }
+        }
         if key(Modifiers::COMMAND, Key::S) {
             if let Some(b) = self.request_save() {
                 *act = Some(EditorAct::Save(b));
@@ -1325,14 +2768,40 @@ impl Editor {
         let mut child = ui.new_child(UiBuilder::new().id_salt(("editor_text", self.uid)).max_rect(view).layout(Layout::top_down(Align::Min)));
         let wrap = self.wrap;
         let min_w = if wrap { 0.0 } else { self.content_w };
+        let lang = self.lang;
+        let ver = self.ver;
+        let dark = ui.visuals().dark_mode;
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let bg_rgba = style::bg_input().to_array();
+        let find_key = if self.find.open { (true, self.find.matches.len(), self.find.cur) } else { (false, 0, None) };
+        let now = ui.ctx().input(|i| i.time);
+        let mut cache = self.layout_cache.take();
         let area = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
         area.id_salt(("editor_scroll", self.uid)).auto_shrink([false, false]).show(&mut child, |ui| {
             let under = ui.painter().add(Shape::Noop);
             let lay_font = font.clone();
-            let mut layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
-                let mut job = LayoutJob::simple(buf.as_str().to_owned(), lay_font.clone(), style::TEXT_PRIMARY, if wrap { wrap_w } else { f32::INFINITY });
-                job.keep_trailing_whitespace = true;
-                ui.painter().layout_job(job)
+            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
+                let eff_w = if wrap { wrap_w } else { f32::INFINITY };
+                let key = LayoutKey {
+                    ver,
+                    lang,
+                    wrap_w_bits: eff_w.to_bits(),
+                    font_size_bits: FONT_SIZE.to_bits(),
+                    ppp_bits,
+                    dark,
+                    bg_rgba,
+                    find_key,
+                };
+                let s = buf.as_str();
+                if let Some(c) = cache.as_ref() {
+                    if c.key == key && c.job.text == s {
+                        return c.galley.clone();
+                    }
+                }
+                let job = highlight_job(s, lang, lay_font.clone(), eff_w, dark);
+                let galley = ui.painter().layout_job(job.clone());
+                cache = Some(CachedLayout { key, job, galley: galley.clone() });
+                galley
             };
             let out = egui::TextEdit::multiline(&mut self.text)
                 .id(text_id)
@@ -1344,12 +2813,20 @@ impl Editor {
                 .cursor_at_end(false)
                 .layouter(&mut layouter)
                 .show(ui);
-            if out.response.changed() {
-                self.ver += 1;
-                self.refresh();
-            }
+            let prev_c = self.cursor;
             if let Some(r) = out.cursor_range {
                 self.cursor = (r.secondary.index.0, r.primary.index.0);
+            }
+            if out.response.changed() {
+                self.prev_cursor = prev_c;
+                self.record_typing_edit(now);
+                self.ver += 1;
+                if let Some(c) = cache.as_mut() {
+                    c.key.ver = self.ver;
+                }
+                self.refresh();
+            } else {
+                self.prev_cursor = self.cursor;
             }
             let galley = out.galley;
             let origin = out.galley_pos - vec2(galley.rect.left(), 0.0);
@@ -1365,6 +2842,7 @@ impl Editor {
             let shapes = self.decorations(&galley, origin, view, &gp, gutter, cw, &font);
             ui.painter().set(under, Shape::Vec(shapes));
         });
+        self.layout_cache = cache;
     }
 
     /// Paints the gutter (line numbers, change markers) for the visible rows and
@@ -1556,6 +3034,7 @@ impl Editor {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = style::SP_4;
+            meta(ui, self.lang.label().into());
             meta(ui, if self.bom { "UTF-8 with BOM".into() } else { "UTF-8".into() });
             let mut eol = None;
             style::select((self.uid, "editor_eol"), self.eol.label()).quiet().tip("Line endings used when saving").show(ui, |ui| {
@@ -1566,8 +3045,20 @@ impl Editor {
                 }
             });
             if let Some(e) = eol {
-                self.eol = e;
-                self.update_dirty();
+                if e != self.eol {
+                    let before_eol = self.eol;
+                    self.eol = e;
+                    self.push_undo_entry(UndoEntry {
+                        start: 0,
+                        removed: String::new(),
+                        inserted: String::new(),
+                        before_cursor: self.cursor,
+                        after_cursor: self.cursor,
+                        before_eol,
+                        after_eol: e,
+                    });
+                    self.update_dirty();
+                }
             }
             let mut indent = None;
             style::select((self.uid, "editor_indent"), self.indent.label()).quiet().tip("What Tab inserts").show(ui, |ui| {
@@ -1719,9 +3210,195 @@ mod tests {
     fn rejects_binary_and_bad_utf8() {
         assert!(decode(b"ab\0cd").unwrap_err().contains("looks like a binary file"));
         assert!(decode(b"ok \xFF\xFE").is_err());
-        let mut late = vec![b'a'; SNIFF_BYTES + 10];
-        late[SNIFF_BYTES + 5] = 0;
-        assert!(decode(&late).is_ok());
+        // NUL bytes beyond 8 KB must also be rejected cleanly.
+        let mut late = vec![b'a'; 16 * 1024];
+        late[12 * 1024] = 0;
+        assert!(decode(&late).unwrap_err().contains("looks like a binary file"));
+    }
+
+    #[test]
+    fn syntax_language_detection_and_highlighting() {
+        assert_eq!(Lang::detect("/etc/nginx/nginx.conf", ""), Lang::Ini);
+        assert_eq!(Lang::detect("deploy.sh", ""), Lang::Shell);
+        assert_eq!(Lang::detect("/usr/local/bin/script", "#!/usr/bin/env bash\necho hi"), Lang::Shell);
+        assert_eq!(Lang::detect("/usr/local/bin/tool", "#!/usr/bin/env python3\nprint(1)"), Lang::Python);
+        assert_eq!(Lang::detect("Dockerfile.prod", ""), Lang::Dockerfile);
+        assert_eq!(Lang::detect("Cargo.toml", ""), Lang::Toml);
+        assert_eq!(Lang::detect("app.yaml", ""), Lang::Yaml);
+        assert_eq!(Lang::detect("pkg.json", ""), Lang::Json);
+        assert_eq!(Lang::detect("main.rs", ""), Lang::Rust);
+        assert_eq!(Lang::detect("index.tsx", ""), Lang::Js);
+        assert_eq!(Lang::detect("query.sql", ""), Lang::Sql);
+        assert_eq!(Lang::detect("README.md", ""), Lang::Markdown);
+        assert_eq!(Lang::detect("index.html", ""), Lang::Markup);
+        assert_eq!(Lang::detect("notes.txt", "hello"), Lang::Plain);
+
+        let samples: &[(Lang, &str)] = &[
+            (Lang::Shell, "#!/bin/bash\nexport FOO=\"bar\"\nif [ -n \"$FOO\" ]; then echo 42; fi\n"),
+            (Lang::Json, "{\"key\": \"val\", \"num\": 123, \"ok\": true}\n"),
+            (Lang::Yaml, "# cfg\nserver:\n  port: 8080\n  tls: true\n"),
+            (Lang::Toml, "[server]\nhost = \"0.0.0.0\"\nport = 8080\n"),
+            (Lang::Ini, "[Service]\nExecStart=/usr/bin/app\nRestart=always\n"),
+            (Lang::Rust, "#[derive(Debug)]\npub fn main() { let s = \"hi\"; println!(\"{s}\"); }\n"),
+            (Lang::Python, "@deco\ndef f(x: int) -> str:\n    # note\n    return \"é\" * 2\n"),
+            (Lang::Js, "export const x: number = 42; // ok\nconst s = `hi ${x}`;\n"),
+            (Lang::Dockerfile, "FROM rust:1.80 AS builder\nRUN echo \"aé\" --release $HOME\n"),
+            (Lang::Sql, "-- q\nSELECT id, 'a''b' FROM users WHERE active = TRUE LIMIT 10;\n"),
+            (Lang::Markdown, "# Title\n- **bold** `code` [link](https://x)\n```\ncode\n```\n"),
+            (Lang::Markup, "<!-- c --><div class=\"x\">hi &amp; bye</div>\n"),
+        ];
+        let font = style::mono(FONT_SIZE);
+        for &(lang, src) in samples {
+            for dark in [true, false] {
+                let job = highlight_job(src, lang, font.clone(), f32::INFINITY, dark);
+                assert_eq!(job.text, src, "highlighted text must match source exactly for {lang:?}");
+                assert!(job.sections.len() > 1, "expected multiple highlight sections for {lang:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unified_undo_redo_across_all_edit_paths() {
+        let mut ed = Editor::new("test.rs".into(), false, b"fn main() {\n    foo\n    foo\n}").unwrap();
+        assert!(!ed.undo());
+
+        // Simulate normal typing burst (coalesced) followed by a later typing edit.
+        ed.text.push_str("\n// a");
+        ed.record_typing_edit(1.0);
+        ed.ver += 1;
+        ed.refresh();
+        ed.text.push('b');
+        ed.record_typing_edit(1.1);
+        ed.ver += 1;
+        ed.refresh();
+        assert!(ed.text.ends_with("// ab"));
+
+        // Smart-Enter edit via apply().
+        let end = ed.text.len();
+        let nl = newline_edit(&ed.text, end, end, ed.indent);
+        ed.apply(nl);
+
+        // Tab / Shift+Tab / Backspace dedent via apply().
+        let tab = tab_edit(&ed.text, 0, 0, Indent::Spaces(4));
+        ed.apply(tab);
+        let after_tab = ed.text.clone();
+        let outdent = outdent_edit(&ed.text, 0, 0, Indent::Spaces(4)).unwrap();
+        ed.apply(outdent);
+
+        // Replace All via find.
+        ed.find.open = true;
+        ed.find.query = "foo".into();
+        ed.find.repl = "bar".into();
+        ed.compute_matches();
+        ed.replace_all();
+        assert!(ed.text.contains("bar") && !ed.text.contains("foo"));
+        let after_replace_all = ed.text.clone();
+
+        // Revert, then undo revert!
+        ed.revert();
+        assert!(!ed.dirty());
+        assert!(ed.undo(), "undoing revert must restore pre-revert edits");
+        assert_eq!(ed.text, after_replace_all);
+
+        // Undo Replace All -> Undo Outdent -> verify exact state.
+        assert!(ed.undo());
+        assert!(ed.text.contains("foo"));
+        assert!(ed.undo());
+        assert_eq!(ed.text, after_tab);
+
+        // Redo all the way back to reverted state.
+        assert!(ed.redo());
+        assert!(ed.redo());
+        assert_eq!(ed.text, after_replace_all);
+        assert!(ed.redo());
+        assert!(!ed.dirty());
+        assert!(!ed.redo());
+    }
+
+    #[test]
+    fn undo_compact_diffs_stay_small_respect_byte_cap_and_handle_utf8() {
+        // 1. 200 typing edits on a ~1 MiB file must use kilobytes, not 200 MiB.
+        let big = "a".repeat(1024 * 1024);
+        let mut ed = Editor::new("big.txt".into(), false, big.as_bytes()).unwrap();
+        for i in 0..200 {
+            ed.text.push('z');
+            // Space timestamps > UNDO_COALESCE_SECS so every edit creates its own UndoEntry.
+            ed.record_typing_edit((i as f64) * 2.0);
+        }
+        assert_eq!(ed.undo.len(), MAX_UNDO);
+        assert!(ed.undo_bytes < 64 * 1024, "compact diffs should use <64 KiB, got {}", ed.undo_bytes);
+        for _ in 0..200 {
+            assert!(ed.undo());
+        }
+        assert_eq!(ed.text.len(), big.len());
+        assert!(!ed.dirty());
+        for _ in 0..200 {
+            assert!(ed.redo());
+        }
+        assert_eq!(ed.text.len(), big.len() + 200);
+
+        // 2. Contiguous typing, Backspace, and forward-Delete bursts coalesce cleanly,
+        // and tricky multi-byte UTF-8 replacements stay on char boundaries.
+        let mut ed2 = Editor::new("utf8.txt".into(), false, "abéā".as_bytes()).unwrap();
+        // Coalesced typing burst: "!" then "?" within UNDO_COALESCE_SECS.
+        ed2.text.push('!');
+        ed2.record_typing_edit(1.0);
+        ed2.text.push('?');
+        ed2.record_typing_edit(1.1);
+        assert_eq!(ed2.undo.len(), 1);
+        assert_eq!(ed2.text, "abéā!?");
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā");
+        assert!(ed2.redo());
+        assert_eq!(ed2.text, "abéā!?");
+
+        // Contiguous Backspace burst removes '?' then '!'.
+        ed2.text.pop();
+        ed2.record_typing_edit(3.0);
+        ed2.text.pop();
+        ed2.record_typing_edit(3.1);
+        assert_eq!(ed2.text, "abéā");
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā!?");
+
+        // Multi-byte chars sharing leading (é/è) or trailing (ā/Ё) UTF-8 bytes.
+        ed2.text = "abèЁ!?".into();
+        ed2.record_typing_edit(5.0);
+        assert!(ed2.undo());
+        assert_eq!(ed2.text, "abéā!?");
+        assert!(ed2.redo());
+        assert_eq!(ed2.text, "abèЁ!?");
+
+        // 3. Combined byte budget cap evicts old giant diffs instead of blowing up memory.
+        let mut ed3 = Editor::new("cap.txt".into(), false, b"init").unwrap();
+        for i in 0..10u8 {
+            let ch = (b'a' + (i % 26)) as char;
+            let chunk = ch.to_string().repeat(2 * 1024 * 1024);
+            ed3.set_text(&chunk);
+        }
+        assert!(
+            ed3.undo_bytes + ed3.redo_bytes <= MAX_UNDO_BYTES,
+            "undo/redo memory exceeded cap: {}",
+            ed3.undo_bytes + ed3.redo_bytes
+        );
+        let latest = ed3.text.clone();
+        assert!(ed3.undo());
+        assert!(ed3.redo());
+        assert_eq!(ed3.text, latest);
+
+        // 4. Reload on a dirty editor preserves unsaved edits on the undo stack.
+        let mut ed4 = Editor::new("reload.txt".into(), false, b"v1").unwrap();
+        ed4.set_text("my unsaved work");
+        assert!(ed4.dirty());
+        ed4.reload(b"disk v2").unwrap();
+        assert!(!ed4.dirty());
+        assert_eq!(ed4.text, "disk v2");
+        assert!(ed4.undo());
+        assert_eq!(ed4.text, "my unsaved work");
+        assert!(ed4.dirty());
+        assert!(ed4.redo());
+        assert_eq!(ed4.text, "disk v2");
+        assert!(!ed4.dirty());
     }
 
     #[test]

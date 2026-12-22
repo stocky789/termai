@@ -1470,6 +1470,20 @@ mod tests {
         assert!(super::refuse_typing(t.s(), &Deliver::Shell, Kind::Password).is_none());
     }
 
+    /// sudo-rs words its prompt differently from classic sudo.
+    #[test]
+    fn a_sudo_rs_prompt_takes_the_password() {
+        let mut t = T::new();
+        t.agent();
+        t.start("sudo apt install -y openjdk-21-jre-headless", "[sudo: authenticate] Password: ");
+        t.run_to(1.0);
+        assert_eq!(t.s().cred.as_ref().expect("the card is up").title, "sudo needs your password");
+        t.tool("ask_secret", json!({"kind": "password", "label": "sudo password for matt on matchamon"}));
+        t.fill(0, "Sud0-Rs-Pass");
+        t.act(CredAct::Submit);
+        assert_eq!(t.typed(), vec![("secret", b"Sud0-Rs-Pass\r".to_vec())]);
+    }
+
     #[test]
     fn the_persons_own_commands_get_no_card() {
         let mut t = T::new();

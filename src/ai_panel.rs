@@ -31,6 +31,7 @@ pub struct PanelInfo<'a> {
 /// TermAI's own slash commands (shown when the input starts with "/").
 const BUILTIN_SLASH: &[(&str, &str)] = &[
     ("clear", "Start a new conversation"),
+    ("compact", "Compact older conversation history to free up context"),
     ("model", "Show or change the model: /model <name>"),
     ("effort", "Thinking effort: auto, low, medium, high, xhigh, max"),
     ("fast", "Turn fast mode on or off"),
@@ -201,13 +202,21 @@ pub(crate) fn usage_meter(ui: &mut egui::Ui, s: &Session, acp: bool) {
     }
     if let Some((u, secs)) = &s.last_usage {
         let mut tip = format!("Last answer: {} in · {} out", short_num(u.input), short_num(u.output));
+        if u.cached_tokens > 0 {
+            tip.push_str(&format!(" ({} cached)", short_num(u.cached_tokens)));
+        }
         if u.reasoning > 0 {
             tip.push_str(&format!(" ({} thinking)", short_num(u.reasoning)));
         }
         if *secs > 0.0 {
             tip.push_str(&format!(" · {secs:.1} s"));
         }
-        ui.label(RichText::new(format!("{} tok", short_num(u.input + u.output))).size(style::TS_MICRO).color(style::TEXT_TERTIARY)).on_hover_text(tip);
+        let label = if u.cached_tokens > 0 {
+            format!("{} tok · {} cached", short_num(u.input + u.output), short_num(u.cached_tokens))
+        } else {
+            format!("{} tok", short_num(u.input + u.output))
+        };
+        ui.label(RichText::new(label).size(style::TS_MICRO).color(style::TEXT_TERTIARY)).on_hover_text(tip);
     }
 }
 
@@ -926,8 +935,7 @@ fn prompt_body(ui: &mut egui::Ui, text: &str, open_id: egui::Id) {
 /// The text the model wrote with a step, above its row.
 fn step_note(ui: &mut egui::Ui, note: &str) {
     ui.add_space(style::SP_4);
-    let job = md_inline(note.trim(), style::TS_BODY, false, ui.available_width(), style::TEXT_PRIMARY);
-    ui.add(egui::Label::new(job).wrap());
+    md_inline_label(ui, note.trim(), style::TS_BODY, false, ui.available_width(), style::TEXT_PRIMARY);
     ui.add_space(style::SP_4);
 }
 
@@ -1424,9 +1432,9 @@ fn md_text(ui: &mut egui::Ui, text: &str, item: usize) {
         }
         // A quote.
         if let Some(q) = t.strip_prefix("> ").or_else(|| (t == ">").then_some("")) {
-            let job = md_inline(q, body, false, ui.available_width() - 14.0, style::TEXT_SECONDARY);
+            let w = ui.available_width() - 14.0;
             quote(ui, |ui| {
-                ui.add(egui::Label::new(job).wrap());
+                md_inline_label(ui, q, body, false, w, style::TEXT_SECONDARY);
             });
             i += 1;
             continue;
@@ -1447,17 +1455,17 @@ fn md_text(ui: &mut egui::Ui, text: &str, item: usize) {
         }
         let indent = (line.len() - t.len()).min(8) as f32 * 4.0;
         let bullet_w = if bullet.is_some() { 16.0 } else { 0.0 };
-        let job = md_inline(rest, size, strong, ui.available_width() - indent - bullet_w, style::TEXT_PRIMARY);
+        let wrap_w = ui.available_width() - indent - bullet_w;
         if let Some(b) = bullet {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(indent + 2.0);
                 let (r, _) = ui.allocate_exact_size(vec2(bullet_w, 18.0), egui::Sense::hover());
                 ui.painter().text(pos2(r.left(), r.top() + 1.0), egui::Align2::LEFT_TOP, b, style::ui_font(size), style::TEXT_TERTIARY);
-                ui.add(egui::Label::new(job).wrap());
+                md_inline_label(ui, rest, size, strong, wrap_w, style::TEXT_PRIMARY);
             });
         } else {
-            ui.add(egui::Label::new(job).wrap());
+            md_inline_label(ui, rest, size, strong, wrap_w, style::TEXT_PRIMARY);
         }
         i += 1;
     }
@@ -1542,10 +1550,54 @@ fn is_ipv6ish(tok: &str) -> bool {
         && groups.iter().filter(|g| !g.is_empty()).count() >= 2
 }
 
-fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color32) -> egui::text::LayoutJob {
+fn is_web_url(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://") || u.starts_with("http://")
+}
+
+/// Renders one inline Markdown line, making `[label](url)` and bare `http(s)://…` links
+/// clickable with a pointer cursor and URL tooltip on hover.
+fn md_inline_label(ui: &mut egui::Ui, text: &str, size: f32, strong: bool, wrap_width: f32, color: Color32) {
+    let (job, links) = md_inline(text, size, strong, wrap_width, color);
+    if links.is_empty() {
+        ui.add(egui::Label::new(job).wrap());
+        return;
+    }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    ui.painter().galley(rect.min, galley.clone(), color);
+    let hovered_url = resp.hover_pos().and_then(|pos| {
+        let rel = pos - rect.min;
+        if !galley.rows.iter().any(|row| row.rect().contains(rel.to_pos2())) {
+            return None;
+        }
+        let c = galley.cursor_from_pos(rel).index.0;
+        links
+            .iter()
+            .find(|(r, _)| {
+                r.contains(&c)
+                    || (c == r.end && c > r.start && {
+                        let end_x = galley.pos_from_cursor(egui::text::CCursor::new(r.end)).max.x;
+                        let prev_x = galley.pos_from_cursor(egui::text::CCursor::new(r.end - 1)).min.x;
+                        rel.x >= prev_x && rel.x <= end_x
+                    })
+            })
+            .map(|(_, u)| u.as_str())
+    });
+    if let Some(url) = hovered_url {
+        let url_owned = url.to_string();
+        if resp.clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url_owned.clone()));
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url_owned);
+    }
+}
+
+fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color32) -> (egui::text::LayoutJob, Vec<(Range<usize>, String)>) {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width.max(40.0);
+    let mut links: Vec<(Range<usize>, String)> = vec![];
     let text_fmt = |bold: bool, italic: bool| TextFormat {
         font_id: if bold { style::sb(size) } else { style::ui_font(size) },
         color,
@@ -1554,7 +1606,20 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
     };
     let link_fmt = || TextFormat { font_id: style::ui_font(size), color: style::ACCENT_FG, underline: Stroke::new(1.0, style::ACCENT_FG.gamma_multiply(0.5)), ..Default::default() };
     let fact_fmt = || TextFormat { font_id: style::sb(size), color: style::ACCENT_FG, ..Default::default() };
-    let flush = |job: &mut LayoutJob, buf: &mut String, bold: bool, italic: bool, code: bool| {
+    let append_plain = |job: &mut LayoutJob, chunk: &str, bold: bool, italic: bool| {
+        let mut at = 0;
+        for (from, to) in key_facts(chunk) {
+            job.append(&chunk[at..from], 0.0, text_fmt(bold, italic));
+            job.append(&chunk[from..to], 0.0, fact_fmt());
+            at = to;
+        }
+        job.append(&chunk[at..], 0.0, text_fmt(bold, italic));
+    };
+    let next_url = |s: &str| match (s.find("https://"), s.find("http://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let flush = |job: &mut LayoutJob, links: &mut Vec<(Range<usize>, String)>, buf: &mut String, bold: bool, italic: bool, code: bool| {
         if buf.is_empty() {
             return;
         }
@@ -1565,24 +1630,24 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
         } else {
             // Bare links.
             let mut rest = buf.as_str();
-            while let Some(p) = rest.find("https://").or_else(|| rest.find("http://")) {
-                job.append(&rest[..p], 0.0, text_fmt(bold, italic));
-                let end = rest[p..].find(|c: char| c.is_whitespace() || c == ')' || c == '>').map(|e| p + e).unwrap_or(rest.len());
+            while let Some(p) = next_url(rest) {
+                append_plain(job, &rest[..p], bold, italic);
+                let end = rest[p..].find(|c: char| c.is_whitespace() || matches!(c, ')' | '>' | ']' | '"' | '\'')).map(|e| p + e).unwrap_or(rest.len());
                 let mut url_end = end;
                 while url_end > p && rest[..url_end].ends_with(['.', ',', ';', ':']) {
                     url_end -= 1;
                 }
-                job.append(&rest[p..url_end], 0.0, link_fmt());
+                let url = &rest[p..url_end];
+                let start_ch = job.text.chars().count();
+                job.append(url, 0.0, link_fmt());
+                let end_ch = job.text.chars().count();
+                if end_ch > start_ch {
+                    links.push((start_ch..end_ch, url.to_string()));
+                }
                 rest = &rest[url_end..];
             }
             // Key facts (addresses) stand out in the prose.
-            let mut at = 0;
-            for (from, to) in key_facts(rest) {
-                job.append(&rest[at..from], 0.0, text_fmt(bold, italic));
-                job.append(&rest[from..to], 0.0, fact_fmt());
-                at = to;
-            }
-            job.append(&rest[at..], 0.0, text_fmt(bold, italic));
+            append_plain(job, rest, bold, italic);
         }
         buf.clear();
     };
@@ -1599,22 +1664,29 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
     while k < chars.len() {
         let c = chars[k];
         if c == '`' {
-            flush(&mut job, &mut buf, bold, italic, code);
+            flush(&mut job, &mut links, &mut buf, bold, italic, code);
             code = !code;
         } else if !code && c == '*' && chars.get(k + 1) == Some(&'*') {
             k += 1;
-            flush(&mut job, &mut buf, bold, italic, code);
+            flush(&mut job, &mut links, &mut buf, bold, italic, code);
             bold = if strong { true } else { !bold };
         } else if !code && c == '*' && (italic || chars.get(k + 1).is_some_and(|n| !n.is_whitespace())) {
-            flush(&mut job, &mut buf, bold, italic, code);
+            flush(&mut job, &mut links, &mut buf, bold, italic, code);
             italic = !italic;
         } else if !code && c == '[' && last_link.is_some_and(|l| l > at[k]) {
             // [label](url)
             let rest = &text[at[k]..];
             if let Some(close) = rest.find("](") {
                 if let Some(end) = rest[close..].find(')') {
-                    flush(&mut job, &mut buf, bold, italic, code);
-                    job.append(&rest[1..close], 0.0, link_fmt());
+                    flush(&mut job, &mut links, &mut buf, bold, italic, code);
+                    let label = &rest[1..close];
+                    let url = rest[close + 2..close + end].trim();
+                    let start_ch = job.text.chars().count();
+                    job.append(label, 0.0, if is_web_url(url) { link_fmt() } else { text_fmt(bold, italic) });
+                    let end_ch = job.text.chars().count();
+                    if is_web_url(url) && end_ch > start_ch {
+                        links.push((start_ch..end_ch, url.to_string()));
+                    }
                     k += rest[..close + end + 1].chars().count();
                     continue;
                 }
@@ -1625,8 +1697,8 @@ fn md_inline(text: &str, size: f32, strong: bool, wrap_width: f32, color: Color3
         }
         k += 1;
     }
-    flush(&mut job, &mut buf, bold, italic, code);
-    job
+    flush(&mut job, &mut links, &mut buf, bold, italic, code);
+    (job, links)
 }
 
 /// A left-ruled quote block (2 px `border_default()`).
@@ -2215,7 +2287,10 @@ fn cred_meta(result: Option<&str>) -> (String, Tone) {
 fn file_approval_card(ui: &mut egui::Ui, st: &crate::app::Step, cx: &ItemCx, acts: &mut Vec<Act>) {
     let i = cx.i;
     let name = st.call.name.as_str();
-    let preview = crate::agent_files::changes_files(name).then(|| crate::agent_files::preview(&st.call.id)).flatten();
+    let path = st.call.str("path");
+    let preview = crate::agent_files::changes_files(name)
+        .then(|| crate::agent_files::preview_for(&st.call.id, &path).or_else(|| crate::agent_files::preview(&st.call.id)))
+        .flatten();
     let new_file = preview.as_ref().and_then(|p| p.note.as_deref()).is_some_and(|n| n.starts_with("New file"));
     let (title, run_label, what) = match name {
         "read_file" => ("Read this file?", "Read", "to read"),
@@ -2420,7 +2495,10 @@ fn permission_card(ui: &mut egui::Ui, cx: &ItemCx, title: &str, command: &str, o
         // A file on the server: the path and, for edits and writes, the diff of what
         // will change (worked out against the current file in the background).
         let changes = crate::agent_files::changes_files(&call.name);
-        let preview = changes.then(|| crate::agent_files::preview(&call.id)).flatten();
+        let path = call.str("path");
+        let preview = changes
+            .then(|| crate::agent_files::preview_for(&call.id, &path).or_else(|| crate::agent_files::preview(&call.id)))
+            .flatten();
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2700,6 +2778,29 @@ mod tests {
         }
         assert_eq!(pos, c.len());
     }
+
+    #[test]
+    fn md_inline_extracts_clickable_web_links() {
+        let (job, links) = md_inline(
+            "See [nginx docs](https://nginx.org/en/docs/) and http://example.com/a, then [bad](javascript:alert(1)).",
+            style::TS_BODY,
+            false,
+            600.0,
+            style::TEXT_PRIMARY,
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        let chars: Vec<char> = job.text.chars().collect();
+        let text_of = |r: &Range<usize>| chars[r.clone()].iter().collect::<String>();
+        assert_eq!(text_of(&links[0].0), "nginx docs");
+        assert_eq!(links[0].1, "https://nginx.org/en/docs/");
+        assert_eq!(text_of(&links[1].0), "http://example.com/a");
+        assert_eq!(links[1].1, "http://example.com/a");
+        // Headless layout with clickable links succeeds without panicking.
+        let h = laid_out_height(|ui| {
+            md_inline_label(ui, "Docs: [Rust](https://www.rust-lang.org) and https://docs.rs.", style::TS_BODY, false, 600.0, style::TEXT_PRIMARY);
+        });
+        assert!(h > 0.0);
+    }
 }
 
 // =====================================================================
@@ -2807,7 +2908,7 @@ pub fn demo(app: &mut App, ctx: &egui::Context, which: &str) {
             ), df));
             let mut d = DemoTerm { t: &mut s.term, clock: 9.0 };
             d.prompt();
-            s.last_usage = Some((ai::Usage { input: 2310, output: 486, reasoning: 0 }, 3.1));
+            s.last_usage = Some((ai::Usage { input: 2310, output: 486, reasoning: 0, cached_tokens: 0 }, 3.1));
             if which == "ai-slash" {
                 s.chat_input = "/".into();
             }
@@ -2839,7 +2940,7 @@ pub fn demo(app: &mut App, ctx: &egui::Context, which: &str) {
             s.chat.push(ChatItem { block: Some(b4), ..at(step("f4", json!({"command": "sudo ufw allow from 10.20.0.0/16 to any port 8443 proto tcp comment 'admin UI (office)'"}), StepState::Done, Some(0), 0.6, ""), b3) });
             s.chat.push(ChatItem { block: Some(b5), ..at(step("f5", json!({"command": "sudo ufw status numbered | grep 8443"}), StepState::Done, Some(0), 0.2, ""), b4) });
             s.chat.push(at(ChatItem::assistant("Done: **8443/tcp** is open, but only from the office network `10.20.0.0/16`; everything else still hits the default *deny*. The admin UI (node, pid 2231) already listens on all interfaces, so nothing else needed changing.\n\nIf you'd rather manage it with nftables directly, this is the equivalent rule set:\n\n```bash\nsudo nft add table inet termai\nsudo nft add chain inet termai input '{ type filter hook input priority 0; policy accept; }'\nsudo nft add set inet termai office '{ type ipv4_addr; flags interval; }'\nsudo nft add element inet termai office '{ 10.20.0.0/16 }'\nsudo nft add rule inet termai input tcp dport 8443 ip saddr @office accept\nsudo nft add rule inet termai input tcp dport 8443 drop\nsudo nft list table inet termai\nsudo sh -c 'nft list ruleset > /etc/nftables.conf'\nsudo systemctl enable --now nftables\nsudo systemctl status nftables --no-pager\nsudo nft list chain inet termai input\nsudo nft monitor trace\nsudo journalctl -u nftables -n 20 --no-pager\nsudo ss -ltnp 'sport = :8443'\n```".into()), b5));
-            s.last_usage = Some((ai::Usage { input: 36_200, output: 912, reasoning: 0 }, 6.4));
+            s.last_usage = Some((ai::Usage { input: 36_200, output: 912, reasoning: 0, cached_tokens: 0 }, 6.4));
         }
         "ai-working" | "ai-approval" | "ai-needs-you" => {
             // The agent at work in the shell / waiting for an OK; the bar in Shell mode.
@@ -2892,7 +2993,7 @@ pub fn demo(app: &mut App, ctx: &egui::Context, which: &str) {
             d.prompt();
             s.chat.push(ChatItem { block: Some(b), ..at(step("w1", json!({ "command": cmd }), StepState::Done, Some(0), 1.4, ""), df) });
             s.chat.push(at(ChatItem::assistant("Outbound traffic leaves as 103.96.7.90. All three lookups agree. The VM itself only has 172.16.4.6 and routes out through `172.16.4.1`, so 103.96.7.90 is the NAT gateway's address.".into()), b));
-            s.last_usage = Some((ai::Usage { input: 1_920, output: 214, reasoning: 0 }, 1.4));
+            s.last_usage = Some((ai::Usage { input: 1_920, output: 214, reasoning: 0, cached_tokens: 0 }, 1.4));
             if which == "ai-wan-open" {
                 // The command's card opened: all of its output.
                 ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("ai_block_open", s.id, b)), true));

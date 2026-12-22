@@ -19,7 +19,9 @@ ICON_SIZES="16 24 32 48 64 128 256 512"
 SMALL_MAX=32
 ICONS="target/linux-icons/hicolor"
 DIST="target/dist"
-APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 NFPM_VERSION="2.49.2"
 NFPM_URL="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
 NFPM_SHA256="494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15"
@@ -192,18 +194,25 @@ package_arch() {
     package_nfpm archlinux
 }
 
-# Prints the path of appimagetool, downloading it when $APPIMAGETOOL isn't set.
+# Prints the path of appimagetool, downloading a pinned release when $APPIMAGETOOL isn't set.
 appimagetool() {
     if [ -n "${APPIMAGETOOL:-}" ]; then
         [ -x "$APPIMAGETOOL" ] || die "APPIMAGETOOL=$APPIMAGETOOL isn't an executable file"
         echo "$APPIMAGETOOL"
         return 0
     fi
-    local tool="target/tools/appimagetool-x86_64.AppImage"
+    local tool="target/tools/appimagetool-${APPIMAGETOOL_VERSION}-x86_64.AppImage"
     if [ ! -x "$tool" ]; then
+        need sha256sum "Install coreutils"
         mkdir -p "target/tools"
-        echo "Downloading appimagetool..." >&2
+        echo "Downloading appimagetool v${APPIMAGETOOL_VERSION}..." >&2
         download_file "$APPIMAGETOOL_URL" "$tool.part"
+        local actual
+        actual="$(sha256sum "$tool.part" | awk '{print $1}')"
+        if [ "$actual" != "$APPIMAGETOOL_SHA256" ]; then
+            rm -f "$tool.part"
+            die "appimagetool checksum mismatch (got $actual, expected $APPIMAGETOOL_SHA256)"
+        fi
         mv "$tool.part" "$tool"
         chmod +x "$tool"
     fi

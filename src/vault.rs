@@ -14,6 +14,13 @@ static VAULT_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 /// Bound into every sealed private key. A constant: key ids are not stable for legacy entries.
 const SEAL_AAD: &[u8] = b"termai-ssh-key-v1";
 const SEAL_PREFIX: &str = "v1:";
+const SEAL_PREFIX_V2: &str = "enc2:";
+const EXPORT_FORMAT: &str = "termai-vault-encrypted-v1";
+const EXPORT_KDF: &str = "pbkdf2-hmac-sha256";
+const EXPORT_PBKDF2_ITERS: u32 = 600_000;
+const EXPORT_PBKDF2_MIN_ITERS: u32 = 100_000;
+const EXPORT_PBKDF2_MAX_ITERS: u32 = 2_000_000;
+const EXPORT_AAD: &[u8] = b"termai-vault-export-v1";
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -47,6 +54,9 @@ pub struct Host {
     /// A custom icon: the file name of a normalised 128 px PNG in the `icons` folder next
     /// to the vault (host_icons.rs). None, or a missing file, shows the letter avatar.
     pub icon: Option<String>,
+    /// Forward the local SSH agent to this host (off by default; only enable for trusted hosts).
+    #[serde(default)]
+    pub forward_agent: bool,
 }
 
 impl Default for Host {
@@ -71,6 +81,7 @@ impl Default for Host {
             ai_enabled: true,
             blocks: None,
             icon: None,
+            forward_agent: false,
         }
     }
 }
@@ -94,7 +105,7 @@ impl Host {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SshKey {
     pub id: String,
@@ -109,6 +120,20 @@ pub struct SshKey {
     /// Why the key isn't usable or isn't protected.
     #[serde(skip)]
     pub problem: Option<String>,
+}
+
+impl std::fmt::Debug for SshKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshKey")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("kind", &self.kind)
+            .field("private_key", &"[redacted]")
+            .field("private_key_enc", &if self.private_key_enc.is_empty() { "" } else { "[redacted]" })
+            .field("public_key", &self.public_key)
+            .field("problem", &self.problem)
+            .finish()
+    }
 }
 
 impl Default for SshKey {
@@ -488,6 +513,9 @@ pub struct Settings {
     pub update_skip: String,
     /// The version that ran last, to say "Updated to …" once after an update.
     pub last_version: String,
+    /// Allow terminal applications to write to the system clipboard via OSC 52 (off by default).
+    #[serde(default)]
+    pub osc52_clipboard: bool,
 }
 
 pub const LOOK_REV: u32 = 4;
@@ -521,6 +549,7 @@ impl Default for Settings {
             update_on_quit: false,
             update_skip: String::new(),
             last_version: String::new(),
+            osc52_clipboard: false,
         }
     }
 }
@@ -590,6 +619,12 @@ impl Vault {
 
     pub fn load() -> Self {
         let path = Self::path();
+        if !cfg!(test) {
+            if let Some(parent) = path.parent() {
+                cleanup_stale_temp_files(parent);
+                cleanup_stale_temp_files(&parent.join("threads"));
+            }
+        }
         let mut v: Vault = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| {
                 // Keep a copy of what couldn't be read; the file itself is never overwritten.
@@ -680,6 +715,24 @@ impl Vault {
         }
     }
 
+    /// Identifies the vault's current contents, to tell whether anything changed meanwhile.
+    /// Hashed as it is written out, so no second copy of the private keys is made.
+    pub fn revision(&self) -> Option<[u8; 32]> {
+        struct Hasher(ring::digest::Context);
+        impl std::io::Write for Hasher {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.update(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut h = Hasher(ring::digest::Context::new(&ring::digest::SHA256));
+        serde_json::to_writer(&mut h, self).ok()?;
+        h.0.finish().as_ref().try_into().ok()
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::path();
         if self.load_failed {
@@ -717,6 +770,107 @@ impl Vault {
             }
         }
         serde_json::to_string_pretty(&doc)
+    }
+
+    /// Whether `raw` is a passphrase-encrypted vault export made by [`Vault::export_encrypted_json`].
+    pub fn is_encrypted_export(raw: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| v.get("format").and_then(|f| f.as_str()).map(|s| s == EXPORT_FORMAT))
+            .unwrap_or(false)
+    }
+
+    /// Exports the vault encrypted with `passphrase` (PBKDF2-HMAC-SHA256, 600,000 iterations
+    /// + AES-256-GCM), so SSH private keys stay protected in transit and on disk.
+    pub fn export_encrypted_json(&self, passphrase: &str) -> anyhow::Result<String> {
+        use ring::rand::SecureRandom;
+        if passphrase.is_empty() {
+            anyhow::bail!("A passphrase is required to encrypt the vault export.");
+        }
+        let mut plain = self.export_json()?;
+        let rng = ring::rand::SystemRandom::new();
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut salt).map_err(|_| anyhow::anyhow!("Couldn't generate encryption salt."))?;
+        rng.fill(&mut nonce_bytes).map_err(|_| anyhow::anyhow!("Couldn't generate encryption nonce."))?;
+
+        let mut derived = [0u8; 32];
+        let iters = std::num::NonZeroU32::new(EXPORT_PBKDF2_ITERS).expect("non-zero iterations");
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, passphrase.as_bytes(), &mut derived);
+        let key_res = seal_key(&derived);
+        zeroize_slice(&mut derived);
+        let key = key_res.map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut data = plain.as_bytes().to_vec();
+        crate::credentials::wipe(&mut plain);
+        if key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce_bytes),
+                ring::aead::Aad::from(EXPORT_AAD),
+                &mut data,
+            )
+            .is_err()
+        {
+            crate::credentials::wipe_bytes(&mut data);
+            anyhow::bail!("Couldn't encrypt the vault export.");
+        }
+
+        let envelope = EncryptedVaultExport {
+            format: EXPORT_FORMAT.into(),
+            kdf: EXPORT_KDF.into(),
+            iterations: EXPORT_PBKDF2_ITERS,
+            salt: data_encoding::BASE64.encode(&salt),
+            nonce: data_encoding::BASE64.encode(&nonce_bytes),
+            ciphertext: data_encoding::BASE64.encode(&data),
+        };
+        Ok(serde_json::to_string_pretty(&envelope)?)
+    }
+
+    /// Imports either a plain JSON vault or a passphrase-encrypted vault export made by
+    /// [`Vault::export_encrypted_json`].
+    pub fn import_json_or_encrypted(raw: &str, passphrase: Option<&str>) -> anyhow::Result<Vault> {
+        let val: serde_json::Value = serde_json::from_str(raw)?;
+        if val.get("format").and_then(|v| v.as_str()) != Some(EXPORT_FORMAT) {
+            let mut v: Vault = serde_json::from_value(val)?;
+            v.migrate();
+            return Ok(v);
+        }
+        let env: EncryptedVaultExport = serde_json::from_value(val)?;
+        if env.kdf != EXPORT_KDF {
+            anyhow::bail!("Unsupported vault encryption method: {}", env.kdf);
+        }
+        if !(EXPORT_PBKDF2_MIN_ITERS..=EXPORT_PBKDF2_MAX_ITERS).contains(&env.iterations) {
+            anyhow::bail!("Unsupported PBKDF2 iteration count: {}", env.iterations);
+        }
+        let pass = passphrase
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("This vault export is encrypted; enter its passphrase to import it."))?;
+        let salt = data_encoding::BASE64.decode(env.salt.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad salt)."))?;
+        if salt.len() < 8 {
+            anyhow::bail!("The encrypted vault export is damaged (short salt).");
+        }
+        let nonce_raw = data_encoding::BASE64.decode(env.nonce.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad nonce)."))?;
+        let nonce = ring::aead::Nonce::try_assume_unique_for_key(&nonce_raw).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad nonce length)."))?;
+        let mut ct = data_encoding::BASE64.decode(env.ciphertext.trim().as_bytes()).map_err(|_| anyhow::anyhow!("The encrypted vault export is damaged (bad ciphertext)."))?;
+        if ct.len() < 16 {
+            anyhow::bail!("The encrypted vault export is damaged.");
+        }
+
+        let mut derived = [0u8; 32];
+        let iters = std::num::NonZeroU32::new(env.iterations).ok_or_else(|| anyhow::anyhow!("Invalid PBKDF2 iterations."))?;
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, pass.as_bytes(), &mut derived);
+        let key_res = seal_key(&derived);
+        zeroize_slice(&mut derived);
+        let key = key_res.map_err(|e| anyhow::anyhow!(e))?;
+
+        let parsed = match key.open_in_place(nonce, ring::aead::Aad::from(EXPORT_AAD), &mut ct) {
+            Ok(plain) => serde_json::from_slice::<Vault>(plain).map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow::anyhow!("Couldn't decrypt the vault export: wrong passphrase or damaged file.")),
+        };
+        crate::credentials::wipe_bytes(&mut ct);
+        let mut v = parsed?;
+        v.migrate();
+        Ok(v)
     }
 
     /// A small sample vault shown on first start and in screenshots.
@@ -792,24 +946,256 @@ pub fn secret_set(account: &str, value: &str) -> Result<(), String> {
     r.map_err(|e| store_error(&e))
 }
 
-/// Writes a file only its owner can read (0600 on unix), through a temp file.
-pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+#[derive(Serialize, Deserialize)]
+struct EncryptedVaultExport {
+    format: String,
+    kdf: String,
+    iterations: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// Overwrites a byte slice with zeros using volatile writes and a memory fence.
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
-    let tmp = path.with_extension("json.tmp");
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Returns the embedded PID if `name` matches the `.{file}.{pid}.{n}.tmp` pattern
+/// created by [`write_private`].
+fn write_private_tmp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (rest, counter) = rest.rsplit_once('.')?;
+    if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (orig, pid_str) = rest.rsplit_once('.')?;
+    if orig.is_empty() || pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
+/// A temp file lives for as long as one write takes. Younger ones are never cleaned up, as
+/// their process may be out of sight (a container or another computer sharing the folder).
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// True only when the system says no process has this id; false when unsure.
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    // 0 and negative ids mean process groups.
+    let Some(pid) = i32::try_from(pid).ok().filter(|p| *p > 0) else { return false };
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// True only when the system says no process has this id; false when unsure.
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is checked, only waited on without blocking, and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            // Anything else, like access denied, is a process that exists.
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        // An exited process stays openable while someone holds a handle to it.
+        let exited = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+        CloseHandle(h);
+        exited
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_is_gone(_pid: u32) -> bool {
+    false
+}
+
+/// Removes leftover `.{name}.{pid}.{n}.tmp` files left in `dir` by a crashed
+/// [`write_private`] call: only old ones whose process is known to be gone, so another
+/// running TermAI never loses a file it is writing. Never follows symlinks or removes
+/// files from the current PID.
+pub fn cleanup_stale_temp_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let my_pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        let Some(pid) = write_private_tmp_pid(name_str).filter(|pid| *pid != my_pid) else { continue };
+        // No time, or one in the future, counts as young.
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
+        if age.is_some_and(|a| a >= STALE_TEMP_AGE) && process_is_gone(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Applies a protected owner-only DACL (current process user SID, Full Control) to `path`,
+/// preventing inherited parent-directory ACEs from granting other local users access.
+#[cfg(windows)]
+fn set_owner_only_dacl(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetFileSecurityW, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE,
+        ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    // FILE_ALL_ACCESS = STANDARD_RIGHTS_REQUIRED (0x000F_0000) | SYNCHRONIZE (0x0010_0000) | 0x01FF
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: Win32 handles, buffers and pointers are sized from the reported lengths,
+    // aligned for TOKEN_USER (u64) and ACL (u32), and kept alive through SetFileSecurityW.
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            CloseHandle(token);
+            return;
+        }
+        let mut token_buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let ok = GetTokenInformation(token, TokenUser, token_buf.as_mut_ptr().cast(), len, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            return;
+        }
+        let sid = (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if sid.is_null() {
+            return;
+        }
+        let sid_len = GetLengthSid(sid) as usize;
+        if sid_len == 0 {
+            return;
+        }
+        let acl_size = (std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len + 3) & !3;
+        if acl_size > u16::MAX as usize {
+            return;
+        }
+        let mut acl_buf = vec![0u32; acl_size / 4];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        if InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION) == 0 {
+            return;
+        }
+        if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0 {
+            return;
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return;
+        }
+        if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr.cast_const(), 0) == 0 {
+            return;
+        }
+        if SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0 {
+            return;
+        }
+        let _ = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, sd_ptr);
+    }
+}
+
+/// Writes a file only its owner can read (0600 on unix, owner-only DACL on Windows), through
+/// a unique temp file in the same parent directory with `sync_all()` before atomic rename.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let tmp = loop {
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        // A crashed TermAI that had this process id may have left one with the same name.
+        if std::fs::symlink_metadata(&tmp).is_err() {
+            break tmp;
+        }
+    };
+
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
-        // A leftover temp file keeps its old mode, so set it again.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
         f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     #[cfg(not(unix))]
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(windows)]
+        set_owner_only_dacl(&tmp);
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+
+    #[cfg(windows)]
+    let rename_res = {
+        let mut last = Ok(());
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last = Ok(());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    last = Err(e);
+                }
+                Err(e) => {
+                    last = Err(e);
+                    break;
+                }
+            }
+        }
+        last
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp, path);
+
+    if let Err(e) = rename_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -826,15 +1212,25 @@ fn vault_key(create: bool) -> Result<[u8; 32], String> {
     }
     let key = match secret_get(VAULT_KEY_ACCOUNT)? {
         // A damaged value is never overwritten: the keys sealed with it would be lost.
-        Some(s) => {
-            let raw = data_encoding::BASE64.decode(s.trim().as_bytes()).map_err(|_| "The vault key in the system keychain is damaged.".to_string())?;
-            <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "The vault key in the system keychain is damaged.".to_string())?
+        Some(mut s) => {
+            let raw_res = data_encoding::BASE64.decode(s.trim().as_bytes());
+            crate::credentials::wipe(&mut s);
+            let mut raw = raw_res.map_err(|_| "The vault key in the system keychain is damaged.".to_string())?;
+            let key_res = <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| "The vault key in the system keychain is damaged.".to_string());
+            crate::credentials::wipe_bytes(&mut raw);
+            key_res?
         }
         None if create => {
             use ring::rand::SecureRandom;
             let mut k = [0u8; 32];
             ring::rand::SystemRandom::new().fill(&mut k).map_err(|_| "Couldn't create a vault key.".to_string())?;
-            secret_set(VAULT_KEY_ACCOUNT, &data_encoding::BASE64.encode(&k))?;
+            let mut b64 = data_encoding::BASE64.encode(&k);
+            let res = secret_set(VAULT_KEY_ACCOUNT, &b64);
+            crate::credentials::wipe(&mut b64);
+            if let Err(e) = res {
+                zeroize_slice(&mut k);
+                return Err(e);
+            }
             k
         }
         None => return Err("The vault key is missing from the system keychain.".into()),
@@ -847,36 +1243,89 @@ fn seal_key(key: &[u8; 32]) -> Result<ring::aead::LessSafeKey, String> {
     ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).map(ring::aead::LessSafeKey::new).map_err(|_| "The vault key can't be used.".to_string())
 }
 
-/// Encrypts a private key for the vault file: `"v1:" + BASE64(nonce[12] || ciphertext+tag)`.
-/// Creates the vault key on first use; fails when the system keychain isn't available.
-pub fn seal(plain: &str) -> Result<String, String> {
+fn seal_with_aad(plain: &str, aad: &[u8], prefix: &str) -> Result<String, String> {
     use ring::rand::SecureRandom;
-    let key = seal_key(&vault_key(true)?)?;
+    let mut raw_key = vault_key(true)?;
+    let key_res = seal_key(&raw_key);
+    zeroize_slice(&mut raw_key);
+    let key = key_res?;
     let mut nonce = [0u8; 12];
     ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| "Couldn't encrypt the key.".to_string())?;
     let mut data = plain.as_bytes().to_vec();
-    key.seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(SEAL_AAD), &mut data)
-        .map_err(|_| "Couldn't encrypt the key.".to_string())?;
+    if key
+        .seal_in_place_append_tag(ring::aead::Nonce::assume_unique_for_key(nonce), ring::aead::Aad::from(aad), &mut data)
+        .is_err()
+    {
+        crate::credentials::wipe_bytes(&mut data);
+        return Err("Couldn't encrypt the key.".to_string());
+    }
     let mut out = nonce.to_vec();
     out.extend_from_slice(&data);
-    Ok(format!("{SEAL_PREFIX}{}", data_encoding::BASE64.encode(&out)))
+    Ok(format!("{prefix}{}", data_encoding::BASE64.encode(&out)))
+}
+
+fn open_with_aad(body: &str, aad: &[u8]) -> Result<String, String> {
+    let mut raw = data_encoding::BASE64.decode(body.as_bytes()).map_err(|_| "The encrypted key is damaged.".to_string())?;
+    // A 12-byte nonce and a 16-byte tag at least.
+    if raw.len() < 28 {
+        crate::credentials::wipe_bytes(&mut raw);
+        return Err("The encrypted key is damaged.".into());
+    }
+    let mut raw_key = vault_key(false)?;
+    let key_res = seal_key(&raw_key);
+    zeroize_slice(&mut raw_key);
+    let key = key_res?;
+    let result = {
+        let (nonce, data) = raw.split_at_mut(12);
+        match ring::aead::Nonce::try_assume_unique_for_key(nonce) {
+            Ok(nonce) => match key.open_in_place(nonce, ring::aead::Aad::from(aad), data) {
+                Ok(plain) => std::str::from_utf8(plain).map(str::to_string).map_err(|_| "The decrypted key isn't text.".to_string()),
+                Err(_) => Err("Can't decrypt: the vault key in the system keychain doesn't match.".to_string()),
+            },
+            Err(_) => Err("The encrypted key is damaged.".to_string()),
+        }
+    };
+    crate::credentials::wipe_bytes(&mut raw);
+    result
+}
+
+/// Encrypts a private key for the vault file: `"v1:" + BASE64(nonce[12] || ciphertext+tag)`.
+/// Creates the vault key on first use; fails when the system keychain isn't available.
+pub fn seal(plain: &str) -> Result<String, String> {
+    seal_with_aad(plain, SEAL_AAD, SEAL_PREFIX)
 }
 
 /// Decrypts what `seal` made. Never creates a vault key.
 pub fn open(sealed: &str) -> Result<String, String> {
     let body = sealed.strip_prefix(SEAL_PREFIX).ok_or("The encrypted key has an unknown format.")?;
-    let mut raw = data_encoding::BASE64.decode(body.as_bytes()).map_err(|_| "The encrypted key is damaged.".to_string())?;
-    // A 12-byte nonce and a 16-byte tag at least.
-    if raw.len() < 28 {
-        return Err("The encrypted key is damaged.".into());
+    open_with_aad(body, SEAL_AAD)
+}
+
+/// Encrypts `plain` with domain-separated AAD (`"termai-{domain}-v2"`, prefix `"enc2:"`).
+pub fn seal_for(domain: &str, plain: &str) -> Result<String, String> {
+    let d = domain.trim();
+    if d.is_empty() {
+        return Err("Invalid encryption domain.".into());
     }
-    let key = seal_key(&vault_key(false)?)?;
-    let (nonce, data) = raw.split_at_mut(12);
-    let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| "The encrypted key is damaged.".to_string())?;
-    let plain = key
-        .open_in_place(nonce, ring::aead::Aad::from(SEAL_AAD), data)
-        .map_err(|_| "Can't decrypt: the vault key in the system keychain doesn't match.".to_string())?;
-    String::from_utf8(plain.to_vec()).map_err(|_| "The decrypted key isn't text.".to_string())
+    let aad = format!("termai-{d}-v2");
+    seal_with_aad(plain, aad.as_bytes(), SEAL_PREFIX_V2)
+}
+
+/// Decrypts `ct` sealed with [`seal_for`] for `domain`. Also seamlessly opens legacy
+/// `"v1:"` ciphertexts sealed with [`seal`] for backward compatibility.
+pub fn open_for(domain: &str, ct: &str) -> Result<String, String> {
+    let d = domain.trim();
+    if d.is_empty() {
+        return Err("Invalid encryption domain.".into());
+    }
+    if let Some(body) = ct.strip_prefix(SEAL_PREFIX_V2) {
+        let aad = format!("termai-{d}-v2");
+        open_with_aad(body, aad.as_bytes())
+    } else if ct.starts_with(SEAL_PREFIX) {
+        open(ct)
+    } else {
+        Err("The encrypted key has an unknown format.".into())
+    }
 }
 
 pub fn now_secs() -> u64 {
@@ -1033,5 +1482,169 @@ mod migrate_tests {
         assert_eq!(ai.model_choices(), ["gpt-4o-mini"]);
         ai.tick_model("y", true);
         assert_eq!((ai.openai_model.as_str(), ai.model_choices()), ("y", vec!["y"]));
+    }
+
+    #[test]
+    fn ssh_key_debug_redacts_private_key() {
+        let k = SshKey { label: "prod".into(), private_key: PEM.into(), private_key_enc: "v1:secretblob".into(), ..Default::default() };
+        let dbg = format!("{k:?}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
+        assert!(!dbg.contains("OPENSSH"), "{dbg}");
+        assert!(!dbg.contains("b3BlbnNzaC1rZXk"), "{dbg}");
+        assert!(!dbg.contains("secretblob"), "{dbg}");
+    }
+
+    #[test]
+    fn seal_for_domain_separation_and_legacy_v1_compat() {
+        let ct = seal_for("agent-backup", PEM).unwrap();
+        assert!(ct.starts_with("enc2:"));
+        assert_eq!(open_for("agent-backup", &ct).unwrap(), PEM);
+        // Different domain cannot open enc2 ciphertext.
+        assert!(open_for("ssh-key", &ct).is_err());
+        // Legacy v1: ciphertexts still open through both open() and open_for().
+        let legacy = seal(PEM).unwrap();
+        assert!(legacy.starts_with("v1:"));
+        assert_eq!(open(&legacy).unwrap(), PEM);
+        assert_eq!(open_for("agent-backup", &legacy).unwrap(), PEM);
+    }
+
+    #[test]
+    fn write_private_handles_markdown_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("termai-write-private-{}", uuid::Uuid::new_v4()));
+        let md = dir.join("transcript.md");
+        write_private(&md, b"# hello\n").unwrap();
+        assert_eq!(std::fs::read(&md).unwrap(), b"# hello\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_export_and_import_round_trip() {
+        let mut v = Vault {
+            hosts: vec![Host { label: "web-01".into(), address: "10.0.1.11".into(), ..Default::default() }],
+            keys: vec![SshKey { label: "deploy".into(), private_key: PEM.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        v.unseal_keys();
+
+        // Plain export still imports seamlessly without a passphrase.
+        let plain = v.export_json().unwrap();
+        assert!(!Vault::is_encrypted_export(&plain));
+        let imported_plain = Vault::import_json_or_encrypted(&plain, None).unwrap();
+        assert_eq!(imported_plain.keys[0].private_key, PEM);
+
+        // Encrypted export hides private keys and requires the passphrase to import.
+        let enc = v.export_encrypted_json("correct horse battery staple").unwrap();
+        assert!(Vault::is_encrypted_export(&enc));
+        assert!(!enc.contains("OPENSSH"));
+        assert!(!enc.contains("web-01"));
+        assert!(Vault::import_json_or_encrypted(&enc, None).is_err());
+        assert!(Vault::import_json_or_encrypted(&enc, Some("wrong-passphrase")).is_err());
+        let imported = Vault::import_json_or_encrypted(&enc, Some("correct horse battery staple")).unwrap();
+        assert_eq!(imported.hosts[0].label, "web-01");
+        assert_eq!(imported.keys[0].private_key, PEM);
+        assert!(imported.keys[0].private_key_enc.is_empty());
+    }
+
+    #[test]
+    fn known_host_algorithm_serde_compat() {
+        let legacy: KnownHost = serde_json::from_str(r#"{"host":"web","port":22,"fingerprint":"SHA256:abc"}"#).unwrap();
+        assert_eq!((legacy.host.as_str(), legacy.port, legacy.algorithm.as_str(), legacy.fingerprint.as_str()), ("web", 22, "", "SHA256:abc"));
+        let multi: KnownHost = serde_json::from_str(r#"{"host":"web","port":22,"algorithm":"ssh-ed25519","fingerprint":"SHA256:def"}"#).unwrap();
+        assert_eq!(multi.algorithm, "ssh-ed25519");
+    }
+
+    #[test]
+    fn encrypted_import_rejects_excessive_or_weak_pbkdf2_iterations() {
+        let make = |iters: u32| {
+            serde_json::json!({
+                "format": EXPORT_FORMAT,
+                "kdf": EXPORT_KDF,
+                "iterations": iters,
+                "salt": data_encoding::BASE64.encode(&[1u8; 16]),
+                "nonce": data_encoding::BASE64.encode(&[2u8; 12]),
+                "ciphertext": data_encoding::BASE64.encode(&[3u8; 32]),
+            })
+            .to_string()
+        };
+        assert!(Vault::import_json_or_encrypted(&make(EXPORT_PBKDF2_MAX_ITERS + 1), Some("pw")).is_err());
+        assert!(Vault::import_json_or_encrypted(&make(10_000_000), Some("pw")).is_err());
+        assert!(Vault::import_json_or_encrypted(&make(EXPORT_PBKDF2_MIN_ITERS - 1), Some("pw")).is_err());
+    }
+
+    /// Another process that keeps running until it is killed.
+    fn helper_process() -> std::process::Child {
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "120", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("120");
+            c
+        };
+        c.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
+    #[test]
+    fn revision_follows_every_change() {
+        let mut v = Vault::sample();
+        let r = v.revision().unwrap();
+        assert_eq!(v.clone().revision().unwrap(), r);
+        v.settings.font_size += 1.0;
+        let r2 = v.revision().unwrap();
+        assert_ne!(r2, r);
+        v.hosts[0].label.push('x');
+        assert_ne!(v.revision().unwrap(), r2);
+    }
+
+    #[test]
+    fn cleanup_stale_temp_files_removes_only_foreign_temp_pattern() {
+        let dir = std::env::temp_dir().join(format!("termai-cleanup-tmp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A process that has ended, one that is running and ids that can't be checked.
+        let dead_pid = {
+            let mut child = helper_process();
+            let pid = child.id();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            pid
+        };
+        let mut running = helper_process();
+        let other_pid = dead_pid;
+        let stale1 = dir.join(format!(".vault.json.{other_pid}.0.tmp"));
+        let stale2 = dir.join(format!(".transcript.md.{other_pid}.42.tmp"));
+        let own_tmp = dir.join(format!(".vault.json.{}.0.tmp", std::process::id()));
+        let keep_vault = dir.join("vault.json");
+        let keep_other = dir.join(".vault.json.tmp");
+        let keep_bak = dir.join(format!(".vault.json.{other_pid}.0.tmp.bak"));
+        let active = dir.join(format!(".vault.json.{}.0.tmp", running.id()));
+        let unknown = dir.join(".vault.json.0.0.tmp");
+        let young = dir.join(format!(".vault.json.{dead_pid}.7.tmp"));
+        let future = dir.join(format!(".vault.json.{dead_pid}.8.tmp"));
+        let write_aged = |p: &Path, t: std::time::SystemTime| {
+            std::fs::write(p, b"data").unwrap();
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        for p in [&stale1, &stale2, &own_tmp, &keep_vault, &keep_other, &keep_bak, &active, &unknown] {
+            write_aged(p, now - STALE_TEMP_AGE * 2);
+        }
+        write_aged(&young, now);
+        write_aged(&future, now + STALE_TEMP_AGE * 2);
+        assert!(process_is_gone(dead_pid) && !process_is_gone(running.id()) && !process_is_gone(std::process::id()));
+        cleanup_stale_temp_files(&dir);
+        running.kill().unwrap();
+        running.wait().unwrap();
+        assert!(!stale1.exists());
+        assert!(!stale2.exists());
+        assert!(active.exists(), "another running TermAI's file must stay");
+        assert!(unknown.exists() && young.exists() && future.exists());
+        assert!(own_tmp.exists());
+        assert!(keep_vault.exists());
+        assert!(keep_other.exists());
+        assert!(keep_bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,8 @@ dist, version, build, notes_file, repo = sys.argv[1:6]
 FILES = {
     "windows-x86_64-exe": f"termai-{version}-windows-x86_64.exe",
     "windows-x86_64-zip": f"termai-{version}-windows-x86_64.zip",
+    "windows-aarch64-exe": f"termai-{version}-windows-aarch64.exe",
+    "windows-aarch64-zip": f"termai-{version}-windows-aarch64.zip",
     "linux-x86_64-bin": f"termai-{version}-linux-x86_64",
     "linux-x86_64-tar": f"termai-{version}-linux-x86_64.tar.gz",
     "linux-x86_64-appimage": f"TermAI-{version}-x86_64.AppImage",

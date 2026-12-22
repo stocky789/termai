@@ -59,6 +59,12 @@ pub(crate) enum Act {
     ShowThread(u64),
     /// Stop what another thread's agent runs in this one.
     StopRemote,
+    /// Queued follow-up message actions (ai_bar.rs).
+    QueueRemove(usize),
+    QueueEdit(usize),
+    QueueMoveUp(usize),
+    QueueClear,
+    QueueSendNow,
 }
 
 /// Feeds the pointer to the pane router, hands egui focus over when the active pane
@@ -139,18 +145,24 @@ pub(crate) fn activate_pane(ctx: &egui::Context, s: &mut crate::app::Session, p:
 
 impl App {
     pub fn session_ui(&mut self, ui: &mut egui::Ui, id: u64) {
+        let Some(sidx) = self.sessions.iter().position(|s| s.id == id) else { return };
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
-        let theme_name = {
-            let s = self.sessions.iter().find(|s| s.id == id).unwrap();
-            s.host_id
-                .as_ref()
-                .and_then(|h| self.vault.hosts.iter().find(|x| &x.id == h))
-                .and_then(|h| h.theme.clone())
-                .unwrap_or_else(|| self.vault.settings.theme.clone())
+        let theme = {
+            let name = self.sessions[sidx]
+                .host_id
+                .as_deref()
+                .and_then(|h| self.vault.hosts.iter().find(|x| x.id == h))
+                .and_then(|h| h.theme.as_deref())
+                .unwrap_or(&self.vault.settings.theme);
+            term::theme_by_name(name)
         };
-        let theme = term::theme_by_name(&theme_name);
-        let snippets: Vec<(String, String)> = self.vault.snippets.iter().map(|s| (s.label.clone(), s.script.clone())).collect();
+        // Snippets are only shown in the Shell bar; skip cloning them in AI mode.
+        let snippets: Vec<(String, String)> = if !self.sessions[sidx].term.view.ai_mode && !self.vault.snippets.is_empty() {
+            self.vault.snippets.iter().map(|s| (s.label.clone(), s.script.clone())).collect()
+        } else {
+            Vec::new()
+        };
         // Shown as the organization's policy enforces them (never saved that way).
         let ai_settings = crate::policy::get().effective(&self.vault.settings.ai);
         let engine = ai_settings.agent_engine.clone();
@@ -159,17 +171,14 @@ impl App {
         // Which pane gets the keyboard this frame (focus.rs).
         let overlay = self.overlay_open(&ctx);
         let demo_pane = if self.demo { crate::focus::demo_pane() } else { None };
-        let keys_to_term = {
-            let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
-            route_panes(&ctx, s, overlay, demo_pane)
-        };
+        let keys_to_term = route_panes(&ctx, &mut self.sessions[sidx], overlay, demo_pane);
         let mut tenv = crate::termview::TermEnv::from_app(self, id, &theme, &snippets, now);
         // The @ list's threads, once an "@" is typed in the AI input (mentions.rs).
-        let mention_cands = if self.sessions.iter().any(|s| s.id == id && s.chat_input.contains('@')) { self.mention_cands(Some(id), false) } else { vec![] };
+        let mention_cands = if self.sessions[sidx].chat_input.contains('@') { self.mention_cands(Some(id), false) } else { vec![] };
         tenv.keys = keys_to_term;
         let mut tacts: Vec<crate::termview::TAct> = vec![];
-        let s = self.sessions.iter_mut().find(|s| s.id == id).unwrap();
         let prompt = self.host_keys.iter().find(|(sid, _)| *sid == id).map(|(_, p)| (p.algorithm.clone(), p.fingerprint.clone(), p.previous.clone()));
+        let s = &mut self.sessions[sidx];
         // A thread that came back with a conversation keeps showing it while it connects.
         let show_card = !s.is_local && s.paused.is_none() && (prompt.is_some() || s.auth_prompt.is_some() || (!s.ever_connected && !s.thread.restored));
 
@@ -213,7 +222,10 @@ impl App {
                 Act::Reconnect => self.reconnect(id, &ctx),
                 Act::ReconnectTo(to) => self.reconnect_to(id, to, &ctx),
                 Act::Close => self.close_session(id),
-                Act::ClearChat => self.new_chat(id),
+                Act::ClearChat => {
+                    self.new_chat(id);
+                    self.clear_chat_queue(id);
+                }
                 Act::ExportTranscript => self.export_session_transcript(id, &ctx),
                 Act::Copied => self.toast(&ctx, "Copied to the clipboard"),
                 Act::HostKey(d) => self.answer_host_key(id, d, &ctx),
@@ -257,6 +269,11 @@ impl App {
                     }
                 }
                 Act::StopRemote => self.cross_stop_in(id, &ctx),
+                Act::QueueRemove(i) => self.queue_remove(id, i),
+                Act::QueueEdit(i) => self.queue_edit(id, i),
+                Act::QueueMoveUp(i) => self.queue_move_up(id, i),
+                Act::QueueClear => self.clear_chat_queue(id),
+                Act::QueueSendNow => self.queue_send_now(id, &ctx),
             }
         }
         self.apply_term_acts(id, tacts, &ctx);
@@ -680,6 +697,7 @@ mod tests {
                     line_height: 1.2,
                     blink: false,
                     copy_on_select: false,
+                    osc52_clipboard: false,
                     now: t,
                     snippets: &[],
                     host_blocks: None,

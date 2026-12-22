@@ -50,6 +50,9 @@ const HIDDEN: &[&str] = &[MARK_SH, MARK_PS, MARK_STATUS];
 
 /// Removes TermAI's marker text from copied or AI-bound text.
 pub fn without_markers(s: &str) -> String {
+    if !s.contains("7717") {
+        return s.to_string();
+    }
     let mut out = s.to_string();
     for h in HIDDEN {
         out = out.replace(h, "");
@@ -59,7 +62,17 @@ pub fn without_markers(s: &str) -> String {
 
 pub const DEFAULT_THEME: &str = "TermAI Dark";
 
+/// Cached static list of built-in themes (built once per process).
+pub fn themes_slice() -> &'static [Theme] {
+    static THEMES: std::sync::OnceLock<Vec<Theme>> = std::sync::OnceLock::new();
+    THEMES.get_or_init(build_themes).as_slice()
+}
+
 pub fn themes() -> Vec<Theme> {
+    themes_slice().to_vec()
+}
+
+fn build_themes() -> Vec<Theme> {
     // Glass themes: `glass` is the window's tint (its alpha = how much of the blurred
     // desktop it hides) and `bg` the same colour, opaque, for where glass is off.
     let glass = |r: u8, g: u8, b: u8, a: u8| Some(Color32::from_rgba_unmultiplied(r, g, b, a));
@@ -279,7 +292,7 @@ pub fn themes() -> Vec<Theme> {
 }
 
 pub fn theme_by_name(name: &str) -> Theme {
-    let all = themes();
+    let all = themes_slice();
     all.iter().find(|t| t.name == name).or_else(|| all.iter().find(|t| t.name == DEFAULT_THEME)).cloned().unwrap_or_else(|| all[0].clone())
 }
 
@@ -429,24 +442,173 @@ pub fn cwd_from_url(url: &str) -> Option<String> {
     (!p.is_empty()).then_some(p)
 }
 
+/// Maximum decoded payload accepted from an OSC 52 clipboard write (256 KiB).
+const OSC52_MAX_BYTES: usize = 256 * 1024;
+/// Maximum OSC 8 hyperlink spans retained per terminal.
+const OSC8_LINKS_CAP: usize = 2000;
+
+/// An OSC 8 hyperlink span recorded in absolute terminal coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Osc8Span {
+    pub url: String,
+    pub start_abs: i64,
+    pub start_col: u16,
+    pub end_abs: i64,
+    pub end_col: u16,
+}
+
+fn is_safe_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 4096 || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = u.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+fn osc_rgb(col: Color32) -> String {
+    let dup = |v: u8| ((v as u16) << 8) | (v as u16);
+    format!("rgb:{:04x}/{:04x}/{:04x}", dup(col.r()), dup(col.g()), dup(col.b()))
+}
+
+fn decode_osc52(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return Some(String::new());
+    }
+    // Base64 expands by ~4/3; reject huge payloads before allocating.
+    if data.len() > OSC52_MAX_BYTES * 4 / 3 + 16 {
+        return None;
+    }
+    let clean: Vec<u8> = data.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() > OSC52_MAX_BYTES * 4 / 3 + 4 {
+        return None;
+    }
+    let decoded = if clean.len().is_multiple_of(4) {
+        data_encoding::BASE64.decode(&clean).ok()?
+    } else {
+        let trimmed = clean.iter().copied().take_while(|&b| b != b'=').collect::<Vec<_>>();
+        data_encoding::BASE64_NOPAD.decode(&trimmed).ok()?
+    };
+    if decoded.len() > OSC52_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// vt100 callbacks: records shell-integration markers at the exact cursor position
-/// they arrived at, and counts rows dropped off the top of the scrollback so rows
-/// can be numbered absolutely.
-#[derive(Default)]
+/// they arrived at, answers terminal queries (DSR/DA1/DA2/XTVERSION/OSC 10/11) at
+/// the exact stream point, handles OSC 52 clipboard writes and OSC 8 hyperlinks, and
+/// counts rows dropped off the top of the scrollback so rows can be numbered absolutely.
 pub struct Hooks {
     /// Rows that left the scrollback for good (capacity reached or erased with CSI 3 J).
     pub evicted: i64,
     pub marks: Vec<Mark>,
+    pub replies: Vec<u8>,
+    pub pending_clipboard: Option<String>,
+    pub links: Vec<Osc8Span>,
+    active_link: Option<(String, i64, u16)>,
+    pub theme_fg: Color32,
+    pub theme_bg: Color32,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        let def = theme_by_name(DEFAULT_THEME);
+        Self {
+            evicted: 0,
+            marks: Vec::new(),
+            replies: Vec::new(),
+            pending_clipboard: None,
+            links: Vec::new(),
+            active_link: None,
+            theme_fg: def.fg,
+            theme_bg: def.bg,
+        }
+    }
 }
 
 impl vt100::Callbacks for Hooks {
+    fn copy_to_clipboard(&mut self, _screen: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Some(text) = decode_osc52(data) {
+            self.pending_clipboard = Some(text);
+        }
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i2.is_some() {
+            return;
+        }
+        let p0 = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+        match (i1, c) {
+            // DSR: Cursor Position Report (\x1b[6n) at the exact stream position.
+            (None, 'n') if p0 == 6 => {
+                let (r, col) = screen.cursor_position();
+                self.replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, col + 1).as_bytes());
+            }
+            // DSR: Device Status Report (\x1b[5n).
+            (None, 'n') if p0 == 5 => {
+                self.replies.extend_from_slice(b"\x1b[0n");
+            }
+            // DA1: Primary Device Attributes (\x1b[c or \x1b[0c).
+            (None, 'c') if p0 == 0 && params.len() <= 1 => {
+                self.replies.extend_from_slice(b"\x1b[?62;22c");
+            }
+            // DA2: Secondary Device Attributes (\x1b[>c or \x1b[>0c).
+            (Some(b'>'), 'c') if p0 == 0 && params.len() <= 1 => {
+                self.replies.extend_from_slice(b"\x1b[>0;10;1c");
+            }
+            // XTVERSION (\x1b[>q or \x1b[>0q).
+            (Some(b'>'), 'q') if p0 == 0 && params.len() <= 1 => {
+                self.replies.extend_from_slice(b"\x1bP>|TermAI\x1b\\");
+            }
+            _ => {}
+        }
+    }
+
     fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            [b"10", b"?"] => {
+                self.replies.extend_from_slice(format!("\x1b]10;{}\x1b\\", osc_rgb(self.theme_fg)).as_bytes());
+                return;
+            }
+            [b"11", b"?"] => {
+                self.replies.extend_from_slice(format!("\x1b]11;{}\x1b\\", osc_rgb(self.theme_bg)).as_bytes());
+                return;
+            }
+            _ => {}
+        }
+        if matches!(params.first().copied(), Some(b"8")) {
+            let (r, col) = screen.cursor_position();
+            let abs = self.evicted + screen.scrollback_len() as i64 + r as i64;
+            if let Some((url, start_abs, start_col)) = self.active_link.take() {
+                if (abs, col) > (start_abs, start_col) {
+                    self.links.push(Osc8Span { url, start_abs, start_col, end_abs: abs, end_col: col });
+                }
+            }
+            let uri = params
+                .get(2..)
+                .map(|rest| rest.iter().map(|p| String::from_utf8_lossy(p)).collect::<Vec<_>>().join(";"))
+                .unwrap_or_default();
+            let uri = uri.trim();
+            if !uri.is_empty() && is_safe_url(uri) {
+                self.active_link = Some((uri.to_string(), abs, col));
+            }
+            return;
+        }
         if let Some(kind) = parse_osc(params) {
             let (r, c) = screen.cursor_position();
             let abs = self.evicted + screen.scrollback_len() as i64 + r as i64;
             self.marks.push(Mark { kind, abs, col: c, alt: screen.alternate_screen() });
         }
     }
+
     fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
         if !alternate_screen {
             self.evicted += 1;
@@ -617,9 +779,45 @@ pub struct Terminal {
     pub exits: u64,
     pub last_exit: Option<i32>,
     text_carry: Vec<u8>,
-    query_carry: Vec<u8>,
-    /// Answers to send back to the program (see answer_queries).
+    clear_carry: Vec<u8>,
+    /// Answers to send back to the program (DSR, DA1/DA2, XTVERSION, OSC 10/11).
     pub replies: Vec<u8>,
+    /// Pending OSC 52 clipboard write, copied to the system clipboard on next draw.
+    pub pending_clipboard: Option<String>,
+    /// OSC 8 hyperlink spans recorded in absolute terminal coordinates.
+    osc8_links: Vec<Osc8Span>,
+    /// Active mouse button held while mouse protocol forwarding is enabled: (button, col, row).
+    mouse_down: Option<(u8, u16, u16)>,
+    /// Last screen cell reported for AnyMotion mouse protocol.
+    last_mouse_cell: Option<(u16, u16)>,
+    /// True while a Shift+drag local selection is in progress during mouse reporting.
+    shift_selecting: bool,
+    /// Active IME preedit text while composing CJK / dead-key characters.
+    ime_preedit: String,
+    /// Terminal output / scrollback search state (Ctrl+Shift+F / Cmd+F).
+    pub search_open: bool,
+    pub search_query: String,
+    /// Logical matches as `(start_abs, start_col, end_col_on_start_row)` in ascending order.
+    pub search_matches: Vec<(i64, u16, u16)>,
+    /// All per-row highlight spans `(abs_row, col_start, col_end, match_idx)` sorted by `(abs_row, col_start)`.
+    pub(crate) search_spans: Vec<(i64, u16, u16, usize)>,
+    pub search_current: usize,
+    /// Anchored `(start_abs, start_col)` of the current match so it survives rescans and eviction.
+    search_anchor: Option<(i64, u16)>,
+    search_focus: bool,
+    search_dirty: bool,
+    /// Last `now` (seconds) when `update_search` ran, for throttling rescans while streaming.
+    search_last_scan: f64,
+    /// Cached scan metadata so streaming output can incrementally scan only new / live rows.
+    search_scanned_query: String,
+    search_scanned_alt: bool,
+    search_scanned_cols: u16,
+    search_scanned_clears: u32,
+    search_scanned_rewrapped: u32,
+    /// Exclusive upper bound of immutable scrollback already scanned, or `None` for a full scan.
+    search_scanned_until: Option<i64>,
+    /// Cached `blockfmt::Table` layout per `block_id -> (cols, budget, lines)`.
+    table_cache: std::sync::Mutex<std::collections::HashMap<u64, (u16, usize, std::sync::Arc<Vec<crate::blockfmt::TLine>>)>>,
     /// Shell integration: OSC 133 markers have been seen in this session.
     pub integration: bool,
     /// When the last OSC 133 marker arrived (to notice nested shells without hooks).
@@ -680,6 +878,12 @@ const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 3;
 /// Seconds a new width must hold before the history is rewrapped to it.
 const RESIZE_SETTLE: f64 = 0.12;
+/// Maximum number of (newest) search matches kept per terminal.
+const SEARCH_MAX_MATCHES: usize = 10_000;
+/// Minimum seconds between search rescans while output is streaming with an unchanged query.
+const SEARCH_RESCAN_INTERVAL: f64 = 0.15;
+/// Rows scanned per bottom-up chunk during search.
+const SEARCH_CHUNK_ROWS: i64 = 512;
 
 /// One rewrap of the history to a new width (`Terminal::rewrap`): where each old
 /// row's text went.
@@ -805,8 +1009,30 @@ impl Terminal {
             exits: 0,
             last_exit: None,
             text_carry: Vec::new(),
-            query_carry: Vec::new(),
+            clear_carry: Vec::new(),
             replies: Vec::new(),
+            pending_clipboard: None,
+            osc8_links: Vec::new(),
+            mouse_down: None,
+            last_mouse_cell: None,
+            shift_selecting: false,
+            ime_preedit: String::new(),
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_spans: Vec::new(),
+            search_current: 0,
+            search_anchor: None,
+            search_focus: false,
+            search_dirty: false,
+            search_last_scan: -1.0,
+            search_scanned_query: String::new(),
+            search_scanned_alt: false,
+            search_scanned_cols: 0,
+            search_scanned_clears: 0,
+            search_scanned_rewrapped: 0,
+            search_scanned_until: None,
+            table_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             integration: false,
             last_mark_at: 0.0,
             cwd: None,
@@ -826,47 +1052,294 @@ impl Terminal {
         }
     }
 
-    /// Answers the terminal queries programs send (cursor position, device
-    /// attributes). Windows' pseudo-terminal waits for the cursor answer at start.
-    fn answer_queries(&mut self, bytes: &[u8]) {
-        let mut q = std::mem::take(&mut self.query_carry);
-        q.extend_from_slice(bytes);
-        let mut i = 0;
-        let mut consumed = 0;
-        while i < q.len() {
-            if q[i] == 0x1b && q.get(i + 1) == Some(&b'[') {
-                let rest = &q[i + 2..];
-                if rest.starts_with(b"6n") {
-                    let (r, c) = self.parser.screen().cursor_position();
-                    self.replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
-                    i += 4;
-                    consumed = i;
-                    continue;
-                }
-                if rest.starts_with(b"5n") {
-                    self.replies.extend_from_slice(b"\x1b[0n");
-                    i += 4;
-                    consumed = i;
-                    continue;
-                }
-                if rest.starts_with(b"c") || rest.starts_with(b"0c") {
-                    self.replies.extend_from_slice(b"\x1b[?62;22c");
-                    i += if rest.starts_with(b"c") { 3 } else { 4 };
-                    consumed = i;
-                    continue;
-                }
+    /// Updates the theme foreground/background colors reported to OSC 10 / OSC 11 queries.
+    pub fn set_theme_colors(&mut self, fg: Color32, bg: Color32) {
+        let cb = self.parser.callbacks_mut();
+        cb.theme_fg = fg;
+        cb.theme_bg = bg;
+    }
+
+    /// Whether the running program has enabled xterm mouse protocol reporting.
+    pub fn mouse_reporting(&self) -> bool {
+        self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+    }
+
+    /// Opens the terminal output / scrollback search bar (prefilling with any short
+    /// single-line selection).
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_focus = true;
+        if let Some(sel) = self.selection_text() {
+            let trimmed = sel.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 80 {
+                self.search_query = trimmed.to_string();
             }
-            i += 1;
         }
-        // Keep the last few bytes in case a query is split across reads.
-        let from = q.len().saturating_sub(3).max(consumed).min(q.len());
-        self.query_carry = q[from..].to_vec();
-        if self.query_carry.contains(&0x1b) {
-            let p = self.query_carry.iter().position(|&b| b == 0x1b).unwrap();
-            self.query_carry.drain(..p);
+        self.search_anchor = None;
+        self.search_scanned_until = None;
+        self.search_dirty = true;
+        self.update_search();
+        if !self.search_matches.is_empty() {
+            self.scroll_to_match(self.search_current);
+        }
+    }
+
+    /// Closes the terminal search bar and clears highlighted matches.
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_focus = false;
+        self.search_matches.clear();
+        self.search_spans.clear();
+        self.search_current = 0;
+        self.search_anchor = None;
+        self.search_dirty = false;
+        self.search_scanned_until = None;
+    }
+
+    /// Jumps to the next (newer) search match, wrapping around.
+    pub fn search_next(&mut self) {
+        if self.search_dirty {
+            self.update_search();
+        }
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.search_current = (self.search_current + 1) % self.search_matches.len();
+        let m = self.search_matches[self.search_current];
+        self.search_anchor = Some((m.0, m.1));
+        self.scroll_to_match(self.search_current);
+    }
+
+    /// Jumps to the previous (older) search match, wrapping around.
+    pub fn search_prev(&mut self) {
+        if self.search_dirty {
+            self.update_search();
+        }
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let n = self.search_matches.len();
+        self.search_current = (self.search_current + n - 1) % n;
+        let m = self.search_matches[self.search_current];
+        self.search_anchor = Some((m.0, m.1));
+        self.scroll_to_match(self.search_current);
+    }
+
+    /// Recomputes `search_matches` across scrollback and live rows (case-insensitive).
+    pub fn update_search(&mut self) {
+        self.update_search_at(self.last_output);
+    }
+
+    /// Recomputes `search_matches` at timestamp `now`, incrementally scanning only
+    /// newly scrolled / live rows when possible, joining soft-wrapped runs, stripping
+    /// hidden shell-integration markers, and retaining the newest `SEARCH_MAX_MATCHES`.
+    fn update_search_at(&mut self, now: f64) {
+        self.search_dirty = false;
+        self.search_last_scan = now;
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_spans.clear();
+            self.search_current = 0;
+            self.search_anchor = None;
+            self.search_scanned_query.clear();
+            self.search_scanned_until = None;
+            return;
+        }
+        let needle = self.search_query.to_lowercase();
+        let alt = self.parser.screen().alternate_screen();
+        let cols = self.cols;
+        let query_same = self.search_scanned_query == needle && self.search_scanned_alt == alt;
+        let prev_anchor = if query_same {
+            self.search_matches
+                .get(self.search_current)
+                .map(|&(a, c, _)| (a, c))
+                .or(self.search_anchor)
         } else {
-            self.query_carry.clear();
+            None
+        };
+
+        if alt {
+            let top = self.base_abs();
+            let screen = self.parser.screen();
+            let rows: Vec<(i64, String, bool)> = screen
+                .rows(0, cols)
+                .enumerate()
+                .map(|(r, line)| (top + r as i64, line, screen.row_wrapped(r as u16)))
+                .collect();
+            let mut collected: Vec<Vec<(i64, u16, u16)>> = Vec::new();
+            collect_runs_newest_first(&rows, &needle, cols, SEARCH_MAX_MATCHES, &mut collected);
+            collected.reverse();
+            self.search_matches.clear();
+            self.search_spans.clear();
+            push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
+            self.search_scanned_query = needle;
+            self.search_scanned_alt = true;
+            self.search_scanned_cols = cols;
+            self.search_scanned_clears = self.clears;
+            self.search_scanned_rewrapped = self.rewrapped;
+            self.search_scanned_until = None;
+        } else {
+            let ev = self.parser.callbacks().evicted;
+            let base = self.base_abs();
+            let end = self.end_abs();
+            // Stable boundary: start of the wrapped run containing `base` (rows at or
+            // below `base` are on the live screen and can be rewritten in place).
+            let mut stable_end = base.max(ev);
+            let mut walked = 0usize;
+            while stable_end > ev && walked < 64 && self.abs_row_wrapped(stable_end - 1) {
+                stable_end -= 1;
+                walked += 1;
+            }
+            let can_incremental = !self.search_scanned_alt
+                && self.search_scanned_query == needle
+                && self.search_scanned_cols == cols
+                && self.search_scanned_clears == self.clears
+                && self.search_scanned_rewrapped == self.rewrapped;
+
+            if let Some(prev_stable) = self.search_scanned_until.filter(|_| can_incremental) {
+                // 1. Drop matches whose starting row was evicted from scrollback.
+                let ev_drop = self.search_matches.partition_point(|m| m.0 < ev);
+                if ev_drop > 0 {
+                    self.search_matches.drain(..ev_drop);
+                    self.search_spans.retain_mut(|s| {
+                        if s.3 < ev_drop {
+                            false
+                        } else {
+                            s.3 -= ev_drop;
+                            true
+                        }
+                    });
+                }
+                // 2. Drop matches in the mutable tail (`>= rescan_from`) and scan only that tail.
+                let rescan_from = prev_stable.max(ev);
+                let tail_start = self.search_matches.partition_point(|m| m.0 < rescan_from);
+                if tail_start < self.search_matches.len() {
+                    self.search_matches.truncate(tail_start);
+                    self.search_spans.retain(|s| s.3 < tail_start);
+                }
+                let mut collected = self.scan_search_range(rescan_from, end, &needle, SEARCH_MAX_MATCHES);
+                collected.reverse();
+                push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
+                if self.search_matches.len() > SEARCH_MAX_MATCHES {
+                    let drop_n = self.search_matches.len() - SEARCH_MAX_MATCHES;
+                    self.search_matches.drain(..drop_n);
+                    self.search_spans.retain_mut(|s| {
+                        if s.3 < drop_n {
+                            false
+                        } else {
+                            s.3 -= drop_n;
+                            true
+                        }
+                    });
+                }
+            } else {
+                let mut collected = self.scan_search_range(ev, end, &needle, SEARCH_MAX_MATCHES);
+                collected.reverse();
+                self.search_matches.clear();
+                self.search_spans.clear();
+                push_search_matches(&mut self.search_matches, &mut self.search_spans, collected);
+            }
+            self.search_scanned_query = needle;
+            self.search_scanned_alt = false;
+            self.search_scanned_cols = cols;
+            self.search_scanned_clears = self.clears;
+            self.search_scanned_rewrapped = self.rewrapped;
+            self.search_scanned_until = Some(stable_end);
         }
+
+        if self.search_matches.is_empty() {
+            self.search_current = 0;
+            self.search_anchor = None;
+        } else if let Some(anchor) = prev_anchor {
+            let idx = self.search_matches.partition_point(|&(a, c, _)| (a, c) < anchor);
+            self.search_current = idx.min(self.search_matches.len() - 1);
+            let m = self.search_matches[self.search_current];
+            self.search_anchor = Some((m.0, m.1));
+        } else {
+            self.search_current = self.search_matches.len() - 1;
+            let m = self.search_matches[self.search_current];
+            self.search_anchor = Some((m.0, m.1));
+        }
+    }
+
+    /// Returns whether absolute row `abs` is soft-wrapped onto `abs + 1`.
+    fn abs_row_wrapped(&mut self, abs: i64) -> bool {
+        if self.parser.screen().alternate_screen() {
+            return false;
+        }
+        let ev = self.parser.callbacks().evicted;
+        let len = self.parser.screen().scrollback_len() as i64;
+        let rows = self.rows as i64;
+        if abs < ev || abs >= ev + len + rows {
+            return false;
+        }
+        let idx = abs - ev;
+        let keep = self.parser.screen().scrollback();
+        let offset = if idx < len { (len - idx) as usize } else { 0 };
+        self.parser.screen_mut().set_scrollback(offset);
+        let top_idx = len - self.parser.screen().scrollback() as i64;
+        let r = idx - top_idx;
+        let wrapped = if (0..rows).contains(&r) {
+            self.parser.screen().row_wrapped(r as u16)
+        } else {
+            false
+        };
+        self.parser.screen_mut().set_scrollback(keep);
+        wrapped
+    }
+
+    /// Scans `scan_from..=scan_to` newest-first in chunks, returning up to `cap`
+    /// logical matches in newest-first order (each match is a non-empty list of
+    /// `(abs_row, col_start, col_end)` spans in ascending row order).
+    fn scan_search_range(&mut self, scan_from: i64, scan_to: i64, needle: &str, cap: usize) -> Vec<Vec<(i64, u16, u16)>> {
+        let mut collected = Vec::new();
+        if scan_to < scan_from || cap == 0 {
+            return collected;
+        }
+        let cols = self.cols;
+        let mut chunk_end = scan_to;
+        while chunk_end >= scan_from && collected.len() < cap {
+            let mut chunk_start = (chunk_end - SEARCH_CHUNK_ROWS + 1).max(scan_from);
+            let mut walked = 0usize;
+            while chunk_start > scan_from && walked < 64 && self.abs_row_wrapped(chunk_start - 1) {
+                chunk_start -= 1;
+                walked += 1;
+            }
+            let raw_rows = self.abs_rows(chunk_start, chunk_end);
+            if !raw_rows.is_empty() {
+                let rows: Vec<(i64, String, bool)> = raw_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (line, wrapped))| (chunk_start + i as i64, line, wrapped))
+                    .collect();
+                collect_runs_newest_first(&rows, needle, cols, cap, &mut collected);
+            }
+            if chunk_start <= scan_from {
+                break;
+            }
+            chunk_end = chunk_start - 1;
+        }
+        collected
+    }
+
+    fn scroll_to_match(&mut self, idx: usize) {
+        let Some(&(abs_row, _, _)) = self.search_matches.get(idx) else { return };
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let cursor = self.end_abs();
+        let folds = self.folds(cursor);
+        if let Some(f) = fold_at(&folds, abs_row) {
+            let bi = folds[f].block;
+            if let Some(b) = self.blocks.get_mut(bi) {
+                b.collapsed = Some(false);
+            }
+        }
+        let folds = self.folds(cursor);
+        let placed = self.placed(&folds, cursor);
+        let half = (self.rows as i32 / 2).max(1);
+        let bottom = step_pos(&folds, &placed, (abs_row, Some(0)), -half);
+        self.set_pos(bottom, &folds, &placed);
     }
 
     /// Rows ever dropped + rows in the scrollback (the absolute number of screen row 0).
@@ -917,33 +1390,78 @@ impl Terminal {
         self.ink_abs = ink;
     }
 
+    fn handle_clear_seq(&mut self, seq: &[u8], is_scrollback_clear: bool) {
+        let len0 = self.parser.screen().scrollback_len() as i64;
+        let ev0 = self.parser.callbacks().evicted;
+        self.parser.process(seq);
+        if !self.parser.screen().alternate_screen() {
+            if is_scrollback_clear {
+                let len1 = self.parser.screen().scrollback_len() as i64;
+                let dropped = (len0 - len1).max(0);
+                let already = self.parser.callbacks().evicted - ev0;
+                if dropped > already {
+                    self.parser.callbacks_mut().evicted += dropped - already;
+                }
+                self.search_scanned_until = None;
+            } else {
+                let top = self.base_abs();
+                self.blocks.retain(|b| b.prompt_abs < top);
+                self.osc8_links.retain(|l| l.end_abs < top);
+                self.clear_floor = top;
+                self.clears += 1;
+                self.search_scanned_until = None;
+            }
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8], now: f64) {
         // Clearing the scrollback (CSI 3 J) drops rows without the scroll callback, and
         // clearing the screen (CSI 2 J) blanks the blocks on it: handle both exactly
-        // where they happen.
+        // where they happen, including when split across read chunk boundaries.
         let mut rest = bytes;
+        if !self.clear_carry.is_empty() && !rest.is_empty() {
+            let need = 4 - self.clear_carry.len();
+            let take = need.min(rest.len());
+            let mut combined = self.clear_carry.clone();
+            combined.extend_from_slice(&rest[..take]);
+            if combined == b"\x1b[3J" || combined == b"\x1b[2J" {
+                let is_3j = combined == b"\x1b[3J";
+                self.clear_carry.clear();
+                self.handle_clear_seq(&rest[..take], is_3j);
+                rest = &rest[take..];
+            } else if is_clear_prefix(&combined) {
+                self.parser.process(rest);
+                self.clear_carry = combined;
+                rest = &[];
+            } else {
+                self.clear_carry.clear();
+            }
+        }
         while let Some(p) = find_clear(rest) {
             let (head, tail) = rest.split_at(p);
             self.parser.process(head);
             let seq = &tail[..4];
-            let len0 = self.parser.screen().scrollback_len() as i64;
-            self.parser.process(seq);
-            if !self.parser.screen().alternate_screen() {
-                if seq == b"\x1b[3J" {
-                    let len1 = self.parser.screen().scrollback_len() as i64;
-                    self.parser.callbacks_mut().evicted += len0 - len1;
-                } else {
-                    let top = self.base_abs();
-                    self.blocks.retain(|b| b.prompt_abs < top);
-                    self.clear_floor = top;
-                    self.clears += 1;
-                }
-            }
+            self.handle_clear_seq(seq, seq == b"\x1b[3J");
             rest = &tail[4..];
         }
-        self.parser.process(rest);
+        if !rest.is_empty() {
+            self.parser.process(rest);
+            self.clear_carry = trailing_clear_prefix(rest).to_vec();
+        }
+        // Drain in-stream terminal replies, OSC 52 clipboard writes, and OSC 8 hyperlinks.
+        {
+            let cb = self.parser.callbacks_mut();
+            if !cb.replies.is_empty() {
+                self.replies.append(&mut cb.replies);
+            }
+            if let Some(clip) = cb.pending_clipboard.take() {
+                self.pending_clipboard = Some(clip);
+            }
+            if !cb.links.is_empty() {
+                self.osc8_links.append(&mut cb.links);
+            }
+        }
         self.apply_marks(now);
-        self.answer_queries(bytes);
         let mut data = std::mem::take(&mut self.text_carry);
         data.extend_from_slice(bytes);
         let keep = incomplete_tail(&data);
@@ -963,13 +1481,27 @@ impl Terminal {
             self.to_live();
         }
         self.update_ink();
-        // Forget blocks whose rows are gone.
+        // Forget blocks and links whose rows are gone.
         let first = self.parser.callbacks().evicted;
         let cursor = self.end_abs();
+        let before_blocks = self.blocks.len();
         self.blocks.retain(|b| b.own_last(cursor) >= first);
         if self.blocks.len() > BLOCKS_CAP {
             let n = self.blocks.len() - BLOCKS_CAP;
             self.blocks.drain(..n);
+        }
+        if self.blocks.len() != before_blocks {
+            if let Ok(mut cache) = self.table_cache.lock() {
+                cache.retain(|id, _| self.blocks.iter().any(|b| b.id == *id));
+            }
+        }
+        self.osc8_links.retain(|l| l.end_abs >= first);
+        if self.osc8_links.len() > OSC8_LINKS_CAP {
+            let drop_n = self.osc8_links.len() - OSC8_LINKS_CAP;
+            self.osc8_links.drain(..drop_n);
+        }
+        if self.search_open && !bytes.is_empty() {
+            self.search_dirty = true;
         }
         self.last_output = now;
     }
@@ -1102,7 +1634,7 @@ impl Terminal {
     /// Block `i`'s output laid out as its table for this width: the row the table
     /// starts on, its lines and the block's last row. None when the block shows its
     /// own text (no table, raw, folded, drawn by an AI card, or too few rows).
-    fn table_layout(&self, i: usize, end_abs: i64) -> Option<(i64, Vec<crate::blockfmt::TLine>, i64)> {
+    fn table_layout(&self, i: usize, end_abs: i64) -> Option<(i64, std::sync::Arc<Vec<crate::blockfmt::TLine>>, i64)> {
         let b = &self.blocks[i];
         let t = b.table.as_ref().filter(|_| !b.raw && b.finished && !b.is_collapsed() && !self.owned.contains(&b.id))?;
         let first = b.table_first + t.lead as i64;
@@ -1113,7 +1645,18 @@ impl Terminal {
         if last < first {
             return None;
         }
-        let lines = t.layout(self.cols as usize, (last - first + 1) as usize);
+        let budget = (last - first + 1) as usize;
+        if let Ok(cache) = self.table_cache.lock() {
+            if let Some((c, bg, lines)) = cache.get(&b.id) {
+                if *c == self.cols && *bg == budget {
+                    return (!lines.is_empty()).then(|| (first, std::sync::Arc::clone(lines), last));
+                }
+            }
+        }
+        let lines = std::sync::Arc::new(t.layout(self.cols as usize, budget));
+        if let Ok(mut cache) = self.table_cache.lock() {
+            cache.insert(b.id, (self.cols, budget, std::sync::Arc::clone(&lines)));
+        }
         (!lines.is_empty()).then_some((first, lines, last))
     }
 
@@ -1252,10 +1795,33 @@ impl Terminal {
     }
 
     /// The last `n` lines the person can see (or saw), as plain text.
+    /// Scans backwards from the end of `transcript` to avoid allocating a Vec over all lines.
     pub fn recent_text(&self, n: usize) -> String {
-        let lines: Vec<&str> = self.transcript.lines().collect();
-        let start = lines.len().saturating_sub(n);
-        without_markers(&lines[start..].join("\n"))
+        if n == 0 || self.transcript.is_empty() {
+            return String::new();
+        }
+        let s = self.transcript.strip_suffix('\n').unwrap_or(&self.transcript);
+        let s = s.strip_suffix('\r').unwrap_or(s);
+        let bytes = s.as_bytes();
+        let mut seen = 0usize;
+        let mut start = 0usize;
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'\n' {
+                seen += 1;
+                if seen == n {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+        let slice = &s[start..];
+        if slice.contains('\r') {
+            without_markers(&slice.replace("\r\n", "\n"))
+        } else {
+            without_markers(slice)
+        }
     }
 
     /// What the AI gets of the session. With shell integration it is the last
@@ -1769,7 +2335,13 @@ impl Terminal {
         let hide = old.hide_cursor();
         let style = old.cursor_style();
         let cap = old.scrollback_capacity();
-        let mut p = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), cap, Hooks { evicted: ev, marks: vec![] });
+        let (theme_fg, theme_bg) = (self.parser.callbacks().theme_fg, self.parser.callbacks().theme_bg);
+        let mut p = vt100::Parser::new_with_callbacks(
+            nz(rows),
+            nz(cols),
+            cap,
+            Hooks { evicted: ev, theme_fg, theme_bg, ..Default::default() },
+        );
         let new_abs = |p: &vt100::Parser<Hooks>| p.callbacks().evicted + p.screen().scrollback_len() as i64 + p.screen().cursor_position().0 as i64;
         let first = src.first().map(|r| r.0).unwrap_or(end + 1);
         let mut starts = Vec::with_capacity(src.len());
@@ -1847,6 +2419,17 @@ impl Terminal {
             }
             b.table_first = map.row(b.table_first);
         }
+        for l in &mut self.osc8_links {
+            (l.start_abs, l.start_col) = map.cell(l.start_abs, l.start_col);
+            (l.end_abs, l.end_col) = map.cell(l.end_abs, l.end_col);
+        }
+        if let Ok(mut cache) = self.table_cache.lock() {
+            cache.clear();
+        }
+        if self.search_open {
+            self.search_dirty = true;
+        }
+        self.search_scanned_until = None;
         if self.clear_floor > 0 {
             self.clear_floor = map.row(self.clear_floor);
         }
@@ -1882,6 +2465,14 @@ impl Terminal {
         }
         self.to_live();
         self.clears += 1;
+        self.osc8_links.clear();
+        if let Ok(mut cache) = self.table_cache.lock() {
+            cache.clear();
+        }
+        if self.search_open {
+            self.search_dirty = true;
+        }
+        self.search_scanned_until = None;
         self.selected_block = None;
         self.clear_selection();
         self.update_ink();
@@ -1892,6 +2483,13 @@ impl Terminal {
         use crate::style as st;
         let mut out = TermOutput::default();
         let theme = o.theme;
+        self.set_theme_colors(theme.fg, theme.bg);
+        if let Some(text) = self.pending_clipboard.take() {
+            if o.osc52_clipboard && o.active {
+                ui.ctx().copy_text(text);
+                out.osc52_copied = true;
+            }
+        }
         let font = st::term_font(o.font_size, false, false);
         let (cw, glyph_h) = ui.ctx().fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         // Extra space between lines, with the text centred in each row.
@@ -1929,6 +2527,22 @@ impl Terminal {
         }
         if usable {
             self.sized = true;
+        }
+        if self.search_open && self.search_dirty {
+            let query_changed = self.search_query.to_lowercase() != self.search_scanned_query;
+            let alt_changed = self.parser.screen().alternate_screen() != self.search_scanned_alt;
+            let elapsed = o.now - self.search_last_scan;
+            if query_changed
+                || alt_changed
+                || self.search_scanned_until.is_none()
+                || elapsed >= SEARCH_RESCAN_INTERVAL
+                || elapsed < 0.0
+            {
+                self.update_search_at(o.now);
+            } else {
+                let wait = (SEARCH_RESCAN_INTERVAL - elapsed).max(0.01);
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
         }
         let (cols, rows) = (self.cols, self.rows);
         let alt = self.parser.screen().alternate_screen();
@@ -2030,7 +2644,7 @@ impl Terminal {
         // Blocks that are nothing but their header row are compact cards.
         let whole: Vec<usize> = folds.iter().filter(|f| !f.hidden && self.blocks[f.block].finished).map(|f| f.block).collect();
         // Blocks drawn as tables (blockfmt.rs): (first row, lines).
-        let tables: Vec<(i64, Vec<crate::blockfmt::TLine>)> = vis.iter().filter_map(|v| self.table_layout(v.0, end_abs).map(|(f, l, _)| (f, l))).collect();
+        let tables: Vec<(i64, std::sync::Arc<Vec<crate::blockfmt::TLine>>)> = vis.iter().filter_map(|v| self.table_layout(v.0, end_abs).map(|(f, l, _)| (f, l))).collect();
         let pads = |bi: usize| if whole.contains(&bi) { (FOLD_PAD, FOLD_PAD) } else { (BLOCK_PAD_T, BLOCK_PAD_B) };
         // The newest failed block gets a footer with Explain / Fix it (EW-1).
         let footer_block = if blocks_on && o.ai {
@@ -2106,8 +2720,14 @@ impl Terminal {
         out.row_h = rh;
 
         // ---- Interaction.
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let search_bar_rect = self.search_open.then(|| {
+            let w = 310.0f32.min((clip.width() - 24.0).max(180.0));
+            Rect::from_min_size(Pos2::new(clip.right() - w - 18.0, clip.top() + 8.0), Vec2::new(w, 34.0))
+        });
+        let over_search = pointer.is_some_and(|p| search_bar_rect.is_some_and(|sr| sr.contains(p)));
         let resp = ui.interact(rect, id, Sense::click_and_drag());
-        if o.active && (resp.clicked() || resp.drag_started()) {
+        if o.active && !over_search && (resp.clicked() || resp.drag_started()) {
             resp.request_focus();
         }
         // Keys only when this is the active pane (focus.rs) and egui focus is here.
@@ -2154,11 +2774,10 @@ impl Terminal {
             let card = Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y1));
             cards.push((v.0, card, top_vis, bot_vis));
         }
-        let pointer = ui.input(|i| i.pointer.hover_pos());
         let forced = o.force_hover.and_then(|h| cards.iter().find(|c| self.blocks[c.0].id == h).map(|c| c.0));
         let hovered = if forced.is_some() {
             forced
-        } else if resp.hovered() || cards.iter().any(|c| pointer.map(|p| c.1.contains(p)).unwrap_or(false)) {
+        } else if !over_search && (resp.hovered() || cards.iter().any(|c| pointer.map(|p| c.1.contains(p)).unwrap_or(false))) {
             pointer.and_then(|p| cards.iter().find(|c| c.1.contains(p) && clip.contains(p)).map(|c| c.0))
         } else {
             None
@@ -2200,79 +2819,210 @@ impl Terminal {
                 toggles.push((gutter(y - 2.0, y + rh + 2.0), *bi, d, y + rh / 2.0));
             }
         }
-        let toggle_hov = pointer.filter(|p| clip.contains(*p)).and_then(|p| toggles.iter().position(|t| t.0.contains(p)));
+        let toggle_hov = pointer.filter(|p| clip.contains(*p) && !over_search).and_then(|p| toggles.iter().position(|t| t.0.contains(p)));
         if toggle_hov.is_some() && (resp.hovered() || hovered.is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if resp.drag_started() {
-            if let Some(p) = resp.interact_pointer_pos() {
+        // ---- Mouse protocol forwarding (X10 & SGR 1006).
+        // CRITICAL: holding Shift ALWAYS bypasses mouse forwarding so local text selection works.
+        let mouse_mode = self.parser.screen().mouse_protocol_mode();
+        let mouse_enc = self.parser.screen().mouse_protocol_encoding();
+        let mods_now = ui.input(|i| i.modifiers);
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let shift_press = ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } if (modifiers.shift || mods_now.shift) && clip.contains(*pos))
+            })
+        });
+        if shift_press {
+            self.shift_selecting = true;
+        }
+        let suppress_mouse = mods_now.shift || self.shift_selecting;
+        if !primary_down && !shift_press {
+            self.shift_selecting = false;
+        }
+        let mouse_forward = mouse_mode != vt100::MouseProtocolMode::None && !suppress_mouse && !self.scrolled() && !over_search;
+        let to_screen_cell = |p: Pos2| -> (u16, u16) {
+            let (d, c) = to_cell(p);
+            let r = match lines[d] {
+                Line::Row(a) => (a - top_abs).clamp(0, rows as i64 - 1) as u16,
+                _ => (d as u16).min(rows.saturating_sub(1)),
+            };
+            (c, r)
+        };
+
+        // ---- Hyperlinks (OSC 8 & auto-detected http/https URLs) on Ctrl+hover / Ctrl+click.
+        let link_mod = mods_now.ctrl || mods_now.mac_cmd;
+        let hovered_link: Option<(usize, u16, u16, String)> = if link_mod && !over_search {
+            pointer.filter(|p| clip.contains(*p)).and_then(|p| {
                 let (d, c) = to_cell(p);
-                self.sel_start = Some((lf(d), c));
-                self.sel_end = self.sel_start;
-                self.sel_text = None;
-            }
-        } else if resp.dragged() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let (d, c) = to_cell(p);
-                let end = Some((lf(d), c));
-                if end != self.sel_end {
-                    self.sel_end = end;
-                    self.update_selection_text();
-                }
-            }
-        } else if resp.double_clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let (d, c) = to_cell(p);
-                if let (Line::Row(a), Some((row, _))) = (lines[d], &cells[d]) {
-                    let is_word = |col: u16| row.get(col as usize).map(|x| { let t = x.contents(); !t.is_empty() && !t.chars().all(char::is_whitespace) }).unwrap_or(false);
-                    if is_word(c) {
-                        let mut s = c;
-                        while s > 0 && is_word(s - 1) {
-                            s -= 1;
+                let Line::Row(a) = lines[d] else { return None };
+                let (row, _) = cells[d].as_ref()?;
+                let (c0, c1, url) = self.link_at_cell(a, c, row)?;
+                Some((d, c0, c1, url))
+            })
+        } else {
+            None
+        };
+        if hovered_link.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if mouse_forward {
+            let events = ui.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::PointerButton { pos, button, pressed, modifiers } = ev {
+                    if search_bar_rect.is_some_and(|sr| sr.contains(pos)) {
+                        continue;
+                    }
+                    let btn = match button {
+                        egui::PointerButton::Primary => 0u8,
+                        egui::PointerButton::Middle => 1u8,
+                        egui::PointerButton::Secondary => 2u8,
+                        _ => continue,
+                    };
+                    if pressed && clip.contains(pos) {
+                        if o.active {
+                            resp.request_focus();
                         }
-                        let mut e = c;
-                        while e + 1 < cols && is_word(e + 1) {
-                            e += 1;
+                        self.clear_selection();
+                        let (c, r) = to_screen_cell(pos);
+                        self.mouse_down = Some((btn, c, r));
+                        if let Some(seq) = encode_mouse(mouse_enc, btn, c, r, true, modifiers) {
+                            out.send.extend_from_slice(&seq);
                         }
-                        self.sel_start = Some((a, s));
-                        self.sel_end = Some((a, e));
-                        self.update_selection_text();
-                        if let Some(t) = self.selection_text() {
-                            out.selection_finished = Some(t);
+                    } else if !pressed && (self.mouse_down.is_some() || clip.contains(pos)) {
+                        let held = self.mouse_down.take();
+                        if mouse_mode != vt100::MouseProtocolMode::Press {
+                            let (c, r) = to_screen_cell(pos);
+                            let b = held.map(|h| h.0).unwrap_or(btn);
+                            if let Some(seq) = encode_mouse(mouse_enc, b, c, r, false, modifiers) {
+                                out.send.extend_from_slice(&seq);
+                            }
                         }
                     }
                 }
             }
-        } else if resp.clicked() {
-            self.clear_selection();
-            let hit = resp.interact_pointer_pos().and_then(|p| toggles.iter().find(|t| t.0.contains(p)).copied());
-            if let Some((_, bi, d, _)) = hit {
-                // A folded block's header or the chevron: fold / unfold it.
-                self.toggle_fold(bi, last_d.saturating_sub(d) as i32, end_abs);
-                ui.ctx().request_repaint();
-            } else {
-                // Clicking a block selects it (Warp-style); clicking elsewhere clears it.
-                let clicked = hovered.map(|i| self.blocks[i].id);
-                self.selected_block = if clicked.is_some() && clicked == self.selected_block { None } else { clicked };
+            if let Some(p) = pointer.filter(|p| clip.contains(*p)) {
+                let (c, r) = to_screen_cell(p);
+                match mouse_mode {
+                    vt100::MouseProtocolMode::ButtonMotion => {
+                        if let Some((btn, lc, lr)) = self.mouse_down {
+                            if (c, r) != (lc, lr) {
+                                self.mouse_down = Some((btn, c, r));
+                                if let Some(seq) = encode_mouse(mouse_enc, btn + 32, c, r, true, mods_now) {
+                                    out.send.extend_from_slice(&seq);
+                                }
+                            }
+                        }
+                    }
+                    vt100::MouseProtocolMode::AnyMotion => {
+                        if self.last_mouse_cell != Some((c, r)) {
+                            self.last_mouse_cell = Some((c, r));
+                            let btn = match self.mouse_down {
+                                Some((b, _, _)) => {
+                                    self.mouse_down = Some((b, c, r));
+                                    b
+                                }
+                                None => 3,
+                            };
+                            if let Some(seq) = encode_mouse(mouse_enc, btn + 32, c, r, true, mods_now) {
+                                out.send.extend_from_slice(&seq);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-        }
-        if resp.drag_stopped() {
-            if let Some(t) = self.selection_text() {
-                out.selection_finished = Some(t);
+        } else {
+            self.mouse_down = None;
+            self.last_mouse_cell = None;
+            if !over_search {
+                if resp.drag_started() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                        let (d0, c0) = to_cell(origin);
+                        let (d1, c1) = to_cell(p);
+                        self.sel_start = Some((lf(d0), c0));
+                        self.sel_end = Some((lf(d1), c1));
+                        if self.sel_start != self.sel_end {
+                            self.update_selection_text();
+                        } else {
+                            self.sel_text = None;
+                        }
+                    }
+                } else if resp.dragged() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let (d, c) = to_cell(p);
+                        let end = Some((lf(d), c));
+                        if end != self.sel_end {
+                            self.sel_end = end;
+                            self.update_selection_text();
+                        }
+                    }
+                } else if resp.double_clicked() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let (d, c) = to_cell(p);
+                        if let (Line::Row(a), Some((row, _))) = (lines[d], &cells[d]) {
+                            let is_word = |col: u16| row.get(col as usize).map(|x| { let t = x.contents(); !t.is_empty() && !t.chars().all(char::is_whitespace) }).unwrap_or(false);
+                            if is_word(c) {
+                                let mut s = c;
+                                while s > 0 && is_word(s - 1) {
+                                    s -= 1;
+                                }
+                                let mut e = c;
+                                while e + 1 < cols && is_word(e + 1) {
+                                    e += 1;
+                                }
+                                self.sel_start = Some((a, s));
+                                self.sel_end = Some((a, e));
+                                self.update_selection_text();
+                                if let Some(t) = self.selection_text() {
+                                    out.selection_finished = Some(t);
+                                }
+                            }
+                        }
+                    }
+                } else if resp.clicked() {
+                    if let Some((_, _, _, ref url)) = hovered_link {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                    } else {
+                        self.clear_selection();
+                        let hit = resp.interact_pointer_pos().and_then(|p| toggles.iter().find(|t| t.0.contains(p)).copied());
+                        if let Some((_, bi, d, _)) = hit {
+                            // A folded block's header or the chevron: fold / unfold it.
+                            self.toggle_fold(bi, last_d.saturating_sub(d) as i32, end_abs);
+                            ui.ctx().request_repaint();
+                        } else {
+                            // Clicking a block selects it (Warp-style); clicking elsewhere clears it.
+                            let clicked = hovered.map(|i| self.blocks[i].id);
+                            self.selected_block = if clicked.is_some() && clicked == self.selected_block { None } else { clicked };
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    if let Some(t) = self.selection_text() {
+                        out.selection_finished = Some(t);
+                    }
+                }
             }
         }
         // Middle click over the terminal pastes the PRIMARY selection (X11 / Wayland; the
         // event never arrives elsewhere), whether or not the terminal has the keyboard.
-        let middle: Vec<String> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MiddleClickPaste { pos, text } if clip.contains(*pos) => Some(text.clone()),
-                    _ => None,
-                })
-                .collect()
-        });
+        let middle: Vec<String> = if mouse_forward || over_search {
+            vec![]
+        } else {
+            ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MiddleClickPaste { pos, text } if clip.contains(*pos) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
         for text in middle {
             if o.keys_to_editor {
                 out.typed.push_str(&text);
@@ -2282,11 +3032,10 @@ impl Terminal {
             }
         }
 
-        // Mouse wheel: scrollback (a folded block is one line, a card its rows), or arrow
-        // keys inside full-screen programs. Also over the AI cards drawn on top (their
-        // widgets cover the terminal's response, not its layer). Smooth scrolling hands
-        // out fractions of a line per frame: they add up to whole lines.
-        if ui.rect_contains_pointer(clip) || hovered.is_some() {
+        // Mouse wheel: mouse protocol wheel events, scrollback (a folded block is one line,
+        // a card its rows), or arrow keys inside full-screen programs. Also over the AI
+        // cards drawn on top (their widgets cover the terminal's response, not its layer).
+        if (ui.rect_contains_pointer(clip) || hovered.is_some()) && !over_search {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy.abs() > 0.01 {
                 if self.wheel.signum() != dy.signum() {
@@ -2295,7 +3044,15 @@ impl Terminal {
                 self.wheel += dy;
                 let n = (self.wheel / rh).trunc() as i32;
                 self.wheel -= n as f32 * rh;
-                if alt {
+                if mouse_forward && n != 0 {
+                    let (c, r) = pointer.map(to_screen_cell).unwrap_or((0, 0));
+                    let btn = if n > 0 { 64u8 } else { 65u8 };
+                    for _ in 0..n.unsigned_abs().min(5) {
+                        if let Some(seq) = encode_mouse(mouse_enc, btn, c, r, true, mods_now) {
+                            out.send.extend_from_slice(&seq);
+                        }
+                    }
+                } else if alt {
                     let key: &[u8] = if n > 0 { b"\x1b[A" } else { b"\x1b[B" };
                     for _ in 0..n.unsigned_abs().min(5) {
                         out.send.extend_from_slice(key);
@@ -2314,14 +3071,18 @@ impl Terminal {
                 out.focus_editor = true;
                 ui.input(|i| {
                     for ev in &i.events {
-                        if let egui::Event::Text(t) = ev {
-                            out.typed.push_str(t);
+                        match ev {
+                            egui::Event::Text(t) => out.typed.push_str(t),
+                            egui::Event::Ime(egui::ImeEvent::Commit(t)) if !t.is_empty() => out.typed.push_str(t),
+                            _ => {}
                         }
                     }
                 });
             } else {
                 self.handle_input(ui, &mut out);
             }
+        } else {
+            self.ime_preedit.clear();
         }
 
         // ---- Paint.
@@ -2419,7 +3180,7 @@ impl Terminal {
                     painter.text(egui::pos2(inner.left() + sg.col as f32 * cw, y + text_dy), egui::Align2::LEFT_TOP, &sg.text, font, tone(sg.tone));
                 }
                 if l.head {
-                    let w = tl.iter().flat_map(|l| &l.segs).map(|s| s.col + s.text.chars().count()).max().unwrap_or(0) as f32 * cw;
+                    let w = tl.iter().flat_map(|l| &l.segs).map(|s| s.col + crate::blockfmt::display_width(&s.text)).max().unwrap_or(0) as f32 * cw;
                     painter.hline(inner.left()..=(inner.left() + w).min(inner.right()), (y + rh - 1.0).round() + 0.5, card_stroke);
                 }
                 continue;
@@ -2469,6 +3230,25 @@ impl Terminal {
                 }
             }
             paint_span(span);
+            // Search match highlights on this row.
+            if self.search_open && !self.search_spans.is_empty() {
+                let first_m = self.search_spans.partition_point(|m| m.0 < a);
+                for &(mr, c0, c1, mi) in self.search_spans.iter().skip(first_m) {
+                    if mr != a {
+                        break;
+                    }
+                    let mrect = Rect::from_min_max(
+                        egui::pos2(inner.left() + c0 as f32 * cw, y),
+                        egui::pos2(inner.left() + c1 as f32 * cw, y + rh),
+                    );
+                    if mi == self.search_current {
+                        painter.rect_filled(mrect, 2.0, Color32::from_rgba_unmultiplied(0xf0, 0xb4, 0x29, 0x8c));
+                        painter.rect_stroke(mrect, 2.0, egui::Stroke::new(1.0, Color32::from_rgb(0xf0, 0xb4, 0x29)), egui::StrokeKind::Inside);
+                    } else {
+                        painter.rect_filled(mrect, 2.0, Color32::from_rgba_unmultiplied(0xf0, 0xb4, 0x29, 0x38));
+                    }
+                }
+            }
             if let Some(span) = sel_span {
                 painter.rect_filled(span, 3.0, sel_fill);
             }
@@ -2540,6 +3320,13 @@ impl Terminal {
                 }
             }
             flush(&mut run, run_col, run_color, run_face);
+            if let Some((ld, c0, c1, _)) = hovered_link.as_ref() {
+                if *ld == d && c1 > c0 {
+                    let x0 = inner.left() + *c0 as f32 * cw;
+                    let x1 = inner.left() + *c1 as f32 * cw;
+                    painter.hline(x0..=x1, ty + glyph_h - 1.0, egui::Stroke::new(1.2, st::ACCENT_FG));
+                }
+            }
         }
 
         // ---- Cursor: glyph-height block (or the bar/underline the program asks for),
@@ -2585,6 +3372,28 @@ impl Terminal {
                             painter.text(Pos2::new(x, gy), egui::Align2::LEFT_TOP, t, font.clone(), theme.bg);
                         }
                     }
+                }
+            }
+        }
+
+        if self.has_focus && !o.keys_to_editor {
+            if let Some(y) = cursor_y {
+                let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                let cursor_rect = Rect::from_min_size(Pos2::new(inner.left() + cur_c as f32 * cw, y + text_dy), Vec2::new(cw.max(2.0), glyph_h));
+                ui.output_mut(|po| {
+                    po.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect: to_global * inner,
+                        cursor_rect: to_global * cursor_rect,
+                        should_interrupt_composition: false,
+                    });
+                });
+                if !self.ime_preedit.is_empty() {
+                    let g = painter.layout_no_wrap(self.ime_preedit.clone(), font.clone(), theme.fg);
+                    let pre_rect = Rect::from_min_size(Pos2::new(inner.left() + cur_c as f32 * cw, y), Vec2::new(g.size().x.max(cw), rh));
+                    painter.rect_filled(pre_rect, 2.0, st::mix(theme.bg, theme.fg, 0.16));
+                    painter.galley(Pos2::new(pre_rect.left(), y + text_dy), g, theme.fg);
+                    painter.hline(pre_rect.x_range(), y + text_dy + glyph_h - 1.0, egui::Stroke::new(1.0, theme.cursor));
                 }
             }
         }
@@ -2849,9 +3658,147 @@ impl Terminal {
                 self.to_live();
             }
         }
+        // ---- Floating search bar (Ctrl+Shift+F / Cmd+F) in top-right of the terminal view.
+        if let Some(sr) = search_bar_rect {
+            self.paint_search_bar(ui, id, sr, o.now);
+        }
         out.hovered_block = hovered.map(|i| self.blocks[i].id);
         out.response = Some(resp);
         out
+    }
+
+    fn paint_search_bar(&mut self, ui: &mut egui::Ui, term_id: egui::Id, bar_rect: Rect, now: f64) {
+        use crate::style as st;
+        let search_id = term_id.with("search_input");
+        let p = ui.painter();
+        p.add(st::SHADOW_POPUP.as_shape(bar_rect, egui::CornerRadius::same(st::R_MD)));
+        p.rect_filled(bar_rect, st::R_MD, st::bg_popup());
+        p.rect_stroke(bar_rect, st::R_MD, st::stroke_default(), egui::StrokeKind::Inside);
+
+        let mut close_now = false;
+        let mut go_next = false;
+        let mut go_prev = false;
+        let mut query_changed = false;
+
+        let focused = ui.ctx().memory(|m| m.has_focus(search_id));
+        if focused {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    close_now = true;
+                } else if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
+                    go_prev = true;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    go_next = true;
+                }
+            });
+        }
+
+        let inner_bar = bar_rect.shrink2(Vec2::new(8.0, 4.0));
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(inner_bar).layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                st::icon(ui, Icon::Search, 13.0, st::TEXT_TERTIARY);
+                let te_w = (ui.available_width() - 122.0).max(60.0);
+                let te = egui::TextEdit::singleline(&mut self.search_query)
+                    .id(search_id)
+                    .frame(egui::Frame::NONE)
+                    .font(st::ui_font(st::TS_SMALL))
+                    .hint_text(egui::RichText::new("Find in output…").size(st::TS_SMALL).color(st::TEXT_DISABLED))
+                    .desired_width(te_w);
+                let r = ui.add(te);
+                if self.search_focus {
+                    self.search_focus = false;
+                    r.request_focus();
+                }
+                if r.changed() {
+                    query_changed = true;
+                }
+                let count_text = if self.search_query.is_empty() {
+                    String::new()
+                } else if self.search_matches.is_empty() {
+                    "0/0".to_string()
+                } else {
+                    format!("{}/{}", self.search_current + 1, self.search_matches.len())
+                };
+                let count_col = if !self.search_query.is_empty() && self.search_matches.is_empty() {
+                    st::DANGER_FG
+                } else {
+                    st::TEXT_TERTIARY
+                };
+                ui.label(egui::RichText::new(count_text).size(st::TS_MICRO).color(count_col));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if st::btn(st::Kind::Ghost, "").icon(Icon::Close).small().tip("Close (Esc)").ui(ui).clicked() {
+                        close_now = true;
+                    }
+                    if st::btn(st::Kind::Ghost, "").icon(Icon::ChevronDown).small().tip("Next match (Enter)").ui(ui).clicked() {
+                        go_next = true;
+                    }
+                    if st::btn(st::Kind::Ghost, "").icon(Icon::Up).small().tip("Previous match (Shift+Enter)").ui(ui).clicked() {
+                        go_prev = true;
+                    }
+                });
+            },
+        );
+
+        if query_changed {
+            self.search_anchor = None;
+            self.search_scanned_until = None;
+            self.search_dirty = true;
+            self.update_search_at(now);
+            if !self.search_matches.is_empty() {
+                self.scroll_to_match(self.search_current);
+            }
+        }
+        if go_prev {
+            self.search_prev();
+        } else if go_next {
+            self.search_next();
+        }
+        if close_now {
+            self.close_search();
+            ui.ctx().memory_mut(|m| m.request_focus(term_id));
+        }
+    }
+
+    fn link_at_cell(&self, abs_row: i64, col: u16, row: &[vt100::Cell]) -> Option<(u16, u16, String)> {
+        // 1. Explicit OSC 8 hyperlinks take precedence.
+        for l in self.osc8_links.iter().rev() {
+            let after_start = abs_row > l.start_abs || (abs_row == l.start_abs && col >= l.start_col);
+            let before_end = abs_row < l.end_abs || (abs_row == l.end_abs && col < l.end_col);
+            if after_start && before_end {
+                let c0 = if abs_row == l.start_abs { l.start_col } else { 0 };
+                let c1 = if abs_row == l.end_abs { l.end_col } else { self.cols };
+                return Some((c0, c1, l.url.clone()));
+            }
+        }
+        // 2. Auto-detect http:// / https:// URLs on this row.
+        let mut text = String::with_capacity(row.len());
+        let mut col_of_char: Vec<u16> = Vec::with_capacity(row.len());
+        for (c_idx, cell) in row.iter().enumerate() {
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let t = cell.contents();
+            if t.is_empty() {
+                text.push(' ');
+                col_of_char.push(c_idx as u16);
+            } else {
+                for ch in t.chars() {
+                    text.push(ch);
+                    col_of_char.push(c_idx as u16);
+                }
+            }
+        }
+        for (start_ch, end_ch, url) in find_urls_in_line(&text) {
+            let c0 = *col_of_char.get(start_ch)?;
+            let c1 = col_of_char.get(end_ch).copied().unwrap_or_else(|| col_of_char.last().map(|c| c + 1).unwrap_or(c0 + 1));
+            if col >= c0 && col < c1 {
+                return Some((c0, c1, url));
+            }
+        }
+        None
     }
 
     fn handle_input(&mut self, ui: &mut egui::Ui, out: &mut TermOutput) {
@@ -2863,7 +3810,22 @@ impl Terminal {
         let card_text = label_selected(ui.ctx());
         for ev in events {
             match ev {
-                egui::Event::Text(t) => out.send.extend_from_slice(t.as_bytes()),
+                egui::Event::Text(t) => {
+                    self.ime_preedit.clear();
+                    out.send.extend_from_slice(t.as_bytes());
+                }
+                egui::Event::Ime(ime) => match ime {
+                    egui::ImeEvent::Preedit { text, .. } => {
+                        self.ime_preedit = text;
+                    }
+                    egui::ImeEvent::Commit(text) => {
+                        self.ime_preedit.clear();
+                        if !text.is_empty() {
+                            out.send.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                    _ => {}
+                },
                 egui::Event::Paste(t) => paste_bytes(&mut out.send, &t, bracketed),
                 egui::Event::Copy if card_text => {}
                 egui::Event::Copy => {
@@ -2918,6 +3880,114 @@ fn find_clear(b: &[u8]) -> Option<usize> {
     b.windows(4).position(|w| w == b"\x1b[3J" || w == b"\x1b[2J")
 }
 
+fn is_clear_prefix(b: &[u8]) -> bool {
+    matches!(b, b"\x1b" | b"\x1b[" | b"\x1b[2" | b"\x1b[3")
+}
+
+fn trailing_clear_prefix(b: &[u8]) -> &[u8] {
+    for len in (1..=3.min(b.len())).rev() {
+        let tail = &b[b.len() - len..];
+        if is_clear_prefix(tail) {
+            return tail;
+        }
+    }
+    &[]
+}
+
+/// Encodes a mouse event for xterm mouse protocols (Default/X10, UTF-8, and SGR 1006).
+pub(crate) fn encode_mouse(
+    encoding: vt100::MouseProtocolEncoding,
+    button: u8,
+    col: u16,
+    row: u16,
+    press: bool,
+    modifiers: egui::Modifiers,
+) -> Option<Vec<u8>> {
+    let mut cb = button;
+    if modifiers.shift {
+        cb |= 4;
+    }
+    if modifiers.alt {
+        cb |= 8;
+    }
+    if modifiers.ctrl {
+        cb |= 16;
+    }
+    let cx = col as usize + 1;
+    let cy = row as usize + 1;
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            let end = if press { 'M' } else { 'm' };
+            Some(format!("\x1b[<{cb};{cx};{cy}{end}").into_bytes())
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            let b = if press { cb } else { (cb & !3) | 3 };
+            let x = cx.min(223) as u8;
+            let y = cy.min(223) as u8;
+            Some(vec![0x1b, b'[', b'M', 32u8.saturating_add(b), 32 + x, 32 + y])
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let b = if press { cb } else { (cb & !3) | 3 };
+            let mut out = vec![0x1b, b'[', b'M', 32u8.saturating_add(b)];
+            let mut buf = [0u8; 4];
+            for v in [cx.min(2015), cy.min(2015)] {
+                let ch = char::from_u32((32 + v) as u32)?;
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Finds auto-detected `http://` and `https://` URLs in `line`, returning
+/// `(start_char_index, end_char_index_exclusive, url)`.
+pub(crate) fn find_urls_in_line(line: &str) -> Vec<(usize, usize, String)> {
+    if !line.contains("http://") && !line.contains("https://") {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut scan = 0usize;
+    while scan < line.len() {
+        let next_https = line[scan..].find("https://");
+        let next_http = line[scan..].find("http://");
+        let rel = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        let byte_start = scan + rel;
+        let rest = &line[byte_start..];
+        let mut byte_len = rest
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '^' | '\\'))
+            .unwrap_or(rest.len());
+        // Trim trailing sentence punctuation and unmatched closing brackets.
+        loop {
+            let candidate = &rest[..byte_len];
+            let Some(last) = candidate.chars().last() else { break };
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => candidate.matches(')').count() > candidate.matches('(').count(),
+                ']' => candidate.matches(']').count() > candidate.matches('[').count(),
+                _ => false,
+            };
+            if trim {
+                byte_len -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let url = &rest[..byte_len];
+        let min_len = if url.starts_with("https://") { 9 } else { 8 };
+        if url.len() >= min_len && is_safe_url(url) {
+            let start_ch = line[..byte_start].chars().count();
+            let end_ch = start_ch + url.chars().count();
+            out.push((start_ch, end_ch, url.to_string()));
+        }
+        scan = byte_start + byte_len.max(7);
+    }
+    out
+}
+
 /// How the terminal should be drawn this frame.
 pub struct ViewOpts<'a> {
     pub theme: &'a Theme,
@@ -2937,6 +4007,8 @@ pub struct ViewOpts<'a> {
     pub force_hover: Option<u64>,
     /// The terminal is the active pane (it may take focus and read keys).
     pub active: bool,
+    /// Allow OSC 52 clipboard writes when this terminal is active.
+    pub osc52_clipboard: bool,
     /// Something below the view waits for the person (the "Jump to latest" pill says this instead).
     pub attention: Option<&'a str>,
     /// AI mode: blocks offer Explain / Fix / Ask AI. Off in Shell mode (no AI there).
@@ -2959,6 +4031,183 @@ pub enum BlockAction {
     ToggleRaw,
 }
 
+/// Case-insensitive substring check for ASCII bytes (`needle` must already be lowercase ASCII).
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Appends logical matches (each a non-empty list of per-row spans) to `matches` and `spans`.
+fn push_search_matches(
+    matches: &mut Vec<(i64, u16, u16)>,
+    spans: &mut Vec<(i64, u16, u16, usize)>,
+    collected: Vec<Vec<(i64, u16, u16)>>,
+) {
+    for row_spans in collected {
+        let Some(&first) = row_spans.first() else { continue };
+        let mi = matches.len();
+        matches.push(first);
+        for (abs, c0, c1) in row_spans {
+            spans.push((abs, c0, c1, mi));
+        }
+    }
+}
+
+/// Splits `rows` into logical soft-wrapped runs, scans them newest-first, and appends
+/// matches (in newest-first order) to `collected` up to `cap`.
+fn collect_runs_newest_first(
+    rows: &[(i64, String, bool)],
+    needle: &str,
+    cols: u16,
+    cap: usize,
+    collected: &mut Vec<Vec<(i64, u16, u16)>>,
+) {
+    if rows.is_empty() || needle.is_empty() || collected.len() >= cap {
+        return;
+    }
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let start = i;
+        while i < rows.len() {
+            let wrapped = rows[i].2;
+            i += 1;
+            if !wrapped {
+                break;
+            }
+        }
+        runs.push(start..i);
+    }
+    let needle_ascii = needle.is_ascii();
+    let mut scratch = String::new();
+    for range in runs.into_iter().rev() {
+        if collected.len() >= cap {
+            break;
+        }
+        let run = &rows[range];
+        if run.iter().all(|(_, l, _)| l.trim().is_empty()) {
+            continue;
+        }
+        let maybe_hit = if run.len() == 1 {
+            let line = &run[0].1;
+            if line.contains("7717") {
+                true
+            } else if needle_ascii && line.is_ascii() {
+                contains_ascii_ci(line.as_bytes(), needle.as_bytes())
+            } else {
+                line.to_lowercase().contains(needle)
+            }
+        } else {
+            scratch.clear();
+            for (_, l, _) in run {
+                scratch.push_str(l);
+            }
+            if scratch.contains("7717") {
+                true
+            } else if needle_ascii && scratch.is_ascii() {
+                contains_ascii_ci(scratch.as_bytes(), needle.as_bytes())
+            } else {
+                scratch.to_lowercase().contains(needle)
+            }
+        };
+        if !maybe_hit {
+            continue;
+        }
+        let run_matches = match_wrapped_run(run, needle, cols);
+        for row_spans in run_matches.into_iter().rev() {
+            collected.push(row_spans);
+            if collected.len() >= cap {
+                break;
+            }
+        }
+    }
+}
+
+/// Finds all case-insensitive occurrences of `needle` (already lowercased) in a single
+/// soft-wrapped logical run of rows, stripping hidden shell-integration marker text
+/// (`HIDDEN`) and mapping every match back to per-row `(abs_row, col_start, col_end)` spans
+/// using `unicode-width` display widths matching `vt100`.
+fn match_wrapped_run(run: &[(i64, String, bool)], needle: &str, cols: u16) -> Vec<Vec<(i64, u16, u16)>> {
+    let mut raw = String::new();
+    let mut raw_char_cells: Vec<(i64, u16, u16)> = Vec::new();
+    for &(abs, ref line, _) in run {
+        let mut col = 0u16;
+        let mut last_cell: Option<(u16, u16)> = None;
+        for ch in line.chars() {
+            raw.push(ch);
+            let w = crate::blockfmt::char_width(ch) as u16;
+            if w == 0 {
+                let (c0, c1) = last_cell.unwrap_or((col.min(cols), col.min(cols)));
+                raw_char_cells.push((abs, c0, c1));
+            } else {
+                let c0 = col.min(cols);
+                let c1 = col.saturating_add(w).min(cols);
+                last_cell = Some((c0, c1));
+                raw_char_cells.push((abs, c0, c1));
+                col = col.saturating_add(w);
+            }
+        }
+    }
+    let mut hidden_char: Vec<bool> = vec![false; raw_char_cells.len()];
+    if raw.contains("7717") {
+        for pat in HIDDEN {
+            let mut from = 0usize;
+            while let Some(pos) = raw[from..].find(pat) {
+                let b_start = from + pos;
+                let c_start = raw[..b_start].chars().count();
+                let c_len = pat.chars().count();
+                for h in hidden_char.iter_mut().skip(c_start).take(c_len) {
+                    *h = true;
+                }
+                from = b_start + pat.len();
+            }
+        }
+    }
+    let mut lower = String::with_capacity(raw.len());
+    let mut lower_entries: Vec<(usize, (i64, u16, u16))> = Vec::with_capacity(raw_char_cells.len());
+    let mut in_hidden = false;
+    for ((ch, cell), is_hidden) in raw.chars().zip(raw_char_cells).zip(hidden_char) {
+        if is_hidden {
+            if !in_hidden {
+                // Separate text around stripped markers so adjacent pieces never merge into a fake hit.
+                lower_entries.push((lower.len(), (0, 0, 0)));
+                lower.push('\0');
+                in_hidden = true;
+            }
+            continue;
+        }
+        in_hidden = false;
+        for lc in ch.to_lowercase() {
+            lower_entries.push((lower.len(), cell));
+            lower.push(lc);
+        }
+    }
+    let mut out: Vec<Vec<(i64, u16, u16)>> = Vec::new();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(needle) {
+        let b_start = from + pos;
+        let b_end = b_start + needle.len();
+        let i_start = lower_entries.partition_point(|&(b, _)| b < b_start);
+        let i_end = lower_entries.partition_point(|&(b, _)| b < b_end);
+        let mut spans: Vec<(i64, u16, u16)> = Vec::new();
+        for &(_, (abs, c0, c1)) in &lower_entries[i_start..i_end] {
+            if c1 <= c0 {
+                continue;
+            }
+            if let Some(last) = spans.last_mut().filter(|s| s.0 == abs) {
+                last.1 = last.1.min(c0);
+                last.2 = last.2.max(c1);
+            } else {
+                spans.push((abs, c0, c1));
+            }
+        }
+        if !spans.is_empty() {
+            out.push(spans);
+        }
+        from = b_end;
+    }
+    out
+}
+
 /// The last `max` characters of `text`, starting at a line break when it was cut.
 fn tail_chars(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -2973,20 +4222,63 @@ fn tail_chars(text: &str, max: usize) -> String {
     format!("…(earlier output left out)\n{rest}")
 }
 
+/// Returns true if the wrapped logical run `lines[start..end]` contains `"7717"`,
+/// without allocating anything.
+fn run_has_marker(lines: &[Option<(Vec<vt100::Cell>, bool)>], start: usize, end: usize) -> bool {
+    let mut state = 0u8; // 0: none, 1: "7", 2: "77", 3: "771"
+    for item in &lines[start..end] {
+        let Some((cells, _)) = item else { continue };
+        for cell in cells {
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let t = cell.contents();
+            if t.is_empty() {
+                state = 0;
+                continue;
+            }
+            for ch in t.chars() {
+                state = match (state, ch) {
+                    (0, '7') => 1,
+                    (1, '7') => 2,
+                    (2, '7') => 2,
+                    (2, '1') => 3,
+                    (3, '7') => return true,
+                    (_, '7') => 1,
+                    _ => 0,
+                };
+            }
+        }
+    }
+    false
+}
+
 /// Cells of the view's lines showing TermAI's marker text (also across wrapped
 /// rows), as (line, column), so they can be left blank.
+/// Fast-paths with zero allocations when no AI marker (`7717`) appears on screen.
 fn hidden_cells(lines: &[Option<(Vec<vt100::Cell>, bool)>]) -> std::collections::HashSet<(usize, u16)> {
     let mut hidden = std::collections::HashSet::new();
     let mut d = 0usize;
     while d < lines.len() {
-        let mut text = String::new();
-        let mut map: Vec<(usize, u16)> = vec![];
+        let run_start = d;
         loop {
-            let Some((cells, wrapped)) = &lines[d] else {
-                // A folded block's header ends any wrapped run.
+            let Some((_, wrapped)) = &lines[d] else {
                 d += 1;
                 break;
             };
+            d += 1;
+            if !*wrapped || d >= lines.len() {
+                break;
+            }
+        }
+        if !run_has_marker(lines, run_start, d) {
+            continue;
+        }
+        let mut text = String::new();
+        let mut map: Vec<(usize, u16)> = vec![];
+        for (row_d, item) in lines[run_start..d].iter().enumerate() {
+            let Some((cells, _)) = item else { continue };
+            let abs_d = run_start + row_d;
             for (col, cell) in cells.iter().enumerate() {
                 if cell.is_wide_continuation() {
                     continue;
@@ -2994,21 +4286,14 @@ fn hidden_cells(lines: &[Option<(Vec<vt100::Cell>, bool)>]) -> std::collections:
                 let t = cell.contents();
                 if t.is_empty() {
                     text.push(' ');
-                    map.push((d, col as u16));
+                    map.push((abs_d, col as u16));
                 } else {
                     for ch in t.chars() {
                         text.push(ch);
-                        map.push((d, col as u16));
+                        map.push((abs_d, col as u16));
                     }
                 }
             }
-            d += 1;
-            if !*wrapped || d >= lines.len() {
-                break;
-            }
-        }
-        if !text.contains("7717") {
-            continue;
         }
         for pat in HIDDEN {
             let mut from = 0;
@@ -3508,6 +4793,8 @@ pub struct TermOutput {
     pub response: Option<egui::Response>,
     /// The selection went to the clipboard (Ctrl+C with text selected).
     pub copied: bool,
+    /// An OSC 52 sequence wrote to the clipboard (when enabled and active).
+    pub osc52_copied: bool,
     /// A block button was pressed.
     pub block_action: Option<(u64, BlockAction)>,
     pub hovered_block: Option<u64>,
@@ -3536,48 +4823,73 @@ fn paste_bytes(send: &mut Vec<u8>, text: &str, bracketed: bool) {
 
 pub fn key_bytes(key: egui::Key, m: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     use egui::Key::*;
-    // App shortcuts use Ctrl+Shift or Alt+letter; leave those alone.
-    if m.ctrl && m.shift {
-        return None;
-    }
-    let arrow = |c: u8| -> Vec<u8> {
-        if m.ctrl {
-            vec![0x1b, b'[', b'1', b';', b'5', c]
-        } else if m.alt {
-            vec![0x1b, b'[', b'1', b';', b'3', c]
-        } else if app_cursor {
+    // Standard xterm CSI modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+    let mod_param = || -> Option<u8> {
+        let code = 1 + u8::from(m.shift) + u8::from(m.alt) * 2 + u8::from(m.ctrl) * 4;
+        (code > 1).then_some(code)
+    };
+    let csi_letter = |c: u8, ss3: bool| -> Vec<u8> {
+        if let Some(code) = mod_param() {
+            format!("\x1b[1;{code}{}", c as char).into_bytes()
+        } else if ss3 {
             vec![0x1b, b'O', c]
         } else {
             vec![0x1b, b'[', c]
         }
     };
+    let csi_tilde = |num: u8| -> Vec<u8> {
+        if let Some(code) = mod_param() {
+            format!("\x1b[{num};{code}~").into_bytes()
+        } else {
+            format!("\x1b[{num}~").into_bytes()
+        }
+    };
+    // Navigation & function keys support all Shift/Ctrl/Alt combinations in xterm CSI format.
+    let nav = match key {
+        ArrowUp => Some(csi_letter(b'A', app_cursor)),
+        ArrowDown => Some(csi_letter(b'B', app_cursor)),
+        ArrowRight => Some(csi_letter(b'C', app_cursor)),
+        ArrowLeft => Some(csi_letter(b'D', app_cursor)),
+        Home => Some(csi_letter(b'H', app_cursor)),
+        End => Some(csi_letter(b'F', app_cursor)),
+        PageUp => Some(csi_tilde(5)),
+        PageDown => Some(csi_tilde(6)),
+        Insert => Some(csi_tilde(2)),
+        Delete => Some(csi_tilde(3)),
+        F1 => Some(csi_letter(b'P', true)),
+        F2 => Some(csi_letter(b'Q', true)),
+        F3 => Some(csi_letter(b'R', true)),
+        F4 => Some(csi_letter(b'S', true)),
+        F5 => Some(csi_tilde(15)),
+        F6 => Some(csi_tilde(17)),
+        F7 => Some(csi_tilde(18)),
+        F8 => Some(csi_tilde(19)),
+        F9 => Some(csi_tilde(20)),
+        F10 => Some(csi_tilde(21)),
+        F11 => Some(csi_tilde(23)),
+        F12 => Some(csi_tilde(24)),
+        _ => None,
+    };
+    if let Some(v) = nav {
+        return Some(v);
+    }
+    // App shortcuts use Ctrl+Shift+letter/Tab; leave those alone.
+    if m.ctrl && m.shift {
+        return None;
+    }
     let v: Vec<u8> = match key {
         Enter => b"\r".to_vec(),
-        Backspace => if m.ctrl { vec![0x17] } else { vec![0x7f] },
+        Backspace => {
+            if m.alt {
+                vec![0x1b, 0x7f]
+            } else if m.ctrl {
+                vec![0x17]
+            } else {
+                vec![0x7f]
+            }
+        }
         Tab => if m.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() },
         Escape => vec![0x1b],
-        ArrowUp => arrow(b'A'),
-        ArrowDown => arrow(b'B'),
-        ArrowRight => arrow(b'C'),
-        ArrowLeft => arrow(b'D'),
-        Home => if app_cursor { b"\x1bOH".to_vec() } else { b"\x1b[H".to_vec() },
-        End => if app_cursor { b"\x1bOF".to_vec() } else { b"\x1b[F".to_vec() },
-        PageUp => b"\x1b[5~".to_vec(),
-        PageDown => b"\x1b[6~".to_vec(),
-        Insert => b"\x1b[2~".to_vec(),
-        Delete => b"\x1b[3~".to_vec(),
-        F1 => b"\x1bOP".to_vec(),
-        F2 => b"\x1bOQ".to_vec(),
-        F3 => b"\x1bOR".to_vec(),
-        F4 => b"\x1bOS".to_vec(),
-        F5 => b"\x1b[15~".to_vec(),
-        F6 => b"\x1b[17~".to_vec(),
-        F7 => b"\x1b[18~".to_vec(),
-        F8 => b"\x1b[19~".to_vec(),
-        F9 => b"\x1b[20~".to_vec(),
-        F10 => b"\x1b[21~".to_vec(),
-        F11 => b"\x1b[23~".to_vec(),
-        F12 => b"\x1b[24~".to_vec(),
         _ => {
             if m.ctrl && !m.alt {
                 let name = key.name();
@@ -4411,7 +5723,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
-                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: t0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
                     last = t.show(ui, egui::Id::unique("t"), rect, &o);
                     for (k, r) in &last.cards {
                         ui.interact(r.intersect(last.clip.unwrap()), egui::Id::unique(("card", *k)), Sense::click_and_drag());
@@ -4434,7 +5746,7 @@ mod tests {
             let mut res = None;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0))), time: Some(time), ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| {
-                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, attention: None, ai: true, remote_block: None };
+                let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
                 res = t.show(ui, egui::Id::unique("t"), Rect::from_min_size(egui::pos2(0.0, 0.0), size), &o).resized;
             });
             out.textures_delta.clear();
@@ -4481,6 +5793,497 @@ mod tests {
             now += 1.0;
         }
         assert!(!t.scrolled(), "still at {:?} (rows {}, wheel {})", t.at, t.rows, t.wheel);
+    }
+
+    #[test]
+    fn clear_sequences_work_across_chunk_boundaries() {
+        let mut t = with_ai_block(3);
+        let before_clears = t.clears;
+        // Split CSI 2 J right across chunks: "\x1b[2" then "J".
+        t.feed(b"\x1b[H\x1b[2", 3.0);
+        assert_eq!(t.clears, before_clears);
+        t.feed(b"J", 3.1);
+        assert_eq!(t.clears, before_clears + 1);
+        assert!(t.blocks.is_empty());
+
+        // Split CSI 3 J byte-by-byte after filling scrollback.
+        let mut t2 = Terminal::new(20, 5, 50);
+        for i in 0..15 {
+            t2.feed(format!("row {i}\r\n").as_bytes(), 0.0);
+        }
+        let sb_before = t2.parser.screen().scrollback_len() as i64;
+        assert!(sb_before > 0);
+        for b in b"\x1b[3J" {
+            t2.feed(&[*b], 1.0);
+        }
+        assert_eq!(t2.parser.screen().scrollback_len(), 0);
+        assert_eq!(t2.parser.callbacks().evicted, sb_before);
+    }
+
+    #[test]
+    fn terminal_queries_report_exact_cursor_da2_xtversion_and_osc_colors() {
+        let mut t = Terminal::new(80, 24, 100);
+        t.set_theme_colors(Color32::from_rgb(0xaa, 0xbb, 0xcc), Color32::from_rgb(0x11, 0x22, 0x33));
+        // DSR mid-chunk: cursor must be reported right after "hello" (row 1, col 6), not after "world\r\n".
+        t.feed(b"hello\x1b[6nworld\r\n", 0.0);
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[1;6R");
+        t.replies.clear();
+
+        // DA1, DA2, XTVERSION, OSC 10, OSC 11 (including chunk split).
+        t.feed(b"\x1b[c\x1b[>c\x1b[>0", 1.0);
+        t.feed(b"q\x1b]10;?\x07\x1b]11;?\x1b\\", 1.1);
+        let replies = String::from_utf8_lossy(&t.replies);
+        assert!(replies.contains("\x1b[?62;22c"), "DA1 missing: {replies:?}");
+        assert!(replies.contains("\x1b[>0;10;1c"), "DA2 missing: {replies:?}");
+        assert!(replies.contains("\x1bP>|TermAI\x1b\\"), "XTVERSION missing: {replies:?}");
+        assert!(replies.contains("\x1b]10;rgb:aaaa/bbbb/cccc\x1b\\"), "OSC 10 missing: {replies:?}");
+        assert!(replies.contains("\x1b]11;rgb:1111/2222/3333\x1b\\"), "OSC 11 missing: {replies:?}");
+    }
+
+    #[test]
+    fn osc52_clipboard_decoding_and_size_limit() {
+        let mut t = Terminal::new(80, 24, 100);
+        t.feed(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07", 0.0);
+        assert_eq!(t.pending_clipboard.as_deref(), Some("hello world"));
+        t.pending_clipboard = None;
+        // Over-limit payload (> 256 KiB decoded) is ignored.
+        let huge = "A".repeat(400_000);
+        t.feed(format!("\x1b]52;c;{huge}\x07").as_bytes(), 1.0);
+        assert_eq!(t.pending_clipboard, None);
+    }
+
+    #[test]
+    fn osc8_and_url_autodetection() {
+        let mut t = Terminal::new(80, 24, 100);
+        t.feed(b"See \x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07 and (https://rust-lang.org/a_(b)).\r\n", 0.0);
+        assert_eq!(t.osc8_links.len(), 1);
+        assert_eq!(t.osc8_links[0].url, "https://example.com/docs");
+        assert_eq!((t.osc8_links[0].start_col, t.osc8_links[0].end_col), (4, 8));
+        // Unsafe scheme is ignored.
+        t.feed(b"\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07", 0.1);
+        assert_eq!(t.osc8_links.len(), 1);
+        let urls = find_urls_in_line("Visit (https://rust-lang.org/a_(b)), or http://127.0.0.1:8080/test.");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].2, "https://rust-lang.org/a_(b)");
+        assert_eq!(urls[1].2, "http://127.0.0.1:8080/test");
+    }
+
+    #[test]
+    fn mouse_encoding_and_shift_bypass_for_local_selection() {
+        let none = egui::Modifiers::NONE;
+        // SGR 1006 press, release, drag, wheel.
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Sgr, 0, 9, 4, true, none).unwrap(), b"\x1b[<0;10;5M");
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Sgr, 0, 9, 4, false, none).unwrap(), b"\x1b[<0;10;5m");
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Sgr, 32, 10, 4, true, none).unwrap(), b"\x1b[<32;11;5M");
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Sgr, 64, 9, 4, true, none).unwrap(), b"\x1b[<64;10;5M");
+        // X10 Default encoding.
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Default, 0, 0, 0, true, none).unwrap(), b"\x1b[M !!");
+        assert_eq!(encode_mouse(vt100::MouseProtocolEncoding::Default, 0, 0, 0, false, none).unwrap(), b"\x1b[M#!!");
+
+        // Live test: enable SGR mouse reporting (?1000h?1006h); plain click forwards SGR,
+        // while Shift+drag bypasses mouse forwarding and selects text locally!
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new(80, 24, 100);
+        t.feed(b"\x1b[?1000h\x1b[?1006hhello world\r\n", 0.0);
+        assert!(t.mouse_reporting());
+        let p0 = egui::pos2(PAD_L + 4.0, PAD_T + 8.0);
+        let p1 = egui::pos2(PAD_L + 80.0, PAD_T + 8.0);
+        let press = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        let o1 = show_frames(&ctx, &mut t, p0, vec![press(p0, true, none)], 1.0, 1);
+        assert!(String::from_utf8_lossy(&o1.send).starts_with("\x1b[<0;"), "got {:?}", String::from_utf8_lossy(&o1.send));
+        let _ = show_frames(&ctx, &mut t, p0, vec![press(p0, false, none)], 1.1, 1);
+        // Shift+drag: must NOT send mouse escape codes and MUST select local text!
+        let shift = egui::Modifiers::SHIFT;
+        let run_shift = |t: &mut Terminal, at: egui::Pos2, mut ev: Vec<egui::Event>, time: f64| {
+            ev.insert(0, egui::Event::PointerMoved(at));
+            let theme = theme_by_name(DEFAULT_THEME);
+            let mut last = TermOutput::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(900.0, 260.0))),
+                time: Some(time),
+                events: ev,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: time, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
+                    last = t.show(ui, egui::Id::unique("t"), rect, &o);
+                });
+            });
+            out.textures_delta.clear();
+            last
+        };
+        let o2 = run_shift(&mut t, p0, vec![], 1.95);
+        assert!(o2.send.is_empty());
+        let o2 = run_shift(&mut t, p0, vec![press(p0, true, shift)], 2.0);
+        assert!(o2.send.is_empty(), "Shift+press must not forward mouse: {:?}", o2.send);
+        let _ = run_shift(&mut t, p0 + Vec2::new(6.0, 0.0), vec![], 2.05);
+        let o3 = run_shift(&mut t, p1, vec![], 2.1);
+        assert!(o3.send.is_empty());
+        let o4 = run_shift(&mut t, p1, vec![press(p1, false, shift)], 2.2);
+        assert!(o4.send.is_empty(), "Shift+release must not forward mouse: {:?}", o4.send);
+        assert!(
+            t.selection_text().is_some_and(|s| s.contains("hello")),
+            "sel: {:?}, start={:?}, end={:?}, screen={:?}",
+            t.selection_text(),
+            t.sel_start,
+            t.sel_end,
+            t.parser.screen().contents()
+        );
+    }
+
+    #[test]
+    fn ime_commit_sends_utf8_bytes() {
+        let ctx = egui::Context::default();
+        let mut t = Terminal::new(80, 24, 100);
+        let id = egui::Id::unique("ime_t");
+        ctx.memory_mut(|m| m.request_focus(id));
+        let theme = theme_by_name(DEFAULT_THEME);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(900.0, 300.0))),
+            time: Some(1.0),
+            events: vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit { text: "にほ".into(), active_range_chars: None }),
+                egui::Event::Ime(egui::ImeEvent::Commit("日本語".into())),
+            ],
+            ..Default::default()
+        };
+        let mut sent = vec![];
+        let mut out = ctx.run_ui(input, |ui| {
+            let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now: 1.0, reserve_bottom: 0.0, hide_live_prompt: false, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: false, remote_block: None };
+            sent = t.show(ui, id, ui.available_rect_before_wrap(), &o).send;
+        });
+        out.textures_delta.clear();
+        assert_eq!(sent, "日本語".as_bytes());
+        assert!(t.ime_preedit.is_empty());
+    }
+
+    #[test]
+    fn search_finds_matches_and_navigates() {
+        let mut t = Terminal::new(60, 6, 1000);
+        for i in 0..30 {
+            let word = if i == 2 || i == 15 || i == 28 { "ERROR: boom" } else { "ok" };
+            t.feed(format!("line {i} {word}\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        t.open_search();
+        t.search_query = "error".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 3);
+        assert_eq!(t.search_matches[0].0, 2);
+        assert_eq!(t.search_matches[1].0, 15);
+        assert_eq!(t.search_matches[2].0, 28);
+        t.search_current = 2;
+        t.search_prev();
+        assert_eq!(t.search_current, 1);
+        t.search_prev();
+        assert_eq!(t.search_current, 0);
+        assert!(t.scrolled(), "scrolling to match on row 2");
+        t.search_next();
+        assert_eq!(t.search_current, 1);
+        t.close_search();
+        assert!(!t.search_open && t.search_matches.is_empty());
+    }
+
+    #[test]
+    fn search_finds_wrapped_row_matches_with_multi_row_spans() {
+        // 20-column terminal: URL wraps cleanly across row 0 and row 1.
+        let mut t = Terminal::new(20, 6, 100);
+        t.feed(b"0123456789abcdeWRAP_MATCH_HERE\r\n", 0.0);
+        // Row 0: "0123456789abcdeWRAP_" (cols 0..20, wrapped = true)
+        // Row 1: "MATCH_HERE"           (cols 0..10, wrapped = false)
+        assert!(t.parser.screen().row_wrapped(0));
+        t.open_search();
+        t.search_query = "wrap_match_here".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0], (0, 15, 20));
+        assert_eq!(t.search_spans, vec![(0, 15, 20, 0), (1, 0, 10, 0)]);
+    }
+
+    #[test]
+    fn search_maps_unicode_cjk_emoji_and_combining_columns() {
+        let mut t = Terminal::new(40, 8, 100);
+        t.feed("日本語ERROR\r\n".as_bytes(), 0.0);
+        t.feed("🀄ok\r\n".as_bytes(), 0.1);
+        t.feed("e\u{0301}ok\r\n".as_bytes(), 0.2);
+        t.feed("ש\u{05B0}לום hit\r\n".as_bytes(), 0.3);
+
+        // Verify vt100 cell positions match our expected display columns.
+        assert_eq!(t.parser.screen().cell(0, 6).unwrap().contents(), "E");
+        assert_eq!(t.parser.screen().cell(1, 2).unwrap().contents(), "o");
+        assert_eq!(t.parser.screen().cell(2, 1).unwrap().contents(), "o");
+        assert_eq!(t.parser.screen().cell(3, 5).unwrap().contents(), "h");
+
+        t.open_search();
+        t.search_query = "error".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 6, 11)]);
+
+        t.search_query = "本語".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 2, 6)]);
+
+        t.search_query = "ok".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(1, 2, 4), (2, 1, 3)]);
+
+        t.search_query = "hit".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(3, 5, 8)]);
+    }
+
+    #[test]
+    fn search_strips_hidden_shell_integration_markers() {
+        // Narrow width so the marker wraps across rows too.
+        let mut t = Terminal::new(30, 8, 100);
+        t.feed(format!("ls -la{MARK_SH}\r\n").as_bytes(), 0.0);
+        t.feed(format!("dir{MARK_PS}\r\n").as_bytes(), 0.1);
+        t.feed(format!("pwd{MARK_STATUS}\r\n").as_bytes(), 0.2);
+
+        t.open_search();
+        for forbidden in ["7717", "printf", "$?", "Write-Host", "$status"] {
+            t.search_query = forbidden.into();
+            t.update_search();
+            assert!(
+                t.search_matches.is_empty(),
+                "hidden marker text {forbidden:?} must not match: {:?}",
+                t.search_matches
+            );
+        }
+        // Visible commands before the markers still match at exact columns.
+        t.search_query = "ls -la".into();
+        t.update_search();
+        assert_eq!(t.search_matches, vec![(0, 0, 6)]);
+    }
+
+    #[test]
+    fn search_cap_keeps_newest_matches_and_preserves_current_across_eviction() {
+        // 1. Cap keeps the NEWEST SEARCH_MAX_MATCHES matches, dropping oldest.
+        let mut t = Terminal::new(60, 6, 2000);
+        for i in 0..1050 {
+            // 10 matches per row -> 10,500 total matches (> 10,000 cap).
+            t.feed(format!("{i:04} hit hit hit hit hit hit hit hit hit hit\r\n").as_bytes(), 0.0);
+        }
+        t.open_search();
+        t.search_query = "hit".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), SEARCH_MAX_MATCHES);
+        assert_eq!(t.search_matches.last().unwrap().0, 1049, "newest row must be kept");
+        assert!(t.search_matches.first().unwrap().0 >= 50, "oldest rows dropped: {:?}", t.search_matches.first());
+
+        // 2. Current match anchor (abs, col) survives eviction of older rows and newly appended matches.
+        let mut t2 = Terminal::new(40, 5, 15);
+        for i in 0..15 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        t2.open_search();
+        t2.search_query = "match".into();
+        t2.update_search();
+        // Pick the match on row 10 as current.
+        let idx10 = t2.search_matches.iter().position(|m| m.0 == 10).expect("row 10 match");
+        t2.search_current = idx10;
+        let anchored = t2.search_matches[idx10];
+        // Feed 10 more rows so rows 0..5 are evicted AND new matches arrive at the bottom.
+        for i in 15..25 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        assert!(t2.parser.callbacks().evicted > 0);
+        t2.update_search();
+        assert_eq!(t2.search_matches[t2.search_current], anchored, "current match must stay anchored on row 10");
+        assert!(t2.search_matches.iter().all(|m| m.0 >= t2.parser.callbacks().evicted));
+
+        // 3. If the anchored row itself gets evicted, search_current clamps cleanly without panicking.
+        for i in 25..60 {
+            t2.feed(format!("row {i} match\r\n").as_bytes(), i as f64 * 0.1);
+        }
+        t2.update_search();
+        assert!(t2.search_current < t2.search_matches.len());
+        assert_eq!(t2.search_current, 0, "evicted anchor falls forward to oldest surviving match");
+    }
+
+    #[test]
+    fn search_throttles_streaming_rescans_and_scans_incrementally() {
+        let ctx = egui::Context::default();
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut t = Terminal::new(60, 6, 200);
+        for i in 0..20 {
+            t.feed(format!("scroll {i} needle\r\n").as_bytes(), 0.0);
+        }
+        t.open_search();
+        t.search_query = "needle".into();
+        t.search_dirty = true;
+
+        let draw = |t: &mut Terminal, now: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 200.0))),
+                time: Some(now),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let o = ViewOpts {
+                    theme: &theme,
+                    font_size: 14.0,
+                    line_height: 1.2,
+                    blink: false,
+                    now,
+                    reserve_bottom: 0.0,
+                    hide_live_prompt: false,
+                    keys_to_editor: false,
+                    error_hint: None,
+                    force_hover: None,
+                    active: true,
+                    osc52_clipboard: false,
+                    attention: None,
+                    ai: false,
+                    remote_block: None,
+                };
+                t.show(ui, egui::Id::unique("search_throttle"), ui.available_rect_before_wrap(), &o);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Initial scan runs immediately.
+        draw(&mut t, 1.0);
+        assert!(!t.search_dirty);
+        assert_eq!(t.search_matches.len(), 20);
+        let scanned_before = t.search_scanned_until.expect("incremental boundary recorded");
+
+        // Streaming output 50 ms later (< 150 ms) must be throttled, not rescanned immediately.
+        t.feed(b"streamed needle\r\n", 1.05);
+        assert!(t.search_dirty);
+        draw(&mut t, 1.05);
+        assert!(t.search_dirty, "rescan should be throttled within 150 ms");
+        assert_eq!(t.search_matches.len(), 20);
+
+        // Once >= 150 ms have elapsed, incremental rescan picks up the new match.
+        draw(&mut t, 1.25);
+        assert!(!t.search_dirty);
+        assert_eq!(t.search_matches.len(), 21);
+        assert!(t.search_scanned_until.unwrap() >= scanned_before);
+    }
+
+    #[test]
+    fn search_scopes_to_alternate_screen_when_active() {
+        let mut t = Terminal::new(60, 6, 100);
+        t.feed(b"normal_only_text\r\n", 0.0);
+        t.feed(b"\x1b[?1049h", 0.1);
+        assert!(t.parser.screen().alternate_screen());
+        t.feed(b"alt_only_text\r\n", 0.2);
+
+        t.open_search();
+        t.search_query = "normal_only".into();
+        t.update_search();
+        assert!(t.search_matches.is_empty(), "normal screen must not be searched on alt screen");
+
+        t.search_query = "alt_only".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0].1, 0);
+        assert_eq!(t.search_matches[0].2, 8);
+
+        // Returning to normal screen restores normal-screen search scope.
+        t.feed(b"\x1b[?1049l", 0.3);
+        assert!(!t.parser.screen().alternate_screen());
+        t.search_query = "normal_only".into();
+        t.update_search();
+        assert_eq!(t.search_matches.len(), 1);
+        assert_eq!(t.search_matches[0], (0, 0, 11));
+    }
+
+    #[test]
+    fn osc52_clipboard_requires_setting_and_active_pane() {
+        let ctx = egui::Context::default();
+        let theme = theme_by_name(DEFAULT_THEME);
+        let mut t = Terminal::new(80, 24, 100);
+        let run = |t: &mut Terminal, osc52_clipboard: bool, active: bool, now: f64| -> TermOutput {
+            let mut res = TermOutput::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 300.0))),
+                time: Some(now),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let o = ViewOpts {
+                    theme: &theme,
+                    font_size: 14.0,
+                    line_height: 1.2,
+                    blink: false,
+                    now,
+                    reserve_bottom: 0.0,
+                    hide_live_prompt: false,
+                    keys_to_editor: false,
+                    error_hint: None,
+                    force_hover: None,
+                    active,
+                    osc52_clipboard,
+                    attention: None,
+                    ai: false,
+                    remote_block: None,
+                };
+                res = t.show(ui, egui::Id::unique("osc52_gate"), ui.available_rect_before_wrap(), &o);
+            });
+            out.textures_delta.clear();
+            res
+        };
+
+        // 1. Disabled setting: pending write is discarded and osc52_copied stays false.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 0.0);
+        assert_eq!(t.pending_clipboard.as_deref(), Some("hello"));
+        let o1 = run(&mut t, false, true, 1.0);
+        assert!(!o1.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
+
+        // 2. Enabled setting, inactive pane: pending write is discarded and osc52_copied stays false.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 2.0);
+        let o2 = run(&mut t, true, false, 2.0);
+        assert!(!o2.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
+
+        // 3. Enabled setting AND active pane: clipboard write proceeds and sets osc52_copied.
+        t.feed(b"\x1b]52;c;aGVsbG8=\x07", 3.0);
+        let o3 = run(&mut t, true, true, 3.0);
+        assert!(o3.osc52_copied);
+        assert_eq!(t.pending_clipboard, None);
+    }
+
+    #[test]
+    fn key_bytes_supports_alt_backspace_and_xterm_modifiers() {
+        use egui::{Key, Modifiers};
+        assert_eq!(key_bytes(Key::Backspace, Modifiers::ALT, false).unwrap(), b"\x1b\x7f");
+        assert_eq!(key_bytes(Key::Backspace, Modifiers::CTRL, false).unwrap(), vec![0x17]);
+        assert_eq!(key_bytes(Key::Home, Modifiers::CTRL, false).unwrap(), b"\x1b[1;5H");
+        assert_eq!(key_bytes(Key::End, Modifiers::SHIFT, false).unwrap(), b"\x1b[1;2F");
+        assert_eq!(key_bytes(Key::Delete, Modifiers::ALT, false).unwrap(), b"\x1b[3;3~");
+        assert_eq!(key_bytes(Key::PageUp, Modifiers::SHIFT, false).unwrap(), b"\x1b[5;2~");
+        assert_eq!(key_bytes(Key::Insert, Modifiers::CTRL, false).unwrap(), b"\x1b[2;5~");
+        assert_eq!(key_bytes(Key::F1, Modifiers::SHIFT, false).unwrap(), b"\x1b[1;2P");
+        assert_eq!(key_bytes(Key::F5, Modifiers::CTRL, false).unwrap(), b"\x1b[15;5~");
+        assert_eq!(key_bytes(Key::F12, Modifiers::ALT, false).unwrap(), b"\x1b[24;3~");
+        assert_eq!(key_bytes(Key::ArrowUp, Modifiers::SHIFT, false).unwrap(), b"\x1b[1;2A");
+        // App shortcut Ctrl+Shift+C still returns None.
+        assert_eq!(key_bytes(Key::C, Modifiers::CTRL | Modifiers::SHIFT, false), None);
+    }
+
+    #[test]
+    fn recent_text_backwards_scan_matches_lines() {
+        let mut t = Terminal::new(80, 24, 100);
+        assert_eq!(t.recent_text(5), "");
+        t.transcript = "a\nb\nc\nd\n".into();
+        assert_eq!(t.recent_text(0), "");
+        assert_eq!(t.recent_text(2), "c\nd");
+        assert_eq!(t.recent_text(10), "a\nb\nc\nd");
+        t.transcript = "one\ntwo\n\n".into();
+        assert_eq!(t.recent_text(2), "two\n");
+    }
+
+    #[test]
+    fn themes_cache_returns_consistent_themes() {
+        let a = themes_slice();
+        let b = themes_slice();
+        assert_eq!(a.as_ptr(), b.as_ptr());
+        assert_eq!(theme_by_name(DEFAULT_THEME).name, DEFAULT_THEME);
+        assert_eq!(theme_by_name("Dracula").name, "Dracula");
     }
 }
 

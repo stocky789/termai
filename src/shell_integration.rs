@@ -126,11 +126,70 @@ pub fn integration_dir() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-fn write_temp(name: &str, text: &str) -> Option<std::path::PathBuf> {
+/// Escapes single quotes for a PowerShell single-quoted string literal (`'` → `''`).
+pub fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Safely single-quotes a value for POSIX shells / zsh (`'` → `'\''`).
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Builds the `.zshenv` and `.zshrc` shim scripts for a given original `ZDOTDIR`.
+fn zsh_scripts(zdot: &str) -> (String, String) {
+    if zdot.is_empty() {
+        (
+            "[ -f ~/.zshenv ] && . ~/.zshenv\n".into(),
+            format!("unset ZDOTDIR\n[ -f ~/.zshrc ] && . ~/.zshrc\n{SH_HOOKS}"),
+        )
+    } else {
+        let q = sh_single_quote(zdot);
+        (
+            format!("[ -f {q}/.zshenv ] && . {q}/.zshenv\n"),
+            format!("ZDOTDIR={q}\n[ -f \"$ZDOTDIR/.zshrc\" ] && . \"$ZDOTDIR/.zshrc\"\n{SH_HOOKS}"),
+        )
+    }
+}
+
+/// Writes `text` to `dir/name` atomically via a unique temp file + rename, skipping
+/// the write when the file already contains the exact bytes so concurrent launches
+/// never clobber a file another shell is sourcing.
+fn write_atomic_in(dir: &std::path::Path, name: &str, text: &str) -> Option<std::path::PathBuf> {
+    let dest = dir.join(name);
+    if std::fs::read(&dest).ok().as_deref() == Some(text.as_bytes()) {
+        return Some(dest);
+    }
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    match std::fs::rename(&tmp, &dest) {
+        Ok(()) => Some(dest),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            // On Windows, another process may hold `dest` open while sourcing it, or
+            // another tab may have just finished writing the exact same bytes.
+            if std::fs::read(&dest).ok().as_deref() == Some(text.as_bytes()) {
+                Some(dest)
+            } else {
+                std::fs::write(&dest, text).ok()?;
+                Some(dest)
+            }
+        }
+    }
+}
+
+/// Writes a hook file into `integration_dir()` atomically.
+pub fn write_hook_file(name: &str, text: &str) -> Option<std::path::PathBuf> {
     let dir = integration_dir()?;
-    let p = dir.join(name);
-    std::fs::write(&p, text).ok()?;
-    Some(p)
+    write_atomic_in(&dir, name, text)
 }
 
 /// Extra arguments and environment that load TermAI's hooks into a local shell.
@@ -145,15 +204,16 @@ pub fn local_injection(program: &str, args: &[String]) -> (Vec<String>, Vec<(Str
             if own {
                 return none;
             }
-            let Some(p) = write_temp("termai.ps1", PS_HOOKS) else { return none };
-            (vec!["-NoExit".into(), "-Command".into(), format!(". '{}'", p.display())], vec![])
+            let Some(p) = write_hook_file("termai.ps1", PS_HOOKS) else { return none };
+            let escaped = ps_single_quote(&p.display().to_string());
+            (vec!["-NoExit".into(), "-Command".into(), format!(". '{escaped}'")], vec![])
         }
         "bash" => {
             if lower.iter().any(|a| a != "-i") {
                 return none;
             }
             let rc = format!("[ -f ~/.bashrc ] && . ~/.bashrc\n{SH_HOOKS}");
-            let Some(p) = write_temp("bashrc", &rc) else { return none };
+            let Some(p) = write_hook_file("bashrc", &rc) else { return none };
             (vec!["--rcfile".into(), p.display().to_string()], vec![])
         }
         "zsh" => {
@@ -162,9 +222,8 @@ pub fn local_injection(program: &str, args: &[String]) -> (Vec<String>, Vec<(Str
             }
             let home = directories::UserDirs::new().map(|u| u.home_dir().display().to_string()).unwrap_or_default();
             let zdot = std::env::var("ZDOTDIR").unwrap_or(home);
-            let env_file = format!("[ -f \"{zdot}/.zshenv\" ] && . \"{zdot}/.zshenv\"\n");
-            let rc = format!("ZDOTDIR=\"{zdot}\"\n[ -f \"$ZDOTDIR/.zshrc\" ] && . \"$ZDOTDIR/.zshrc\"\n{SH_HOOKS}");
-            let (Some(_), Some(p)) = (write_temp(".zshenv", &env_file), write_temp(".zshrc", &rc)) else { return none };
+            let (env_file, rc) = zsh_scripts(&zdot);
+            let (Some(_), Some(p)) = (write_hook_file(".zshenv", &env_file), write_hook_file(".zshrc", &rc)) else { return none };
             let dir = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
             (vec![], vec![("ZDOTDIR".into(), dir)])
         }
@@ -332,6 +391,50 @@ mod tests {
         assert_eq!((b.command.as_str(), b.exit), ("dir", None));
         let p = pwsh_bootstrap_line(20, 100);
         assert!(p.starts_with(" [Console]::Write(") && p.contains("FromBase64String") && !p.contains('\n'));
+    }
+
+    #[test]
+    fn ps_and_zsh_quoting_handles_special_chars() {
+        assert_eq!(ps_single_quote(r"C:\Users\O'Connor\termai.ps1"), r"C:\Users\O''Connor\termai.ps1");
+        assert_eq!(sh_single_quote("/home/a'b/$USER/`id`/\"q\""), "'/home/a'\\''b/$USER/`id`/\"q\"'");
+
+        let (env, rc) = zsh_scripts("/home/O'Brien/$(whoami)");
+        assert_eq!(env, "[ -f '/home/O'\\''Brien/$(whoami)'/.zshenv ] && . '/home/O'\\''Brien/$(whoami)'/.zshenv\n");
+        assert!(rc.starts_with("ZDOTDIR='/home/O'\\''Brien/$(whoami)'\n"), "{rc}");
+        assert!(rc.contains("[ -f \"$ZDOTDIR/.zshrc\" ] && . \"$ZDOTDIR/.zshrc\""));
+
+        let (env_empty, rc_empty) = zsh_scripts("");
+        assert_eq!(env_empty, "[ -f ~/.zshenv ] && . ~/.zshenv\n");
+        assert!(rc_empty.starts_with("unset ZDOTDIR\n"));
+    }
+
+    #[test]
+    fn atomic_hook_writes_handle_concurrency() {
+        let dir = std::env::temp_dir().join(format!("termai-sh-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        let p = write_atomic_in(&d, "termai.ps1", PS_HOOKS).expect("write ok");
+                        let got = std::fs::read_to_string(&p).expect("read ok");
+                        assert_eq!(got, PS_HOOKS);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // No leftover temp files.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5167,6 +5167,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "ttf-parser",
+ "unicode-width",
  "ureq",
  "uuid",
  "vt100",

@@ -167,13 +167,15 @@ pub fn purge_data() {
     remove_dirs(&data_dirs());
 }
 
-/// Everywhere TermAI keeps files: the vault's folders and the window state eframe saves.
+/// Everywhere TermAI keeps files: the vault's folders, the updater's staging folder and the
+/// window state eframe saves.
 fn data_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![];
     if let Some(d) = directories::ProjectDirs::from("org", "TermAI", "TermAI") {
         dirs.extend([d.config_dir(), d.data_dir(), d.data_local_dir(), d.cache_dir(), d.preference_dir()].map(Path::to_path_buf));
         dirs.extend(d.runtime_dir().map(Path::to_path_buf));
     }
+    dirs.push(crate::update::stage_dir());
     dirs.extend(eframe::storage_dir("TermAI"));
     dirs
 }
@@ -296,13 +298,18 @@ mod tests {
     fn purge_removes_only_termai_folders() {
         let root = std::env::temp_dir().join(format!("termai-purge-{}", uuid::Uuid::new_v4()));
         let config = root.join("TermAI").join("TermAI").join("config");
+        let stage = root.join("termai").join("update");
         let keep = root.join("Other");
         std::fs::create_dir_all(config.join("threads")).unwrap();
         std::fs::write(config.join("vault.json"), "{}").unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("termai.exe"), b"staged").unwrap();
         std::fs::create_dir_all(&keep).unwrap();
-        remove_dirs(&[config]);
+        remove_dirs(&[config, stage]);
         assert!(!root.join("TermAI").exists());
+        assert!(!root.join("termai").exists());
         assert!(keep.exists());
         std::fs::remove_dir_all(&root).unwrap();
+        assert!(data_dirs().contains(&crate::update::stage_dir()));
     }
 }

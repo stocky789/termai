@@ -202,9 +202,36 @@ impl Submit {
 const FP_MIN: usize = 4;
 const FP_MAX: usize = 64;
 
+#[derive(Clone, Copy)]
 struct Fingerprint {
     len: usize,
     hash: u64,
+    p32: u32,
+    bit: u16,
+}
+
+struct FpSet {
+    items: Vec<Fingerprint>,
+    /// 4096-bit keyed 4-byte prefix filter (fits in L1 cache).
+    bitset: [u64; 64],
+    min_len: usize,
+}
+
+impl FpSet {
+    fn new() -> Self {
+        Self { items: Vec::new(), bitset: [0; 64], min_len: usize::MAX }
+    }
+
+    fn rebuild(&mut self) {
+        self.bitset = [0; 64];
+        self.min_len = usize::MAX;
+        for f in &self.items {
+            self.bitset[(f.bit >> 6) as usize] |= 1u64 << (f.bit & 63);
+            if f.len < self.min_len {
+                self.min_len = f.len;
+            }
+        }
+    }
 }
 
 fn fp_key() -> &'static std::collections::hash_map::RandomState {
@@ -212,9 +239,21 @@ fn fp_key() -> &'static std::collections::hash_map::RandomState {
     KEY.get_or_init(std::collections::hash_map::RandomState::new)
 }
 
-fn fps() -> &'static Mutex<Vec<Fingerprint>> {
-    static FPS: OnceLock<Mutex<Vec<Fingerprint>>> = OnceLock::new();
-    FPS.get_or_init(|| Mutex::new(Vec::new()))
+fn fp_prefilter_key() -> u64 {
+    static KEY: OnceLock<u64> = OnceLock::new();
+    *KEY.get_or_init(|| fp_hash(b"termai-fp-prefilter-v1") | 1)
+}
+
+#[inline]
+fn fp_mix4(b: &[u8]) -> (u32, u16) {
+    let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+    let mix = (w ^ fp_prefilter_key()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mix >> 32) as u32, (mix >> 52) as u16)
+}
+
+fn fps() -> &'static Mutex<FpSet> {
+    static FPS: OnceLock<Mutex<FpSet>> = OnceLock::new();
+    FPS.get_or_init(|| Mutex::new(FpSet::new()))
 }
 
 fn fp_hash(b: &[u8]) -> u64 {
@@ -227,44 +266,66 @@ fn fp_hash(b: &[u8]) -> u64 {
 /// it can be found in text later without keeping the text.
 pub fn fingerprint(secret: &str) {
     let s = secret.trim_end_matches(['\r', '\n']);
-    if s.len() < FP_MIN {
+    let bytes = s.as_bytes();
+    if bytes.len() < FP_MIN {
         return;
     }
-    let f = Fingerprint { len: s.len(), hash: fp_hash(s.as_bytes()) };
-    let mut l = fps().lock().unwrap();
-    if l.iter().any(|x| x.len == f.len && x.hash == f.hash) {
+    let (p32, bit) = fp_mix4(bytes);
+    let f = Fingerprint { len: bytes.len(), hash: fp_hash(bytes), p32, bit };
+    let mut set = fps().lock().unwrap_or_else(|e| e.into_inner());
+    if set.items.iter().any(|x| x.len == f.len && x.hash == f.hash) {
         return;
     }
-    l.push(f);
-    if l.len() > FP_MAX {
-        l.remove(0);
+    set.items.push(f);
+    if set.items.len() > FP_MAX {
+        set.items.remove(0);
     }
+    set.rebuild();
 }
 
 /// Byte ranges of `text` that hash like a fingerprinted secret.
+/// Uses a single-pass keyed 4-byte prefix bitset so scanning 120 KB across 64
+/// fingerprints takes a fraction of a millisecond.
 fn secret_spans(text: &str) -> Vec<(usize, usize)> {
-    let l = fps().lock().unwrap();
-    if l.is_empty() {
-        return vec![];
-    }
+    let (items, bitset, min_len) = {
+        let set = fps().lock().unwrap_or_else(|e| e.into_inner());
+        if set.items.is_empty() || text.len() < set.min_len {
+            return vec![];
+        }
+        (set.items.clone(), set.bitset, set.min_len)
+    };
     let b = text.as_bytes();
+    let last = b.len() - min_len;
     let mut out: Vec<(usize, usize)> = vec![];
-    for f in l.iter() {
-        if f.len > b.len() {
+    for i in 0..=last {
+        let (p32, bit) = fp_mix4(&b[i..]);
+        if (bitset[(bit >> 6) as usize] & (1u64 << (bit & 63))) == 0 {
             continue;
         }
-        let mut i = 0;
-        while i + f.len <= b.len() {
-            if text.is_char_boundary(i) && text.is_char_boundary(i + f.len) && fp_hash(&b[i..i + f.len]) == f.hash {
+        if !text.is_char_boundary(i) {
+            continue;
+        }
+        for f in &items {
+            if f.p32 == p32 && i + f.len <= b.len() && text.is_char_boundary(i + f.len) && fp_hash(&b[i..i + f.len]) == f.hash {
                 out.push((i, i + f.len));
-                i += f.len;
-            } else {
-                i += 1;
             }
         }
     }
-    out.sort();
-    out
+    if out.len() <= 1 {
+        return out;
+    }
+    out.sort_by_key(|&(a, z)| (a, std::cmp::Reverse(z)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+    for (a, z) in out {
+        if let Some(prev) = merged.last_mut() {
+            if a <= prev.1 {
+                prev.1 = prev.1.max(z);
+                continue;
+            }
+        }
+        merged.push((a, z));
+    }
+    merged
 }
 
 /// Whether `text` contains a value the person entered in a credential card.
@@ -456,7 +517,10 @@ pub fn classify(line: &str, recent: &[String], command: Option<&str>) -> Option<
     if l.ends_with("::") || crate::app::is_shell_prompt(t) {
         return None;
     }
-    let body = l.trim_end_matches([':', '?', ' ', '.']).trim().to_string();
+    // sudo-rs (Ubuntu's sudo since 25.10): "[sudo: authenticate] Password:". The tag's
+    // colon is not part of the question.
+    let sudo_rs = l.strip_prefix("[sudo: ").and_then(|r| r.split_once("] ")).map(|(_, ask)| ask);
+    let body = sudo_rs.unwrap_or(&l).trim_end_matches([':', '?', ' ', '.']).trim().to_string();
     let bare_full = strip_quoted(&body);
     let bare = bare_full.split_whitespace().collect::<Vec<_>>().join(" ");
     if bare.is_empty() || bare.contains(':') || bare.contains('=') || bare.contains('|') || bare.contains('{') || bare.contains('<') || bare.contains('>') {
@@ -512,7 +576,10 @@ pub fn classify(line: &str, recent: &[String], command: Option<&str>) -> Option<
 
     match kind {
         Kind::Password => {
-            if let Some(u) = after("[sudo] password for ") {
+            if sudo_rs.is_some() {
+                d.tool = "sudo";
+                strong = true;
+            } else if let Some(u) = after("[sudo] password for ") {
                 d.tool = "sudo";
                 d.user = u.split_whitespace().next().map(str::to_string);
                 strong = true;
@@ -1270,10 +1337,381 @@ pub fn looks_like_secret_input(text: &str) -> bool {
 }
 
 /// Known token shapes (prefix, shortest whole length).
-const TOKEN_PREFIXES: &[(&str, usize)] = &[("ghp_", 30), ("gho_", 30), ("ghu_", 30), ("ghs_", 30), ("github_pat_", 40), ("glpat-", 20), ("xoxb-", 20), ("xoxp-", 20), ("sk-", 24), ("AKIA", 20), ("npm_", 30)];
+const TOKEN_PREFIXES: &[(&str, usize)] = &[
+    ("ghp_", 30),
+    ("gho_", 30),
+    ("ghu_", 30),
+    ("ghs_", 30),
+    ("ghr_", 30),
+    ("github_pat_", 40),
+    ("glpat-", 20),
+    ("xoxb-", 20),
+    ("xoxp-", 20),
+    ("sk-ant-", 24),
+    ("sk-proj-", 24),
+    ("sk-", 24),
+    ("AKIA", 20),
+    ("ASIA", 20),
+    ("AIza", 30),
+    ("npm_", 30),
+];
 const SECRET_WORDS: &[&str] = &["password", "passwd", "pwd", "passphrase", "token", "secret", "apikey", "api_key", "api-key"];
+const SECRET_ENV_VARS: &[&str] = &["pgpassword", "mysql_pwd", "aws_secret_access_key", "github_token", "openai_api_key", "anthropic_api_key"];
 
-/// Redacts obvious secrets in a message for the AI: known token shapes, values after
+/// Matches a PEM private key block starting at `s` (`-----BEGIN ... PRIVATE KEY...-----`).
+/// Returns the byte length to redact (through `-----END ...-----` when present, or through
+/// the trailing PEM body lines when truncated). Never matches public keys or certificates.
+fn match_pem_private_key(s: &str) -> Option<usize> {
+    if !s.starts_with("-----BEGIN ") {
+        return None;
+    }
+    let header_end = s[11..].find("-----").map(|k| 11 + k + 5)?;
+    if header_end > 80 {
+        return None;
+    }
+    let header = &s[..header_end];
+    if header.contains('\n') || header.contains('\r') || !header.contains("PRIVATE KEY") {
+        return None;
+    }
+    // Look for a matching `-----END ... PRIVATE KEY...-----` footer.
+    let mut search = header_end;
+    while let Some(rel) = s[search..].find("-----END ") {
+        let start = search + rel;
+        if let Some(end_rel) = s[start + 9..].find("-----") {
+            let footer_end = start + 9 + end_rel + 5;
+            let footer = &s[start..footer_end];
+            if footer.len() <= 80 && !footer.contains('\n') && footer.contains("PRIVATE KEY") {
+                return Some(footer_end);
+            }
+        }
+        search = start + 9;
+    }
+    // Truncated PEM block: consume contiguous armor/base64 lines following the header.
+    let mut pos = header_end;
+    let mut last_end = header_end;
+    // The first body line's length: a shorter line is the last one.
+    let mut width: Option<usize> = None;
+    // Whether the body can go on after what was read so far.
+    let mut open = true;
+    while pos < s.len() {
+        let (line_end, next_pos) = match s[pos..].find('\n') {
+            Some(k) => (pos + k, pos + k + 1),
+            None => (s.len(), s.len()),
+        };
+        let line = s[pos..line_end].trim();
+        if line.is_empty() {
+            if width.is_some() {
+                break;
+            }
+            pos = next_pos;
+            continue;
+        }
+        if width.is_none() && (line.starts_with("Proc-Type:") || line.starts_with("DEK-Info:")) {
+            last_end = line_end;
+            pos = next_pos;
+            continue;
+        }
+        // "MIIEvQ…" or "MIIEvQ...": cut off within the line.
+        let body = line.strip_suffix("...").or_else(|| line.strip_suffix('…')).unwrap_or(line);
+        let cut = body.len() < line.len();
+        let at_end = cut || s[next_pos..].trim().is_empty();
+        // After a header on the same line, a word is likelier prose than key.
+        let own_line = pos != header_end;
+        if !(is_pem_body_line(body) || open && is_pem_fragment(body, at_end && own_line && width.is_none_or(|w| w >= 32))) {
+            break;
+        }
+        last_end = pos + (s[pos..line_end].len() - s[pos..line_end].trim_start().len()) + body.len();
+        if cut {
+            break;
+        }
+        open = !body.ends_with('=') && body.len() >= *width.get_or_insert(body.len());
+        pos = next_pos;
+    }
+    Some(last_end)
+}
+
+fn is_base64_text(line: &str) -> bool {
+    let data = line.trim_end_matches('=');
+    !data.is_empty() && line.len() - data.len() <= 2 && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
+/// A line that is key material wherever it stands in a private key block.
+fn is_pem_body_line(line: &str) -> bool {
+    let has_b64_entropy = line.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
+        || (line.bytes().any(|b| b.is_ascii_uppercase()) && line.bytes().any(|b| b.is_ascii_lowercase()));
+    is_base64_text(line) && ((line.len() >= 16 && has_b64_entropy) || (line.len() >= 8 && line.len().is_multiple_of(4) && line.ends_with('=')))
+}
+
+/// The short last piece of a cut-off key, where more of the key is expected. One that
+/// could be a word ("done", "Finished", "ERROR", "42") only counts when `last`: nothing follows it.
+fn is_pem_fragment(line: &str, last: bool) -> bool {
+    if !is_base64_text(line) {
+        return false;
+    }
+    let digits = line.bytes().filter(u8::is_ascii_digit).count();
+    let upper_inside = line.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    let mixed = upper_inside && line.bytes().any(|b| b.is_ascii_lowercase());
+    last || mixed || (digits > 0 && digits < line.len()) || line.bytes().any(|b| matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Matches a known unambiguous secret token starting at `s` (caller already verified word boundary).
+fn match_known_token(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let scan = |pred: fn(u8) -> bool| -> usize { b.iter().take_while(|&&c| pred(c)).count() };
+    let is_tok = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let is_gh = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let is_slack = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    let is_aws = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit();
+
+    match b[0] {
+        b'g' => {
+            for p in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                if s.starts_with(p) {
+                    let len = scan(is_gh);
+                    return (len >= 30).then_some(len);
+                }
+            }
+            if s.starts_with("github_pat_") {
+                let len = scan(is_gh);
+                return (len >= 40).then_some(len);
+            }
+            if s.starts_with("glpat-") {
+                let len = scan(is_tok);
+                return (len >= 20).then_some(len);
+            }
+            None
+        }
+        b's' => {
+            if s.starts_with("sk-ant-") || s.starts_with("sk-proj-") {
+                let len = scan(is_tok);
+                return (len >= 24).then_some(len);
+            }
+            if s.starts_with("sk-") {
+                let len = scan(is_tok);
+                if len < 24 {
+                    return None;
+                }
+                // Guard against kebab-case identifiers (e.g. `sk-some-long-package-name-here`):
+                // require either no hyphens in the tail or at least one digit / uppercase letter.
+                let tail = &b[3..len];
+                let looks_secret = !tail.contains(&b'-') || tail.iter().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+                return looks_secret.then_some(len);
+            }
+            None
+        }
+        b'A' => {
+            if s.starts_with("AKIA") || s.starts_with("ASIA") {
+                let len = scan(is_aws);
+                let after = b.get(len).copied();
+                let clean_end = after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == b'_'));
+                return (len >= 20 && clean_end).then_some(len);
+            }
+            if s.starts_with("AIza") {
+                let len = scan(is_tok);
+                return (len >= 30).then_some(len);
+            }
+            None
+        }
+        b'x' => {
+            if s.starts_with("xoxb-") || s.starts_with("xoxp-") {
+                let len = scan(is_slack);
+                return (len >= 20).then_some(len);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Strictly redacts unambiguous secret token prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+/// `ghr_`, `glpat-`, `sk-ant-`, `sk-proj-`, `sk-`, `AKIA`, `ASIA`, `xoxb-`, `xoxp-`,
+/// `AIza`, and `-----BEGIN ... PRIVATE KEY-----` blocks) with minimum length checks so
+/// git SHAs, UUIDs, docker IDs and normal output are never falsely redacted.
+pub fn redact_known_tokens(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let hit = match b[i] {
+            b'-' if text[i..].starts_with("-----BEGIN ") => match_pem_private_key(&text[i..]),
+            b'g' | b's' | b'A' | b'x' => {
+                let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+                if boundary {
+                    match_known_token(&text[i..])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(len) = hit {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..i]);
+            buf.push_str(REDACTED);
+            i += len;
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            buf
+        }
+        None => text.to_string(),
+    }
+}
+
+/// Returns the byte offset of the first closing quote `q` in `s`, skipping backslash
+/// escapes when `escapes` (double quotes and `$'…'`).
+fn find_closing_quote(s: &str, q: char, escapes: bool) -> Option<usize> {
+    let mut chars = s.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if escapes && c == '\\' {
+            chars.next();
+            continue;
+        }
+        if c == q {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// The quote still open at the end of `s` (one line of a command or message, up to an
+/// assignment). Apostrophes inside words ("don't") aren't quotes.
+fn open_quote(s: &str) -> Option<char> {
+    let mut open = None;
+    let mut prev = ' ';
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (None | Some('"'), '\\') => {
+                chars.next();
+            }
+            (Some(q), _) if c == q => open = None,
+            (None, '\'') if prev.is_alphanumeric() && chars.peek().is_some_and(|n| n.is_alphanumeric()) => {}
+            (None, '"' | '\'') => open = Some(c),
+            _ => {}
+        }
+        prev = c;
+    }
+    open
+}
+
+/// The secret of an assignment: `text[start..end]` is replaced and followed by `suffix`.
+struct AssignedValue {
+    start: usize,
+    end: usize,
+    /// Quotes and punctuation to put back after it.
+    suffix: String,
+}
+
+/// Finds the value assigned at `at`, the whole shell word: quoted and unquoted parts run
+/// together (`"first"second'third'`), and quoted parts may hold spaces. `in_quote` is the
+/// quote right before the name, holding name and value (`"KEY=value"`). `shell` is false for
+/// "password=…" in a message, where a word may end in punctuation. None when the value is empty.
+fn assigned_value(text: &str, at: usize, in_quote: Option<char>, shell: bool) -> Option<AssignedValue> {
+    let val = &text[at..];
+    let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    // A quote opened before the assignment, which ends with it at the latest.
+    let mut enclosing = open_quote(&text[line..at]);
+    let mut pos = 0;
+    let mut head = 0;
+    let mut found = false;
+    let own_quote = val.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let first = own_quote.or(in_quote);
+    if let Some(q) = first {
+        head = own_quote.map_or(0, char::len_utf8);
+        enclosing = if own_quote.is_some() { enclosing.filter(|e| *e != q) } else { None };
+        match find_closing_quote(&val[head..], q, q == '"') {
+            Some(n) => {
+                found = n > 0;
+                pos = head + n + 1;
+            }
+            // Never closed: anything after it may belong to it.
+            None if val.len() > head => return Some(AssignedValue { start: at + head, end: text.len(), suffix: String::new() }),
+            None => return None,
+        }
+    }
+    // Where the unquoted text after the last quoted part starts.
+    let mut plain = pos;
+    // Where a run of quotes that belong to the surrounding text starts, if the value ends in one.
+    let mut outer: Option<usize> = None;
+    while let Some(c) = val[pos..].chars().next() {
+        if c.is_whitespace() || (first.is_some() && matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`')) {
+            break;
+        }
+        let next = pos + c.len_utf8();
+        if matches!(c, '"' | '\'') {
+            if enclosing == Some(c) {
+                enclosing = None;
+            } else {
+                let close = find_closing_quote(&val[next..], c, c == '"' || val[..pos].ends_with('$'));
+                // In a message it is likelier an apostrophe when it closes lines later.
+                let close = close.filter(|n| shell || !val[next..next + n].contains('\n'));
+                // A part can't reach past the end of the quote around it all.
+                let close = close.filter(|n| !enclosing.is_some_and(|e| find_closing_quote(&val[next..next + n], e, true).is_some()));
+                if let Some(n) = close {
+                    found |= n > 0;
+                    pos = next + n + 1;
+                    plain = pos;
+                    outer = None;
+                    continue;
+                }
+            }
+            outer.get_or_insert(pos);
+            pos = next;
+            continue;
+        }
+        found = true;
+        outer = None;
+        pos = next;
+        if c == '\\' {
+            // An escaped space (or quote) is part of the word.
+            if let Some(e) = val[pos..].chars().next().filter(|e| shell || !e.is_whitespace()) {
+                pos += e.len_utf8();
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut keep = outer.unwrap_or(pos);
+    if first.is_some() && !shell && outer.is_none() {
+        keep = plain + val[plain..pos].trim_end_matches(['.', ',', '!', '?', ':', ']', '}']).len();
+    }
+    let mut suffix: String = first.into_iter().collect();
+    suffix.push_str(&val[keep..pos]);
+    Some(AssignedValue { start: at + head, end: at + pos, suffix })
+}
+
+/// Redacts the value side of a `KEY=value` or `KEY:value` assignment in `pieces[i]`, which
+/// starts at `starts[i]` in `text`, also where it goes on in the pieces after it.
+fn redact_assignment(
+    text: &str,
+    starts: &[usize],
+    i: usize,
+    prefix_len: usize,
+    outer_quote: Option<char>,
+    shell: bool,
+    replace_prefix: &mut [Option<(usize, String)>],
+    drop_piece: &mut [bool],
+) -> bool {
+    let Some(v) = assigned_value(text, starts[i] + prefix_len, outer_quote, shell) else { return false };
+    // The piece the value ends in; what follows it there stays.
+    let last = starts.partition_point(|s| *s < v.end) - 1;
+    let last_end = starts.get(last + 1).copied().unwrap_or(text.len());
+    drop_piece[i + 1..=last].fill(true);
+    replace_prefix[i] = Some((v.start - starts[i], v.suffix + &text[v.end..last_end]));
+    true
+}
+
+/// Redacts obvious secrets in a message for the AI: known token shapes, shell secret env
+/// assignments (`PGPASSWORD=`, `MYSQL_PWD=`, `AWS_SECRET_ACCESS_KEY=`, `GITHUB_TOKEN=`,
+/// `OPENAI_API_KEY=`, `ANTHROPIC_API_KEY=`), `Authorization: Bearer <token>`, values after
 /// "password:" / "password=" / "password is", and anything the person entered in a
 /// credential card. None when nothing was found.
 pub fn redact_typed(text: &str) -> Option<String> {
@@ -1300,8 +1738,19 @@ pub fn redact_typed(text: &str) -> Option<String> {
     }
     let words: Vec<usize> = pieces.iter().enumerate().filter(|(_, p)| !p.0).map(|(i, _)| i).collect();
     let mut hide = vec![false; pieces.len()];
-    let mut keep_prefix: Vec<Option<usize>> = vec![None; pieces.len()];
+    let starts: Vec<usize> = pieces
+        .iter()
+        .scan(0, |at, (_, p)| {
+            *at += p.len();
+            Some(*at - p.len())
+        })
+        .collect();
+    let mut replace_prefix: Vec<Option<(usize, String)>> = vec![None; pieces.len()];
+    let mut drop_piece = vec![false; pieces.len()];
     for (k, &i) in words.iter().enumerate() {
+        if drop_piece[i] {
+            continue;
+        }
         let w = pieces[i].1;
         let lw = w.to_ascii_lowercase();
         let core = w.trim_matches(|c: char| ".,;!?()[]\"'`".contains(c));
@@ -1309,15 +1758,60 @@ pub fn redact_typed(text: &str) -> Option<String> {
             hide[i] = true;
             continue;
         }
-        // password=xyz / password:xyz in one word.
-        for sw in SECRET_WORDS {
-            if let Some(rest) = lw.strip_prefix(sw) {
-                if let Some(r) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
-                    if !r.is_empty() {
-                        keep_prefix[i] = Some(sw.len() + 1);
+        // Shell secret env assignments (PGPASSWORD=..., OPENAI_API_KEY=..., etc.).
+        let trimmed_lead = lw.trim_start_matches(['"', '\'']);
+        let lead_off = lw.len() - trimmed_lead.len();
+        let outer_quote = (lead_off > 0).then(|| w[..lead_off].chars().next_back()).flatten();
+        let mut matched_env = false;
+        for env in SECRET_ENV_VARS {
+            if let Some(rest) = trimmed_lead.strip_prefix(env) {
+                if rest.starts_with('=')
+                    && redact_assignment(text, &starts, i, lead_off + env.len() + 1, outer_quote, true, &mut replace_prefix, &mut drop_piece)
+                {
+                    matched_env = true;
+                    break;
+                }
+            }
+        }
+        if matched_env {
+            continue;
+        }
+        // `Authorization: Bearer <token>` (including inside quotes: -H "Authorization: Bearer ...").
+        if trimmed_lead == "authorization:" || trimmed_lead == "authorization" {
+            let mut j = k + 1;
+            if trimmed_lead == "authorization" {
+                if let Some(&n) = words.get(j) {
+                    if pieces[n].1 == ":" {
+                        j += 1;
                     }
                 }
             }
+            if let Some(&b_idx) = words.get(j) {
+                if pieces[b_idx].1.eq_ignore_ascii_case("bearer") {
+                    if let Some(&t_idx) = words.get(j + 1) {
+                        let tok = pieces[t_idx].1.trim_matches(|c: char| ".,;\"'`".contains(c));
+                        if !tok.is_empty() {
+                            hide[t_idx] = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // password=xyz / password:xyz in one word (or quoted across multiple words).
+        let mut matched_sw = false;
+        for sw in SECRET_WORDS {
+            if let Some(rest) = lw.strip_prefix(sw) {
+                if (rest.starts_with('=') || rest.starts_with(':'))
+                    && redact_assignment(text, &starts, i, sw.len() + 1, None, false, &mut replace_prefix, &mut drop_piece)
+                {
+                    matched_sw = true;
+                    break;
+                }
+            }
+        }
+        if matched_sw {
+            continue;
         }
         // "password: xyz", "password is xyz", "password = xyz"
         let key = lw.trim_end_matches([':', '=']);
@@ -1342,19 +1836,29 @@ pub fn redact_typed(text: &str) -> Option<String> {
         }
     }
     for (i, (_, p)) in pieces.iter().enumerate() {
+        if drop_piece[i] {
+            changed = true;
+            continue;
+        }
         if hide[i] {
-            // Sentence punctuation after it stays ("…ghp_xxx." → "…••••••.").
-            let trail: String = p.chars().rev().take_while(|c| ".,".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+            // Sentence punctuation and closing quotes after it stay ("…ghp_xxx." → "…••••••.").
+            let trail: String = p.chars().rev().take_while(|c| ".,\"'".contains(*c)).collect::<Vec<_>>().into_iter().rev().collect();
             out.push_str(REDACTED);
             out.push_str(&trail);
             changed = true;
-        } else if let Some(n) = keep_prefix[i] {
-            out.push_str(&p[..n]);
+        } else if let Some((n, suffix)) = &replace_prefix[i] {
+            out.push_str(&p[..*n]);
             out.push_str(REDACTED);
+            out.push_str(suffix);
             changed = true;
         } else {
             out.push_str(p);
         }
+    }
+    let after = redact_known_tokens(&out);
+    if after != out {
+        changed = true;
+        out = after;
     }
     changed.then_some(out)
 }
@@ -1386,6 +1890,12 @@ mod tests {
         assert_eq!((d.tool, d.user.as_deref(), d.host.as_deref()), ("ssh", Some("deploy"), Some("10.0.1.11")));
         let d = cc("Password:", "sudo apt update").unwrap();
         assert_eq!(d.tool, "sudo");
+        // sudo-rs, also when sudo isn't the command's first word.
+        let d = cc("[sudo: authenticate] Password: ", "set -e; sudo apt update && id minecraft").unwrap();
+        assert_eq!((d.kind, d.tool), (Kind::Password, "sudo"));
+        assert_eq!(d.title(), "sudo needs your password");
+        assert!(d.confidence > 0.9);
+        assert!(c("[sudo: authenticate] done: ").is_none());
     }
 
     #[test]
@@ -1663,5 +2173,154 @@ mod tests {
         assert_eq!(redact_typed("why is the password prompt hanging?"), None);
         assert_eq!(redact_typed("the password is wrong"), None);
         assert_eq!(redact_typed("restart nginx"), None);
+        // Shell secret idioms and Bearer auth headers.
+        assert_eq!(redact_typed("PGPASSWORD=hunter2 psql -U postgres").as_deref(), Some("PGPASSWORD=•••••• psql -U postgres"));
+        assert_eq!(redact_typed("MYSQL_PWD=s3cr3t mysql -u root").as_deref(), Some("MYSQL_PWD=•••••• mysql -u root"));
+        assert_eq!(redact_typed("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls").as_deref(), Some("AWS_SECRET_ACCESS_KEY=•••••• aws s3 ls"));
+        assert_eq!(redact_typed("export GITHUB_TOKEN=mytok12345").as_deref(), Some("export GITHUB_TOKEN=••••••"));
+        assert_eq!(redact_typed("OPENAI_API_KEY=customkey99 python app.py").as_deref(), Some("OPENAI_API_KEY=•••••• python app.py"));
+        assert_eq!(redact_typed("ANTHROPIC_API_KEY=customkey88 claude").as_deref(), Some("ANTHROPIC_API_KEY=•••••• claude"));
+        assert_eq!(
+            redact_typed(r#"curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig" https://api.example.com"#).as_deref(),
+            Some(r#"curl -H "Authorization: Bearer ••••••" https://api.example.com"#)
+        );
+        assert_eq!(redact_typed("Authorization: Bearer abcdef123456").as_deref(), Some("Authorization: Bearer ••••••"));
+        // Quoted env-var values containing spaces must be redacted through the closing quote.
+        assert_eq!(redact_typed(r#"PGPASSWORD="my secret pw" psql -U postgres"#).as_deref(), Some(r#"PGPASSWORD="••••••" psql -U postgres"#));
+        assert_eq!(redact_typed("PGPASSWORD='my secret pw' psql").as_deref(), Some("PGPASSWORD='••••••' psql"));
+        assert_eq!(redact_typed(r#"PGPASSWORD="my \"quoted\" pw" psql"#).as_deref(), Some(r#"PGPASSWORD="••••••" psql"#));
+        assert_eq!(redact_typed(r#"env "PGPASSWORD=my secret pw" psql"#).as_deref(), Some(r#"env "PGPASSWORD=••••••" psql"#));
+        assert_eq!(redact_typed(r#"use password="my secret pw" please"#).as_deref(), Some(r#"use password="••••••" please"#));
+        assert_eq!(redact_typed(r#"PGPASSWORD="" psql"#), None);
+    }
+
+    #[test]
+    fn redacts_whole_shell_words() {
+        for (typed, want) in [
+            // Quoted and unquoted parts run together.
+            (r#"PGPASSWORD="first"second psql -U me"#, r#"PGPASSWORD="••••••" psql -U me"#),
+            (r#"PGPASSWORD='first'"second third"fourth psql"#, r#"PGPASSWORD='••••••' psql"#),
+            (r#"PGPASSWORD=first"second third" psql"#, "PGPASSWORD=•••••• psql"),
+            (r#"PGPASSWORD=first'second third'fourth psql"#, "PGPASSWORD=•••••• psql"),
+            (r#"PGPASSWORD=""second psql"#, r#"PGPASSWORD="••••••" psql"#),
+            (r#"PGPASSWORD="a "b" c"'d e' psql"#, r#"PGPASSWORD="••••••" psql"#),
+            (r#"PGPASSWORD='it'\''s secret' psql"#, "PGPASSWORD='••••••' psql"),
+            (r"PGPASSWORD=$'it\'s secret' psql", "PGPASSWORD=•••••• psql"),
+            (r"PGPASSWORD=two\ words psql", "PGPASSWORD=•••••• psql"),
+            (r#"PGPASSWORD="pässwörd"日本 psql"#, r#"PGPASSWORD="••••••" psql"#),
+            (r#"password="first"second please"#, r#"password="••••••" please"#),
+            (r#"env "PGPASSWORD=first one"second psql"#, r#"env "PGPASSWORD=••••••" psql"#),
+            // The command after it stays.
+            (r#"PGPASSWORD="first"second; psql"#, r#"PGPASSWORD="••••••"; psql"#),
+            (r#"PGPASSWORD="first"&&psql"#, r#"PGPASSWORD="••••••"&&psql"#),
+            (r#"export PGPASSWORD="abc"def && psql -c "select 1""#, r#"export PGPASSWORD="••••••" && psql -c "select 1""#),
+            // Quotes of the surrounding text aren't part of the value.
+            (r#"bash -c "PGPASSWORD='abc'" "other""#, r#"bash -c "PGPASSWORD='••••••'" "other""#),
+            (r#"bash -c "PGPASSWORD='a b'c psql" "other""#, r#"bash -c "PGPASSWORD='••••••' psql" "other""#),
+            (r#"echo "use password=abc123" and "foo""#, r#"echo "use password=••••••" and "foo""#),
+            (r#"bash -c "export PGPASSWORD=abc" "foo bar""#, r#"bash -c "export PGPASSWORD=••••••" "foo bar""#),
+            ("password=don't\nthat's it", "password=••••••\nthat's it"),
+            (r#"it is password="abc123"."#, r#"it is password="••••••"."#),
+            // Two in one line, and an unclosed quote.
+            (r#"PGPASSWORD="a"b MYSQL_PWD='c'd x"#, r#"PGPASSWORD="••••••" MYSQL_PWD='••••••' x"#),
+            (r#"PGPASSWORD="never closed psql"#, r#"PGPASSWORD="••••••"#),
+            (r#"PGPASSWORD=abc"def psql"#, "PGPASSWORD=•••••• psql"),
+        ] {
+            assert_eq!(redact_typed(typed).as_deref(), Some(want), "{typed}");
+        }
+        for empty in ["PGPASSWORD= psql", r#"PGPASSWORD="""" psql"#, r#"PGPASSWORD=''"" psql"#, r#"PGPASSWORD=""; psql"#, "PGPASSWORD=", r#"PGPASSWORD=""#] {
+            assert_eq!(redact_typed(empty), None, "{empty}");
+        }
+    }
+
+    #[test]
+    fn redact_known_tokens_catches_secrets_without_false_positives() {
+        let samples = [
+            "ghp_0123456789abcdefghijklmnopqrstuv",
+            "gho_0123456789abcdefghijklmnopqrstuv",
+            "ghu_0123456789abcdefghijklmnopqrstuv",
+            "ghs_0123456789abcdefghijklmnopqrstuv",
+            "ghr_0123456789abcdefghijklmnopqrstuv",
+            "glpat-abcdef0123456789ABCD",
+            "sk-ant-api03-0123456789abcdefghijkl",
+            "sk-proj-0123456789abcdefghijklmnop",
+            "sk-0123456789abcdefghijklmnopqrstuv",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-1234567890-abcdef",
+            "xoxp-1234567890-1234567890-abcdef",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+        ];
+        for tok in samples {
+            let line = format!("value={tok} ok");
+            assert_eq!(redact_known_tokens(&line), format!("value={REDACTED} ok"), "missed {tok}");
+        }
+        // PEM private key block is redacted, public key is kept.
+        let pem = "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\ndone";
+        assert_eq!(redact_known_tokens(pem), format!("key:\n{REDACTED}\ndone"));
+        // Truncated PEM private key redacts its base64 body without swallowing ordinary words.
+        let trunc_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\ndone\nFinished";
+        assert_eq!(redact_known_tokens(trunc_pem), format!("{REDACTED}\ndone\nFinished"));
+        // Cut off within a line: the short piece goes too, ordinary words after it stay.
+        let full = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz";
+        assert_eq!(full.len(), 64);
+        const HEAD: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+        for (body, rest) in [
+            (format!("\n{full}\nc2gtZWQ"), ""),
+            (format!("\n{full}\nc2gtZWQ"), "\n"),
+            (format!("\r\n{full}\r\nc2gtZWQ"), "\r\ndone"),
+            (format!("\n{full}\nc2gtZWQ"), "\ndone\nFinished"),
+            (format!("\n{full}\nQAAw"), "\nthe key was cut"),
+            (format!("\n{full}\nx/"), "\nok"),
+            // A piece that looks like a word, with nothing after it.
+            (format!("\n{full}\nabcd"), ""),
+            (format!("\n{full}\nAb"), "\n\n"),
+            (format!("\n{full}\nc2gtZWQ"), "...\ndone"),
+            (format!("\n{full}\nabcd"), "… and so on".split_at(3).0),
+            (format!("\n{}", &full[..40]), "...\ndone"),
+            // Only a few characters of the first line.
+            ("\nb3Bl".to_string(), ""),
+            ("\nMIIE".to_string(), ""),
+            ("\nb3BlbnN".to_string(), "\ndone"),
+        ] {
+            assert_eq!(redact_known_tokens(&format!("{HEAD}{body}{rest}")), format!("{REDACTED}{rest}"), "{body:?} {rest:?}");
+        }
+        // Words after the key stay, also right after a full line.
+        for rest in ["\ndone\nFinished", "\nERROR\n42\nok", "\nThat was it", "\n\ndone", "\nc2gt cut here"] {
+            assert_eq!(redact_known_tokens(&format!("{HEAD}\n{full}{rest}")), format!("{REDACTED}{rest}"), "{rest:?}");
+        }
+        for rest in ["\ndone", "\nc2gtZWQ"] {
+            // The padding says the key is complete.
+            let whole = format!("{HEAD}\n{full}\nAAAAC3NzaC1lZDI1NQ=={rest}");
+            assert_eq!(redact_known_tokens(&whole), format!("{REDACTED}{rest}"));
+        }
+        assert_eq!(redact_known_tokens(&format!("{HEAD} missing")), format!("{REDACTED} missing"));
+        let pub_pem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----";
+        assert_eq!(redact_known_tokens(pub_pem), pub_pem);
+
+        // Git SHAs, docker IDs, UUIDs, kebab-case identifiers and normal text are never falsely redacted.
+        for benign in [
+            "commit e3b0c44298fc1c149afbf4c8996fb92427ae41e4",
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "container a1b2c3d4e5f6 up 2 hours",
+            "uuid 550e8400-e29b-41d4-a716-446655440000",
+            "package sk-some-long-kebab-case-identifier",
+            "region ASIA_PACIFIC_EAST_123456789",
+            "short sk-1234 ghp_short AKIA123",
+        ] {
+            assert_eq!(redact_known_tokens(benign), benign, "false positive on {benign:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprints_handle_many_secrets_and_large_text() {
+        for i in 0..32 {
+            fingerprint(&format!("Secr3tValueNumber{i:02}!"));
+        }
+        let mut big = "normal terminal output line 1234567890abcdef\n".repeat(2500);
+        big.push_str("leaked Secr3tValueNumber17! here\n");
+        let redacted = redact(&big);
+        assert!(!redacted.contains("Secr3tValueNumber17!"));
+        assert!(redacted.contains(&format!("leaked {REDACTED} here")));
     }
 }
