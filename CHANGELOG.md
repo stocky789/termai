@@ -21,6 +21,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+### Minor Feature
+
+- **Default AI mode**: choose whether new terminals and threads start in **Chat** or **Agent** mode, under **Settings › Agents**. Chat is the default, and the New thread screen now follows this setting too.
+
 ## [1.5.0] - 2026-12-22
 
 ### Major Feature

@@ -1162,6 +1162,7 @@ impl App {
         self.sessions.push(Session::new(id, title, Some(host.id.clone()), host.os_hint.clone(), false, handle, self.vault.settings.scrollback));
         if let Some(s) = self.sessions.last_mut() {
             s.address = format!("{}:{}", host.address.trim(), host.port);
+            s.agent_mode = self.vault.settings.ai.default_agent_mode;
         }
         self.active = Active::Session(id);
         if let Some(h) = self.vault.hosts.iter_mut().find(|h| h.id == host.id) {
@@ -1189,6 +1190,7 @@ impl App {
             .unwrap_or_else(|| "Local".into());
         let mut s = Session::new(id, format!("Local · {name}"), None, std::env::consts::OS.to_string(), true, handle, self.vault.settings.scrollback);
         s.status = Status::Connecting("Starting…".into());
+        s.agent_mode = self.vault.settings.ai.default_agent_mode;
         self.sessions.push(s);
         self.active = Active::Session(id);
         id
@@ -4321,6 +4323,26 @@ mod agent_transition_tests {
         let s = app.session_mut(sid).unwrap();
         assert!(s.chat_queue_paused, "SessionEvent::Closed must pause queued messages");
         assert_eq!(s.chat_queue.len(), 2);
+    }
+
+    #[test]
+    fn new_sessions_start_in_the_default_mode() {
+        use crate::threads::DraftMode;
+        let (mut app, _, ctx) = session_with_agent();
+        let host = Host { address: "192.0.2.55".into(), ..Default::default() };
+        for agent in [false, true] {
+            app.vault.settings.ai.default_agent_mode = agent;
+            let sid = app.start_ssh(host.clone(), None, &ctx);
+            assert_eq!(app.session_mut(sid).unwrap().agent_mode, agent);
+            let sid = app.open_local(&ctx);
+            assert_eq!(app.session_mut(sid).unwrap().agent_mode, agent);
+            // New thread follows it too, unless a mode was picked there.
+            for (pick, want) in [(None, agent), (Some(DraftMode::Shell), agent), (Some(DraftMode::Agent), true), (Some(DraftMode::Chat), false)] {
+                app.draft.mode = pick;
+                app.start_thread(&ctx);
+                assert_eq!(app.sessions.last().unwrap().agent_mode, want, "{pick:?}");
+            }
+        }
     }
 
     #[test]
