@@ -115,10 +115,12 @@ pub fn detect(s: &mut Session, now: f64) -> Option<cr::Detected> {
 /// Whether the rows above the cursor say the last value was wrong.
 fn says_retry(s: &mut Session) -> bool {
     let Some((_, recent, _)) = s.term.cursor_lines(3) else { return false };
-    recent.iter().any(|l| {
-        let l = l.to_ascii_lowercase();
-        RETRY_WORDS.iter().any(|w| l.contains(w))
-    })
+    recent.iter().any(|l| retry_line(l))
+}
+
+fn retry_line(l: &str) -> bool {
+    let l = l.to_ascii_lowercase();
+    RETRY_WORDS.iter().any(|w| l.contains(w))
 }
 
 /// Where a card shows: under the waiting command's prompt line, else where the AI's
@@ -131,17 +133,31 @@ fn card_anchor(s: &Session) -> crate::term::Anchor {
     }
 }
 
-/// Why a value must not be typed now, if so. Typing into the visible terminal is
-/// only safe at a prompt that hides it: the cursor has to sit right after a line read
-/// as a credential prompt, and a secret never goes to a username prompt. Anywhere else
-/// (the shell's own prompt, a program that echoes) it would show on screen, or run as
-/// a command. A hidden job has no screen.
-/// A prompt that was already answered stays on screen until the program prints more,
-/// so it doesn't count as waiting: in the meantime the keyboard may belong to
+/// Whether `to` targets a coding agent's hidden channel (not the visible shell).
+fn is_hidden(to: &Deliver) -> bool {
+    matches!(to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Why a value must not be typed now, if so. Typing is only safe at a prompt that
+/// hides it: the cursor (or a hidden job's open output line) has to sit right after a
+/// line read as a credential prompt, and a secret never goes to a username prompt.
+/// Anywhere else (the shell's own prompt, a program that echoes) it would show on
+/// screen, or run as a command.
+/// A prompt that was already answered stays visible until the program prints more,
+/// so it doesn't count as waiting: in the meantime the program's stdin may belong to
 /// something else (a program whose output never reaches this screen).
 pub fn refuse_typing(s: &mut Session, to: &Deliver, kind: Kind) -> Option<Refusal> {
-    if matches!(to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst)) {
-        return None;
+    if let Deliver::Job(j) = to {
+        if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst) {
+            if j.finished() {
+                return Some(Refusal::NoPrompt);
+            }
+            return match crate::acp::job_prompt(j) {
+                Some(_) if j.prompt_answered() => Some(Refusal::Answered),
+                Some(d) if !(kind.is_secret() && d.kind == Kind::Username) => None,
+                _ => Some(Refusal::NoPrompt),
+            };
+        }
     }
     if !command_running(s) {
         return Some(Refusal::NoPrompt);
@@ -225,6 +241,14 @@ pub fn tool_result(f: &Finish) -> String {
     }
 }
 
+/// The coding agent's command a card answers, if it is for one.
+fn card_job(s: &Session, to: &Deliver) -> Option<std::sync::Arc<crate::acp::Job>> {
+    match to {
+        Deliver::Job(j) => Some(j.clone()),
+        Deliver::Shell => s.acp_shell.as_ref().map(|r| r.run.job.clone()),
+    }
+}
+
 /// The built-in agent starts watching the terminal again after a credential step:
 /// its result begins with `status`.
 fn watch_after(s: &mut Session, item: usize, status: String, mark: usize, now: f64, wait: f64) {
@@ -249,6 +273,22 @@ fn set_step(s: &mut Session, item: usize, state: StepState, result: String) {
 pub fn finish_card(ctx: &egui::Context, s: &mut Session, f: Finish, now: f64) -> bool {
     let Some(mut card) = s.cred.take() else { return false };
     card.wipe();
+    if let Some(j) = card_job(s, &card.deliver).filter(|_| !card.collect) {
+        // (A typed value marked it when it was typed; the program may have asked again since.)
+        if matches!(f, Finish::Declined | Finish::TypedInTerminal) {
+            j.mark_answered();
+        }
+    }
+    // The note goes in before the agent's wait for this command goes on.
+    let waiting = card_job(s, &card.deliver);
+    let ask_again = close_card(ctx, s, card, f, now);
+    if let Some(j) = waiting {
+        j.card.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    ask_again
+}
+
+fn close_card(ctx: &egui::Context, s: &mut Session, mut card: Box<Card>, f: Finish, now: f64) -> bool {
     crate::cred_ui::forget_fields(ctx, s.id, &card);
     // The keyboard leaves the closed card's field.
     if let Some(fid) = ctx.memory(|m| m.focused()) {
@@ -271,10 +311,7 @@ pub fn finish_card(ctx: &egui::Context, s: &mut Session, f: Finish, now: f64) ->
         Owner::Person => {
             let Some(how) = ending else { return false };
             let note = cr::note(kind, &card.what(), how);
-            if let Some(r) = &s.acp_shell {
-                r.run.job.note(&note);
-            }
-            if let Deliver::Job(j) = &card.deliver {
+            if let Some(j) = card_job(s, &card.deliver) {
                 j.note(&note);
             }
             if let Some(a) = s.agent.as_mut() {
@@ -392,6 +429,9 @@ impl App {
         let Some(s) = self.session_mut(sid) else { return };
         card.anchor = Some(card_anchor(s));
         card.focus = true;
+        if let Some(j) = card_job(s, &card.deliver).filter(|_| !card.collect) {
+            j.card.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         s.term.jump_to_live();
         s.cred = Some(Box::new(card));
     }
@@ -414,16 +454,30 @@ impl App {
                 if !on {
                     continue;
                 }
-                let Some(d) = detect(s, now) else {
-                    if ai_command_running(s) && command_running(s) {
+                let mut to = Deliver::Shell;
+                let mut found = detect(s, now);
+                if found.is_none() {
+                    // A coding agent's command on a channel of its own asks just the same.
+                    let (any, asks) = s.acp.as_ref().map(|c| c.hidden_prompt()).unwrap_or_default();
+                    if let Some((j, d)) = asks {
+                        (to, found) = (Deliver::Job(j), Some(d));
+                    } else if any || (ai_command_running(s) && command_running(s)) {
                         ctx.request_repaint_after(std::time::Duration::from_millis(150));
                     }
-                    continue;
-                };
-                let retry = s.cred_last.as_ref().is_some_and(|(t, _)| now - t < 30.0) && says_retry(s);
+                }
+                let Some(d) = found else { continue };
+                let retry = s.cred_last.as_ref().is_some_and(|(t, _)| now - t < 30.0)
+                    && match &to {
+                        Deliver::Shell => says_retry(s),
+                        Deliver::Job(j) => {
+                            let out = j.output.lock().unwrap_or_else(|e| e.into_inner());
+                            out.lines().rev().skip(1).take(3).any(retry_line)
+                        }
+                    };
                 let id = s.cred_next;
                 s.cred_next += 1;
                 let mut card = Card::from_detected(id, d, now, s.term.last_output);
+                card.deliver = to;
                 if retry {
                     card.error = Some("That didn't work. Try again.".into());
                 }
@@ -440,7 +494,7 @@ impl App {
             let card = s.cred.as_ref().unwrap();
             let (awaiting, collect, is_tool, created, seen) = (card.awaiting, card.collect, card.owner.is_tool(), card.created, card.seen_output);
             let job_done = matches!(&card.deliver, Deliver::Job(j) if j.finished());
-            let hidden_job = matches!(&card.deliver, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst));
+            let hidden_job = is_hidden(&card.deliver);
             if collect {
                 continue;
             }
@@ -462,7 +516,33 @@ impl App {
                 }
                 continue;
             }
-            if hidden_job {
+            if let Some(Deliver::Job(j)) = s.cred.as_ref().map(|c| c.deliver.clone()).filter(|_| hidden_job) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                let quiet = j.quiet().as_secs_f64();
+                let asks = crate::acp::job_prompt(&j).filter(|_| quiet > cr::QUIET_SECS && !j.prompt_answered());
+                let end = match (awaiting, asks) {
+                    // Username typed: the same card asks for the password that follows.
+                    (Some(_), Some(d)) if d.kind != Kind::Username => {
+                        s.cred.as_mut().unwrap().advance(d, now, 0.0);
+                        let (remember, saved) = {
+                            let s = &self.sessions[idx];
+                            self.cred_saved(s, s.cred.as_ref().unwrap())
+                        };
+                        let c = self.sessions[idx].cred.as_mut().unwrap();
+                        c.remember_as = remember;
+                        c.saved = saved;
+                        continue;
+                    }
+                    (Some(t), _) if now - t > AWAIT_SECS && quiet > cr::QUIET_SECS => {
+                        Finish::Entered { kind: Kind::Username, username: s.cred.as_ref().and_then(|c| c.typed_user.clone()) }
+                    }
+                    // A detected prompt that went away (it timed out, or the command moved on).
+                    (None, None) if !is_tool && quiet > 1.0 && !j.prompt_answered() => Finish::Gone("The prompt went away before the person answered.".into()),
+                    _ => continue,
+                };
+                if finish_card(ctx, s, end, now) {
+                    ask_again.push(sid);
+                }
                 continue;
             }
             if let Some(t) = awaiting {
@@ -555,17 +635,23 @@ impl App {
             CredAct::Cancel => {
                 let Some(s) = self.session_mut(sid) else { return };
                 let Some(c) = s.cred.as_ref() else { return };
+                let hidden = is_hidden(&c.deliver);
                 if !c.collect {
                     interrupt(s, &c.deliver);
                 }
-                s.cred_handled = s.term.last_output;
+                if !hidden {
+                    s.cred_handled = s.term.last_output;
+                }
                 if finish_card(ctx, s, Finish::Declined, now) {
                     self.agent_continue(sid, ctx);
                 }
             }
             CredAct::Terminal => {
                 let Some(s) = self.session_mut(sid) else { return };
-                s.cred_handled = s.term.last_output;
+                let hidden = s.cred.as_ref().is_some_and(|c| is_hidden(&c.deliver));
+                if !hidden {
+                    s.cred_handled = s.term.last_output;
+                }
                 let ask = finish_card(ctx, s, Finish::TypedInTerminal, now);
                 if let Some(f) = ctx.memory(|m| m.focused()) {
                     ctx.memory_mut(|m| m.surrender_focus(f));
@@ -626,9 +712,15 @@ impl App {
         }
         let username = (kind == Kind::Username).then(|| secret.expose().trim().to_string());
         let what = c.what();
+        // (Before it is typed: the program may ask again at once.)
+        if let Some(j) = card_job(s, &to) {
+            j.mark_answered();
+        }
         let sent = deliver(s, &to, secret.typed_bytes(submit));
         drop(secret);
-        s.cred_handled = s.term.last_output;
+        if !is_hidden(&to) {
+            s.cred_handled = s.term.last_output;
+        }
         s.cred_last = Some((now, what));
         let c = s.cred.as_mut().unwrap();
         if !sent {
@@ -766,6 +858,32 @@ impl App {
             }
         };
         match call.tool.as_str() {
+            "ask_user" => {
+                let question = call.args["question"].as_str().unwrap_or("").trim().to_string();
+                if question.is_empty() {
+                    return;
+                }
+                // The same card as for the built-in agent's question.
+                let mut st = crate::app::Step::new(crate::ai::ToolCall { id: String::new(), name: "ask_user".into(), args: serde_json::json!({ "question": question }) });
+                st.state = StepState::Asked;
+                let said = "Shown to the person. Their answer comes as the next message.";
+                st.result = Some(said.into());
+                s.chat.push(ChatItem::of(ItemKind::Step(Box::new(st))));
+                s.acp_open_msg = false;
+                let _ = call.reply.send(format!("{said} End your turn now."));
+            }
+            "send_input" => {
+                let to = target(s);
+                let _ = match type_input(s, to, &call) {
+                    Ok(true) => call.reply.send("sent".into()),
+                    // Not the agent's own command: what the terminal shows next is the answer.
+                    Ok(false) => {
+                        s.acp_typed.push(crate::app::AcpTyped { mark: s.term.mark(), began: now, reply: call.reply });
+                        Ok(())
+                    }
+                    Err(e) => call.reply.send(format!("{} {e}", crate::acp::NOT_SENT)),
+                };
+            }
             "ask_secret" => {
                 let spec = match cr::parse_ask(&call.args) {
                     Ok(x) => x,
@@ -778,13 +896,29 @@ impl App {
                     let _ = call.reply.send(cr::result_no_running());
                     return;
                 };
-                let hidden = matches!(&to, Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst));
-                if !hidden && s.cred.is_none() && prompt_answered(s) && prompt_at_cursor(s).is_some() {
-                    let _ = call.reply.send(Refusal::Answered.result());
-                    return;
+                if s.cred.is_none() {
+                    match &to {
+                        Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst) => {
+                            if j.prompt_answered() && crate::acp::job_prompt(j).is_some() {
+                                let _ = call.reply.send(Refusal::Answered.result());
+                                return;
+                            }
+                        }
+                        _ => {
+                            if prompt_answered(s) && prompt_at_cursor(s).is_some() {
+                                let _ = call.reply.send(Refusal::Answered.result());
+                                return;
+                            }
+                        }
+                    }
                 }
                 if let Some(c) = s.cred.as_mut() {
-                    if c.owner.is_tool() || c.collect || !matches!(to, Deliver::Shell) {
+                    let same = match (&c.deliver, &to) {
+                        (Deliver::Shell, Deliver::Shell) => true,
+                        (Deliver::Job(a), Deliver::Job(b)) => std::sync::Arc::ptr_eq(a, b),
+                        _ => false,
+                    };
+                    if c.owner.is_tool() || c.collect || !same {
                         let _ = call.reply.send(cr::result_error("Another secure prompt is already open."));
                         return;
                     }
@@ -848,11 +982,25 @@ impl App {
                 }
                 let Some(entry) = s.cred_store.get(&handle, now) else { return };
                 let bytes = entry.value.typed_bytes(submit);
-                if matches!(to, Deliver::Shell) && s.cred.as_ref().is_some_and(|c| !c.owner.is_tool() && !c.collect) {
+                let same = s.cred.as_ref().is_some_and(|c| {
+                    !c.owner.is_tool()
+                        && !c.collect
+                        && match (&c.deliver, &to) {
+                            (Deliver::Shell, Deliver::Shell) => true,
+                            (Deliver::Job(a), Deliver::Job(b)) => std::sync::Arc::ptr_eq(a, b),
+                            _ => false,
+                        }
+                });
+                if same {
                     finish_card(ctx, s, Finish::Gone(String::new()), now);
                 }
+                if let Some(j) = card_job(s, &to) {
+                    j.mark_answered();
+                }
                 let ok = deliver(s, &to, bytes);
-                s.cred_handled = s.term.last_output;
+                if !is_hidden(&to) {
+                    s.cred_handled = s.term.last_output;
+                }
                 s.cred_last = Some((now, "send_secret".into()));
                 let _ = call.reply.send(if ok { cr::result_sent() } else { cr::result_no_running() });
             }
@@ -890,6 +1038,38 @@ impl App {
         };
         self.send_chat(sid, out, ctx);
     }
+}
+
+/// A coding agent's send_input, with the built-in agent's rules. Ok(true): into its own
+/// command; Ok(false): into something else that runs in the terminal.
+fn type_input(s: &mut Session, to: Option<Deliver>, call: &crate::acp::CredCall) -> Result<bool, String> {
+    let (text, key) = (call.args["text"].as_str().unwrap_or(""), call.args["key"].as_str().unwrap_or(""));
+    if s.cred.is_some() {
+        return Err("the person is entering credentials in TermAI's secure prompt for the running command. Wait for it with command_output.".into());
+    }
+    if cr::contains_secret(text) || s.cred_store.holds_value_in(text) {
+        return Err("that text is a secret the person entered. Use send_secret with its handle (or ask_secret); never type secrets with send_input.".into());
+    }
+    let bytes = if !key.is_empty() {
+        crate::app::key_bytes(key).ok_or_else(|| format!("unknown key {key}. Keys: ctrl_c, ctrl_d, ctrl_z, enter, escape, tab, up, down, q, y, n, space."))?.to_vec()
+    } else if !text.is_empty() {
+        if text.chars().any(|c| c.is_control() && c != '\t') {
+            return Err("text cannot contain newlines or control characters; send one line at a time or use key for control keys (ctrl_c, ctrl_d, ctrl_z, enter, escape, tab).".into());
+        }
+        let mut b = text.as_bytes().to_vec();
+        if call.args["enter"].as_bool() != Some(false) {
+            b.push(b'\r');
+        }
+        b
+    } else {
+        return Err("give text or a key.".into());
+    };
+    let to = to.ok_or("nothing is running to type into. Start a command with run_command.")?;
+    let sent = match &to {
+        Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst) => j.send_input(bytes),
+        _ => s.handle.cmd.send(SessionCmd::Data(bytes)).is_ok(),
+    };
+    if sent { Ok(call.job.is_some()) } else { Err("the program is no longer running.".into()) }
 }
 
 /// Clears the AI input's undo history (it holds copies of what was typed).
@@ -1321,6 +1501,87 @@ mod tests {
         assert!(bodies.iter().any(|b| b.contains("the person entered the password")));
     }
 
+    /// A coding agent in the session, with a command on a channel of its own.
+    fn hidden(t: &mut T, command: &str, output: &str) -> (Arc<crate::acp::Job>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let c = crate::acp::AcpClient::idle();
+        let (job, rx) = c.add_hidden_job(command, output);
+        t.s().acp = Some(c);
+        (job, rx)
+    }
+
+    fn pause(ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    /// A coding agent's hidden command gets the card too, without the agent asking: the
+    /// password goes to that command, a wrong one asks again, and the terminal gets nothing.
+    #[test]
+    fn hidden_commands_get_the_card_by_themselves() {
+        let mut t = T::new();
+        let (job, mut rx) = hidden(&mut t, "sudo apt update", "[sudo] password for deploy: ");
+        pause(500);
+        t.run_to(1.0);
+        let c = t.s().cred.as_ref().expect("a card");
+        assert_eq!(c.prompt.trim(), "[sudo] password for deploy:");
+        assert!(matches!(&c.deliver, Deliver::Job(j) if Arc::ptr_eq(j, &job)));
+        assert!(job.card.load(std::sync::atomic::Ordering::SeqCst));
+        t.s().cred.as_mut().unwrap().fields[0].value = Secret::from_string("wrong-Pw1".into());
+        t.act(CredAct::Submit);
+        assert_eq!(rx.try_recv().unwrap(), b"wrong-Pw1\r");
+        assert!(t.s().cred.is_none() && !job.card.load(std::sync::atomic::Ordering::SeqCst));
+        pause(500);
+        t.run_to(2.0);
+        assert!(t.s().cred.is_none(), "the same prompt isn't asked twice");
+        job.push("\nSorry, try again.\n[sudo] password for deploy: ");
+        pause(500);
+        t.run_to(3.0);
+        assert!(t.s().cred.as_ref().unwrap().error.is_some());
+        t.act(CredAct::Cancel);
+        assert_eq!(rx.try_recv().unwrap(), [3]);
+        assert!(t.typed().is_empty(), "nothing reached the terminal");
+        let said = job.output_for_agent();
+        assert!(said.contains("the person entered the password") && said.contains("declined") && !said.contains("wrong-Pw1"), "{said}");
+        // Switched off in the settings: no card.
+        job.push("\n[sudo] password for deploy: ");
+        t.app.vault.settings.detect_password_prompts = false;
+        pause(500);
+        t.run_to(4.0);
+        assert!(t.s().cred.is_none());
+    }
+
+    #[test]
+    fn coding_agents_type_and_ask_by_the_same_rules() {
+        let mut t = T::new();
+        let (job, mut rx) = hidden(&mut t, "apt install x", "Continue? [Y/n] ");
+        let call = |t: &mut T, tool: &str, args: serde_json::Value| {
+            let (tx, back) = std::sync::mpsc::channel();
+            let (sid, ctx) = (t.sid, t.ctx.clone());
+            t.app.acp_cred_call(sid, crate::acp::CredCall { tool: tool.into(), args, job: Some(("term-1".into(), job.clone())), reply: tx }, &ctx);
+            back.try_recv().ok()
+        };
+        assert_eq!(call(&mut t, "send_input", json!({"text": "y"})).unwrap(), "sent");
+        assert_eq!(rx.try_recv().unwrap(), b"y\r");
+        call(&mut t, "send_input", json!({"key": "down"}));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[B");
+        for bad in [json!({}), json!({"key": "f13"})] {
+            assert!(call(&mut t, "send_input", bad).unwrap().starts_with(crate::acp::NOT_SENT));
+        }
+        // Never a secret, and never past an open card.
+        let now = t.t;
+        t.s().cred_store.put("pass", Kind::Password, Secret::from_string("pw-Store-78".into()), now);
+        assert!(call(&mut t, "send_input", json!({"text": "echo pw-Store-78"})).unwrap().contains("is a secret"));
+        call(&mut t, "ask_secret", json!({"label": "x"}));
+        assert!(t.s().cred.is_some());
+        assert!(call(&mut t, "send_input", json!({"text": "y"})).unwrap().contains("entering credentials"));
+        assert!(rx.try_recv().is_err());
+        // A question waits for the person like the built-in agent's.
+        assert!(call(&mut t, "ask_user", json!({"question": "Which site?"})).unwrap().contains("next message"));
+        let i = t.s().chat.len() - 1;
+        assert_eq!(t.step(i).state, StepState::Asked);
+        assert_eq!(crate::ai_bar::pending_approval(t.s()), Some(i));
+        assert_eq!(call(&mut t, "ask_user", json!({"question": " "})), None);
+    }
+
     #[test]
     fn send_input_is_refused_while_a_card_waits_and_for_secrets() {
         let mut t = T::new();
@@ -1671,5 +1932,109 @@ mod tests {
         assert_eq!(t.typed(), vec![("secret", b"Typ3d-In-Card\r".to_vec())]);
         assert!(egui::TextEdit::load_state(&t.ctx, id).is_none(), "the field's egui state is gone");
         assert!(!t.ctx.memory(|m| m.has_focus(id)));
+    }
+
+    #[test]
+    fn hidden_job_refuse_typing_checks_prompt_state() {
+        let mut t = T::new();
+        // Waiting at a password prompt: allowed.
+        let (job, _rx) = hidden(&mut t, "sudo apt update", "[sudo] password for deploy: ");
+        let to = Deliver::Job(job.clone());
+        assert_eq!(super::refuse_typing(t.s(), &to, Kind::Password), None);
+
+        // Already answered without new output: refused (both refuse_typing and ask_secret).
+        job.mark_answered();
+        assert_eq!(super::refuse_typing(t.s(), &to, Kind::Password), Some(Refusal::Answered));
+        let (tx, back) = std::sync::mpsc::channel();
+        let (sid, ctx) = (t.sid, t.ctx.clone());
+        t.app.acp_cred_call(
+            sid,
+            crate::acp::CredCall { tool: "ask_secret".into(), args: json!({"label": "sudo password"}), job: Some(("term-1".into(), job.clone())), reply: tx },
+            &ctx,
+        );
+        assert!(back.try_recv().unwrap().contains("prompt_already_answered"));
+        assert!(t.s().cred.is_none());
+
+        // New output with a fresh password prompt: allowed again.
+        job.push("\nSorry, try again.\n[sudo] password for deploy: ");
+        assert_eq!(super::refuse_typing(t.s(), &to, Kind::Password), None);
+
+        // Finished job: refused even though output still ends with a prompt.
+        job.finish(Some(1), None);
+        assert_eq!(super::refuse_typing(t.s(), &to, Kind::Password), Some(Refusal::NoPrompt));
+
+        // Non-prompt output: refused.
+        let (job2, _rx2) = hidden(&mut t, "apt install x", "Continue? [Y/n] ");
+        assert_eq!(super::refuse_typing(t.s(), &Deliver::Job(job2), Kind::Password), Some(Refusal::NoPrompt));
+
+        // Username prompt: rejects a secret, allows a username.
+        let (job3, _rx3) = hidden(&mut t, "git push", "Username for 'https://github.com': ");
+        let to3 = Deliver::Job(job3);
+        assert_eq!(super::refuse_typing(t.s(), &to3, Kind::Password), Some(Refusal::NoPrompt));
+        assert_eq!(super::refuse_typing(t.s(), &to3, Kind::Username), None);
+    }
+
+    #[test]
+    fn hidden_job_send_secret_closes_card_and_preserves_shell_cred_handled() {
+        let mut t = T::new();
+        let (job, mut rx) = hidden(&mut t, "sudo apt update", "[sudo] password for deploy: ");
+        pause(500);
+        t.run_to(1.0);
+        assert!(t.s().cred.as_ref().is_some_and(|c| !c.owner.is_tool() && !c.collect));
+        let before_handled = t.s().cred_handled;
+        assert!(t.s().term.last_output > before_handled);
+
+        let now = t.t;
+        let handle = t.s().cred_store.put("pass", Kind::Password, Secret::from_string("Hid-Secret-42".into()), now);
+        let (tx, back) = std::sync::mpsc::channel();
+        let (sid, ctx) = (t.sid, t.ctx.clone());
+        t.app.acp_cred_call(
+            sid,
+            crate::acp::CredCall { tool: "send_secret".into(), args: json!({"handle": handle}), job: Some(("term-1".into(), job.clone())), reply: tx },
+            &ctx,
+        );
+        assert_eq!(back.try_recv().unwrap(), r#"{"status":"sent"}"#);
+        assert_eq!(rx.try_recv().unwrap(), b"Hid-Secret-42\r");
+        assert!(t.s().cred.is_none(), "matching hidden-job auto-detected card closed");
+        assert!(job.prompt_answered());
+        assert_eq!(t.s().cred_handled, before_handled, "hidden job must not clobber visible shell cred_handled");
+
+        // Submitting or cancelling a hidden-job card also leaves visible shell cred_handled intact.
+        job.push("\nSorry, try again.\n[sudo] password for deploy: ");
+        pause(500);
+        t.run_to(2.0);
+        assert!(t.s().cred.is_some());
+        t.act(CredAct::Cancel);
+        assert_eq!(rx.try_recv().unwrap(), [3]);
+        assert_eq!(t.s().cred_handled, before_handled);
+    }
+
+    #[test]
+    fn type_input_rejects_control_chars_and_allows_collected_username() {
+        let mut t = T::new();
+        let (job, mut rx) = hidden(&mut t, "apt install x", "Continue? [Y/n] ");
+        let call = |t: &mut T, args: serde_json::Value| {
+            let (tx, back) = std::sync::mpsc::channel();
+            let (sid, ctx) = (t.sid, t.ctx.clone());
+            t.app.acp_cred_call(sid, crate::acp::CredCall { tool: "send_input".into(), args, job: Some(("term-1".into(), job.clone())), reply: tx }, &ctx);
+            back.try_recv().unwrap()
+        };
+        for bad in ["y\rrm -rf ~", "y\nrm -rf ~", "ls\x15rm -rf /", "ls\x08rm", "ls\x7frm", "ls\x1b[2K"] {
+            let res = call(&mut t, json!({"text": bad}));
+            assert!(res.starts_with(crate::acp::NOT_SENT), "should reject {bad:?}: {res}");
+            assert!(rx.try_recv().is_err(), "nothing sent for {bad:?}");
+        }
+        // Tab is permitted in text.
+        assert_eq!(call(&mut t, json!({"text": "a\tb", "enter": false})), "sent");
+        assert_eq!(rx.try_recv().unwrap(), b"a\tb");
+
+        // A collected non-secret username is allowed, while a collected secret stays blocked.
+        let now = t.t;
+        t.s().cred_store.put("user", Kind::Username, Secret::from_string("deploy-user".into()), now);
+        t.s().cred_store.put("token", Kind::Token, Secret::from_string("tok-Secr3t-88".into()), now);
+        assert_eq!(call(&mut t, json!({"text": "deploy-user"})), "sent");
+        assert_eq!(rx.try_recv().unwrap(), b"deploy-user\r");
+        assert!(call(&mut t, json!({"text": "echo tok-Secr3t-88"})).contains("is a secret"));
+        assert!(rx.try_recv().is_err());
     }
 }

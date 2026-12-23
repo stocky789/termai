@@ -4,6 +4,8 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod acp;
+#[cfg(test)]
+mod acp_e2e;
 mod agent_detect;
 mod agent_icons;
 mod agent_files;
@@ -31,6 +33,7 @@ mod glass;
 mod handoff;
 mod host_icons;
 mod launch;
+mod mcp_bridge;
 mod mentions;
 mod pages;
 mod policy;
@@ -113,6 +116,10 @@ fn parse_args() -> Options {
 }
 
 fn main() -> eframe::Result {
+    // TermAI's tools for a coding agent, started by the agent itself: no window.
+    if let Some(code) = mcp_bridge::startup() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some(winplat::GL_PROBE_ARG) {
         gl_probe();

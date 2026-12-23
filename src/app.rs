@@ -409,6 +409,9 @@ pub struct Session {
     pub acp_mark: usize,
     /// The coding agent's command running in the visible shell (acp_shell_tick).
     pub acp_shell: Option<AcpShellRun>,
+    /// What a coding agent typed into a program it didn't start: it hears what the
+    /// terminal shows next (acp_shell_tick).
+    pub acp_typed: Vec<AcpTyped>,
     /// The shell folder last told to the coding agent.
     pub acp_cwd: Option<String>,
     /// The secure credential card waiting for the person (cred_app.rs): a password,
@@ -445,6 +448,13 @@ pub struct AcpShellRun {
     pub began: f64,
     /// Ctrl+C was sent for the agent's kill/release.
     pub interrupted: bool,
+}
+
+/// See [`Session::acp_typed`].
+pub struct AcpTyped {
+    pub mark: usize,
+    pub began: f64,
+    pub reply: std::sync::mpsc::Sender<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2119,6 +2129,7 @@ impl App {
         if s.agent_mode && engine == "claude-code" && s.acp.is_some() && !s.thinking {
             s.acp = None;
             s.acp_prompted = false;
+            s.acp_typed.clear();
             s.chat.push(ChatItem::notice(format!("Effort: {label}. Claude Code restarts with your next message to use it.")));
         } else {
             s.chat.push(ChatItem::notice(format!("Effort: {label}")));
@@ -2131,6 +2142,8 @@ impl App {
         self.vault.settings.ai.auto_run_read_only = a != "ask" && a != "plan";
         for s in &self.sessions {
             if let Some(c) = s.acp.as_ref() {
+                c.set_start_autonomy(a.to_string());
+                c.clear_allowed();
                 sync_agent_permissions(c, &s.acp_controls, a);
             }
         }
@@ -2550,8 +2563,11 @@ impl App {
     /// "Check now": report what the watched command has done so far without waiting longer.
     pub fn check_now(&mut self, sid: u64, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if let Some(c) = self.session_mut(sid).and_then(|s| s.agent.as_mut()).and_then(|a| a.capturing.as_mut()) {
+        let Some(s) = self.session_mut(sid) else { return };
+        if let Some(c) = s.agent.as_mut().and_then(|a| a.capturing.as_mut()) {
             c.until = now;
+        } else if let Some(c) = s.acp.as_ref() {
+            c.check_now();
         }
     }
 
@@ -2937,7 +2953,7 @@ impl App {
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let mut connected = vec![];
         for s in &mut self.sessions {
@@ -2966,6 +2982,7 @@ impl App {
                         s.log.push(m.clone());
                         s.status = Status::Closed(m);
                         s.agent = None;
+                        s.acp_typed.clear();
                         if !s.chat_queue.is_empty() {
                             s.chat_queue_paused = true;
                         }
@@ -4626,6 +4643,7 @@ impl Session {
             pane_rects: (None, None),
             acp_mark: 0,
             acp_shell: None,
+            acp_typed: vec![],
             acp_cwd: None,
             cred: None,
             cred_store: Default::default(),
@@ -4735,6 +4753,16 @@ impl eframe::App for App {
 /// touch the local disk or shell are switched off with `claudeCode.options.disallowedTools`
 /// (merged by the adapter with its own list). Web, planning and subagent tools stay.
 pub fn acp_start_meta(agent_id: &str, command: &str, ai: &vault::AiSettings, remote: bool) -> serde_json::Value {
+    if is_antigravity_agent(agent_id, command) {
+        // TermAI's tools as tools of their own, there from the first message (otherwise it
+        // may start before they are, and has to look them up).
+        let mut o = serde_json::json!({"eagerMcpServers": [crate::acp::MCP_SERVER_NAME]});
+        if !remote {
+            // Its own shell has the same name as TermAI's tool, and a prompt hangs it.
+            o["systemPrompt"] = serde_json::json!({"append": ANTIGRAVITY_LOCAL_RULES});
+        }
+        return serde_json::json!({"antigravity": o});
+    }
     if !is_claude_agent(agent_id, command) {
         return serde_json::Value::Null;
     }
@@ -4751,6 +4779,8 @@ pub fn acp_start_meta(agent_id: &str, command: &str, ai: &vault::AiSettings, rem
     serde_json::json!({"claudeCode": {"options": options}})
 }
 
+const ANTIGRAVITY_LOCAL_RULES: &str = "Your built-in run_command has no terminal: a command that asks for a password or an answer hangs in it. Run ssh, scp, sftp, sudo, and anything else that may ask for something, with the tool mcp_termai_run_command from the start; it runs in the person's terminal, where they can be asked. Don't try such a command with run_command first.";
+
 /// Claude Code tools that act on the computer the agent runs on (this PC).
 pub const CLAUDE_LOCAL_TOOLS: &[&str] = &[
     "Bash", "BashOutput", "KillShell", "KillBash", "PowerShell", "Monitor", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS", "LSP",
@@ -4766,18 +4796,24 @@ pub fn is_codex_agent(agent_id: &str, command: &str) -> bool {
     agent_id == "codex" || command.contains("codex-acp")
 }
 
+/// Google's Antigravity CLI (`agy acp`).
+pub fn is_antigravity_agent(agent_id: &str, command: &str) -> bool {
+    let program = crate::acp::split_command(command).into_iter().next().unwrap_or_default();
+    agent_id == "antigravity" || std::path::Path::new(&program).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy"))
+}
+
 /// Agents whose own shell and file tools always act on this PC (their adapters never use the
 /// ACP terminal or file methods): over SSH those are switched off (acp_start_meta,
-/// codex_remote_config) and TermAI's server tools take their place.
+/// codex_remote_config, agent_detect::antigravity_remote_args) and TermAI's server tools take their place.
 pub fn needs_server_tools(agent_id: &str, command: &str) -> bool {
-    is_claude_agent(agent_id, command) || is_codex_agent(agent_id, command)
+    is_claude_agent(agent_id, command) || is_codex_agent(agent_id, command) || is_antigravity_agent(agent_id, command)
 }
 
 /// Whether `OPENAI_API_KEY` should be forwarded when `acp_pass_keys` is enabled.
-/// Known non-OpenAI agents (Claude Code, Gemini CLI) are skipped; Codex and custom
+/// Known non-OpenAI agents (Claude Code, Antigravity, Gemini CLI) are skipped; Codex and custom
 /// agents still receive it.
 pub fn acp_wants_openai_key(agent_id: &str, command: &str, program: &str) -> bool {
-    if is_claude_agent(agent_id, command) {
+    if is_claude_agent(agent_id, command) || is_antigravity_agent(agent_id, command) {
         return false;
     }
     let id = agent_id.to_ascii_lowercase();
@@ -4825,14 +4861,51 @@ pub fn codex_remote_config(existing: Option<&str>) -> Option<String> {
     serde_json::to_string(&v).ok()
 }
 
+/// `CODEX_CONFIG` that names TermAI's tools as a server Codex starts itself (the bridge,
+/// mcp_bridge.rs). Codex refuses such tools outright in its full access mode unless its
+/// settings approve them, and gives them a minute or two at most; both can only be set
+/// here. Whether a call may run is still decided by the Permissions setting, in TermAI
+/// (acp::may_run). None when `existing` isn't a JSON object.
+pub fn codex_tools_config(existing: Option<&str>, program: &str, address: &str) -> Option<String> {
+    let mut v: serde_json::Value = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => serde_json::from_str(raw).ok()?,
+        None => serde_json::json!({}),
+    };
+    let server = serde_json::json!({
+        "command": program,
+        "args": [crate::mcp_bridge::ARG],
+        "env": {crate::mcp_bridge::ENV: address},
+        "default_tools_approval_mode": "approve",
+        "startup_timeout_sec": 30,
+        // (The person may take a while at a password card.)
+        "tool_timeout_sec": 3600,
+    });
+    let o = v.as_object_mut()?;
+    let name = crate::acp::MCP_SERVER_NAME;
+    match o.get_mut("mcp_servers").and_then(|m| m.as_object_mut()) {
+        Some(m) => m.insert(name.into(), server),
+        None => o.insert("mcp_servers".into(), serde_json::json!({name: server})),
+    };
+    serde_json::to_string(&v).ok()
+}
+
 /// Whether an ACP permission request should be approved automatically for the current
 /// Permissions setting.
 pub fn acp_permission_auto_allow(ai: &vault::AiSettings, tool: &str, kind: &str, command: &str, web: bool) -> bool {
     match tool {
         // Following or stopping a command it was already allowed to start.
         "command_output" | "stop_command" => return true,
-        // Asking the person for a password in TermAI's own secure card.
-        t if crate::acp::is_cred_tool(t) => return true,
+        // Asking the person for a password in TermAI's own secure card, or a question.
+        t if crate::acp::is_cred_tool(t) || t == "ask_user" => return true,
+        // Sending keys or text into a running program: full auto always allows; safe allows
+        // keys and non-dangerous non-empty text; ask/read_only/plan always ask.
+        "send_input" => {
+            return match ai.autonomy.as_str() {
+                "full" => true,
+                "safe" => kind == "key" || (!command.is_empty() && !ai::is_dangerous(command)),
+                _ => false,
+            };
+        }
         // Looking at the other threads changes nothing.
         t if crate::crosstalk::only_reads(t) => return true,
         // Closing a thread it opened itself; a copy writes a file, as write_file does.
@@ -4896,6 +4969,10 @@ mod acp_start_meta_tests {
     #[test]
     fn codex_web_search_env_config() {
         assert!(is_codex_agent("codex", ""));
+        assert!(is_antigravity_agent("antigravity", "") && is_antigravity_agent("x", "\"C:/my tools/agy.exe\" acp") && !is_antigravity_agent("x", "legacy acp"));
+        assert!(needs_server_tools("antigravity", ""));
+        assert_eq!(acp_start_meta("antigravity", "", &vault::AiSettings::default(), true)["antigravity"]["eagerMcpServers"][0], "termai");
+        assert!(acp_start_meta("antigravity", "", &vault::AiSettings::default(), false)["antigravity"]["systemPrompt"]["append"].is_string());
         assert!(is_codex_agent("custom", "npx -y @agentclientprotocol/codex-acp"));
         assert!(!is_codex_agent("claude-code", ""));
         assert_eq!(codex_web_search_config("full", None).as_deref(), Some(r#"{"web_search":"live"}"#));
@@ -4915,6 +4992,14 @@ mod acp_start_meta_tests {
         let v: serde_json::Value = serde_json::from_str(&codex_remote_config(Some(r#"{"web_search":"live","features":{"goals":true}}"#)).unwrap()).unwrap();
         assert_eq!(v, serde_json::json!({"web_search": "live", "features": {"goals": true, "shell_tool": false}}));
         assert_eq!(codex_remote_config(Some("not json")), None);
+        // TermAI's tools, beside what was set; Codex must neither refuse them nor cut them off.
+        let v: serde_json::Value = serde_json::from_str(&codex_tools_config(Some(r#"{"features":{"shell_tool":false},"mcp_servers":{"mine":{"url":"x"}}}"#), "termai.exe", "1:t").unwrap()).unwrap();
+        assert_eq!((&v["features"]["shell_tool"], &v["mcp_servers"]["mine"]["url"]), (&serde_json::json!(false), &serde_json::json!("x")));
+        let t = &v["mcp_servers"]["termai"];
+        assert_eq!((t["command"].as_str(), t["args"][0].as_str(), t["env"]["TERMAI_BRIDGE"].as_str()), (Some("termai.exe"), Some("--mcp-bridge"), Some("1:t")));
+        assert_eq!(t["default_tools_approval_mode"], "approve");
+        assert!(t["tool_timeout_sec"].as_u64().unwrap() > 1800);
+        assert_eq!(codex_tools_config(Some("not json"), "", ""), None);
     }
 
     #[test]
@@ -4970,10 +5055,50 @@ mod acp_start_meta_tests {
         assert!(!acp_wants_openai_key("claude-code", "", "claude-agent-acp"));
         assert!(!acp_wants_openai_key("claude", "", "node"));
         assert!(!acp_wants_openai_key("gemini", "", "gemini"));
+        assert!(!acp_wants_openai_key("antigravity", "", "agy.exe"));
         assert!(!acp_wants_openai_key("custom", "npx @google/gemini-cli", "npx"));
         assert!(!acp_wants_openai_key("custom", "", "claude.exe"));
         assert!(acp_wants_openai_key("codex", "", "codex-acp"));
         assert!(acp_wants_openai_key("custom-agent", "my-acp-agent", "my-acp-agent"));
+    }
+
+    #[test]
+    fn acp_send_input_permission_rules() {
+        let mut ai = vault::AiSettings::default();
+
+        // Full auto allows keys, safe/dangerous text, and empty input.
+        ai.autonomy = "full".into();
+        assert!(acp_permission_auto_allow(&ai, "send_input", "key", "", false));
+        assert!(acp_permission_auto_allow(&ai, "send_input", "", "yes\n", false));
+        assert!(acp_permission_auto_allow(&ai, "send_input", "", "rm -rf /", false));
+        assert!(acp_permission_auto_allow(&ai, "send_input", "", "", false));
+
+        // Safe allows key presses and non-dangerous non-empty text, but never dangerous text or empty missing input.
+        ai.autonomy = "safe".into();
+        assert!(acp_permission_auto_allow(&ai, "send_input", "key", "", false));
+        assert!(acp_permission_auto_allow(&ai, "send_input", "", "yes\n", false));
+        assert!(!acp_permission_auto_allow(&ai, "send_input", "", "rm -rf /", false));
+        assert!(!acp_permission_auto_allow(&ai, "send_input", "", "", false));
+
+        // Ask, read_only, and plan never auto-allow send_input (key or text).
+        for mode in ["ask", "read_only", "plan"] {
+            ai.autonomy = mode.into();
+            assert!(!acp_permission_auto_allow(&ai, "send_input", "key", "", false), "{mode} key");
+            assert!(!acp_permission_auto_allow(&ai, "send_input", "", "yes\n", false), "{mode} safe text");
+            assert!(!acp_permission_auto_allow(&ai, "send_input", "", "rm -rf /", false), "{mode} dangerous text");
+            assert!(!acp_permission_auto_allow(&ai, "send_input", "", "", false), "{mode} empty");
+        }
+    }
+
+    #[test]
+    fn local_shell_name_extracts_program() {
+        let def = local_shell_name("");
+        assert_eq!(def, local_shell_name(&crate::vault::default_shell()));
+        assert!(!def.is_empty() && def != "the default shell");
+        assert_eq!(local_shell_name("/bin/bash --rcfile /home/u/.bashrc"), "bash");
+        assert_eq!(local_shell_name(r"powershell.exe -File C:\scripts\init.ps1"), "Windows PowerShell 5.1");
+        assert_eq!(local_shell_name(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#), "PowerShell 7");
+        assert_eq!(local_shell_name(r"cmd.exe /k C:\a\b.bat"), "cmd");
     }
 }
 
@@ -4983,7 +5108,7 @@ const NO_ASK_MODES: &[&str] = &["bypassPermissions", "bypass_permissions", "yolo
 /// The agent's asking (default) mode, in order of preference.
 const ASK_MODES: &[&str] = &["default", "ask", "read-only", "read_only"];
 /// The agent's mode that edits files without asking but asks for the rest.
-const EDIT_MODES: &[&str] = &["acceptEdits", "accept_edits", "autoEdit", "auto_edit", "auto"];
+const EDIT_MODES: &[&str] = &["acceptEdits", "accept_edits", "accept-edits", "autoEdit", "auto_edit", "auto"];
 
 /// The agent mode (one of `modes`) that matches TermAI's Permissions setting:
 /// ask / read_only → its default (asking) mode, safe → accept-edits when offered,
@@ -5003,23 +5128,24 @@ pub fn agent_mode_for(autonomy: &str, modes: &[&str]) -> Option<String> {
 /// Puts the agent in the mode that matches TermAI's Permissions setting (agent_mode_for).
 /// TermAI still answers the agent's permission questions by the same setting (acp_poll).
 pub fn sync_agent_permissions(c: &crate::acp::AcpClient, ctl: &crate::acp::Controls, autonomy: &str) {
+    match wanted_mode(ctl, autonomy) {
+        Some((None, m)) => c.set_mode(m),
+        Some((Some(option), m)) => c.set_option(option, m),
+        None => {}
+    }
+}
+
+/// The mode the agent has to change to for this Permissions setting, with the id of the
+/// config option it is offered as (None: the session's own mode list). None when it is
+/// in it already.
+pub fn wanted_mode(ctl: &crate::acp::Controls, autonomy: &str) -> Option<(Option<String>, String)> {
     if !ctl.modes.is_empty() {
         let ids: Vec<&str> = ctl.modes.iter().map(|m| m.id.as_str()).collect();
-        if let Some(m) = agent_mode_for(autonomy, &ids) {
-            if ctl.mode != m {
-                c.set_mode(m);
-            }
-        }
-        return;
+        return agent_mode_for(autonomy, &ids).filter(|m| *m != ctl.mode).map(|m| (None, m));
     }
-    if let Some(o) = ctl.options.iter().find(|o| o.category == "mode") {
-        let ids: Vec<&str> = o.choices.iter().map(|x| x.id.as_str()).collect();
-        if let Some(m) = agent_mode_for(autonomy, &ids) {
-            if o.current != m {
-                c.set_option(o.id.clone(), m);
-            }
-        }
-    }
+    let o = ctl.options.iter().find(|o| o.category == "mode")?;
+    let ids: Vec<&str> = o.choices.iter().map(|x| x.id.as_str()).collect();
+    agent_mode_for(autonomy, &ids).filter(|m| *m != o.current).map(|m| (Some(o.id.clone()), m))
 }
 
 /// The agent's models, the current one and, when they come as a config option instead
@@ -5056,6 +5182,14 @@ mod agent_mode_tests {
     use super::agent_mode_for;
     const CLAUDE: &[&str] = &["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"];
     const CODEX: &[&str] = &["read-only", "auto", "full-access"];
+
+    #[test]
+    fn antigravity_modes() {
+        let m = &["default", "accept-edits", "auto", "plan"];
+        for (autonomy, mode) in [("ask", "default"), ("read_only", "default"), ("safe", "accept-edits"), ("full", "accept-edits"), ("plan", "plan")] {
+            assert_eq!(agent_mode_for(autonomy, m).as_deref(), Some(mode), "{autonomy}");
+        }
+    }
 
     #[test]
     fn claude_code_modes() {
@@ -5162,6 +5296,7 @@ fn close_acp(s: &mut Session) {
     s.acp_controls = Default::default();
     s.acp_commands.clear();
     s.acp_media.clear();
+    s.acp_typed.clear();
     s.acp_errors = 0;
     s.thinking = false;
     s.acp_open_msg = false;
@@ -5181,7 +5316,11 @@ pub(crate) fn acp_scrub(s: &mut Session) {
 
 /// The program and environment that run a coding agent. `remote`: for an SSH session.
 pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &str, remote: bool) -> Result<(crate::agent_detect::Launch, Vec<(String, String)>), String> {
-    let launch = crate::agent_detect::resolve(agent)?;
+    let mut launch = crate::agent_detect::resolve(agent)?;
+    if remote && is_antigravity_agent(&agent.id, &agent.command) {
+        let dir = crate::agent_detect::antigravity_dir().ok_or("Couldn't set up Antigravity for the server.")?;
+        launch.args.extend(crate::agent_detect::antigravity_remote_args(&dir)?);
+    }
     let prog = launch.program.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut env = vec![];
     if pass_keys && acp_wants_openai_key(&agent.id, &agent.command, prog) {
@@ -5205,6 +5344,35 @@ pub(crate) fn agent_launch(agent: &vault::AcpAgent, pass_keys: bool, autonomy: &
         }
     }
     Ok((launch, env))
+}
+
+/// Adds TermAI's tools to Codex's own configuration (codex_tools_config). None when that
+/// can't be done: it then gets them over ACP.
+fn codex_bridge(env: &mut Vec<(String, String)>) -> Option<crate::mcp_bridge::Bridge> {
+    let b = crate::mcp_bridge::Bridge::bind().ok()?.single_use();
+    let program = crate::mcp_bridge::Bridge::program().ok()?;
+    let set = env.iter().find(|(k, _)| k == "CODEX_CONFIG").map(|(_, v)| v.clone()).or_else(|| std::env::var("CODEX_CONFIG").ok());
+    let cfg = codex_tools_config(set.as_deref(), &program, &b.address())?;
+    env.retain(|(k, _)| k != "CODEX_CONFIG");
+    env.push(("CODEX_CONFIG".to_string(), cfg));
+    Some(b)
+}
+
+/// The local shell as an agent should know it: what its command lines are written for.
+pub fn local_shell_name(setting: &str) -> String {
+    let trimmed = setting.trim();
+    let effective = if trimmed.is_empty() { crate::vault::default_shell() } else { trimmed.to_string() };
+    let prog = crate::session::parse_shell_command(&effective)
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| effective.trim().trim_matches('"').to_string());
+    let file = prog.rsplit(['/', '\\']).next().unwrap_or(&prog);
+    let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match stem.as_str() {
+        "powershell" => "Windows PowerShell 5.1".into(),
+        "pwsh" => "PowerShell 7".into(),
+        "" => "the default shell".into(),
+        _ => stem,
+    }
 }
 
 impl App {
@@ -5275,12 +5443,14 @@ impl App {
         let remote = self.sessions.iter().find(|s| s.id == sid).map(|s| !s.is_local).unwrap_or(false);
         let meta = acp_start_meta(&agent.id, &agent.command, &self.vault.settings.ai, remote);
         let model = self.vault.settings.ai.acp_choices.get(&format!("{}/model", agent.id)).cloned();
+        let shell = local_shell_name(&self.vault.settings.local_shell);
         let Some(s) = self.session_mut(sid) else { return Err("No session.".into()) };
         if s.acp.is_some() && s.acp_engine != agent.id {
             s.acp = None;
             s.acp_prompted = false;
             s.acp_controls = Default::default();
             s.acp_commands.clear();
+            s.acp_typed.clear();
         }
         if s.acp.is_some() {
             return Ok(());
@@ -5293,15 +5463,27 @@ impl App {
                 None => return Err("Connect the session first; the agent works through the SSH connection.".into()),
             }
         };
-        let (launch, env) = agent_launch(agent, pass_keys, &autonomy, remote)?;
+        let (launch, mut env) = agent_launch(agent, pass_keys, &autonomy, remote)?;
+        let bridge = if is_codex_agent(&agent.id, &agent.command) { codex_bridge(&mut env) } else { None };
         let c = crate::acp::AcpClient::spawn(launch, env, target, ctx.clone())?;
+        if let Some(b) = bridge {
+            c.serve_bridge(b);
+        }
         c.set_start_meta(meta);
         c.set_start_model(model);
+        c.set_start_autonomy(autonomy);
+        if remote && is_antigravity_agent(&agent.id, &agent.command) {
+            c.refuse_local_tools();
+        }
         // Every agent gets TermAI's tools for the server (with ask_secret, …): many never use
         // the ACP terminal and file methods, and without a way to act on the server they
         // go looking for one.
         if remote {
             c.offer_server_tools();
+        } else {
+            // On this PC its own tools do the work, but only the person's terminal can ask
+            // them for a password or an answer.
+            c.offer_shell_tools(shell);
         }
         // And the thread tools (list_threads, run_in_thread, message_thread, …; crosstalk.rs).
         if cross {
@@ -5357,6 +5539,7 @@ impl App {
     /// `files`: what the person attached to it. `again`: the prompt (a chat item) is
     /// sent a second time, to an agent restarted without attachments it couldn't read.
     pub fn send_acp(&mut self, sid: u64, text: String, engine: String, via: Option<crate::crosstalk::Peer>, files: Vec<crate::attach::Attachment>, refs: Vec<crate::mentions::ThreadRef>, again: Option<usize>, ctx: &egui::Context) {
+        let shell = local_shell_name(&self.vault.settings.local_shell);
         let Some(agent) = self.vault.settings.ai.acp_agents.iter().find(|a| a.id == engine).cloned() else {
             if let Some(s) = self.session_mut(sid) {
                 if !s.chat_queue.is_empty() {
@@ -5441,10 +5624,13 @@ impl App {
                 cwd: cwd.as_deref(),
                 local_cwd: &local_cwd,
                 local_tools_off: tools_off && !s.is_local,
+                shell: if s.is_local { &shell } else { "" },
                 cred_tools: s.acp.as_ref().is_some_and(|c| c.offers_tools()),
                 cross_tools: s.acp.as_ref().is_some_and(|c| c.offers_cross_tools()),
+                tool_prefix: if is_antigravity_agent(&agent.id, &agent.command) { "mcp_termai_" } else { "" },
             };
-            format!("{}{recap}{full}{text}", crate::acp::context_preamble(&place, &screen))
+            let about = crate::acp::context_preamble(&place, &screen);
+            format!("{about}{recap}{full}{text}")
         } else if context_lines == 0 {
             if self_full { format!("<context>\n{}\n</context>\n\n{text}", ai::FULL_AUTO_RULES) } else { text.clone() }
         } else {
@@ -5649,7 +5835,9 @@ impl App {
                         s.acp_open_msg = false;
                     }
                     E::Permission { request, title, command, options, tool, kind, file, web } => {
-                        let full = ai_settings.autonomy == "full";
+                        // (TermAI's own questions come for every call, so nothing is allowed for
+                        // longer than the setting says.)
+                        let full = ai_settings.autonomy == "full" && request[crate::acp::OWN_ASK].is_null();
                         // Full auto takes whatever allows it (preferring "always", so the agent stops asking);
                         // the other settings allow just this once.
                         let allow = if full {
@@ -5755,6 +5943,7 @@ impl App {
                         s.acp_prompted = false;
                         s.acp_controls = Default::default();
                         s.acp_commands.clear();
+                        s.acp_typed.clear();
                         break;
                     }
                 }
@@ -5805,6 +5994,7 @@ impl App {
         }
         s.cred_store.clear();
         s.agent = None;
+        s.acp_typed.clear();
         s.thinking = false;
         if !s.chat_queue.is_empty() {
             s.chat_queue_paused = true;
@@ -5838,20 +6028,17 @@ impl App {
 }
 
 /// Whether a coding agent's next command can run in this session's visible shell:
-/// an SSH session (locally the agent runs on the same PC, and its commands are written
-/// for cmd.exe while the visible shell is usually PowerShell, so they stay on the hidden
-/// path), connected, shell integration on (to see the command end and its exit code),
-/// at an empty prompt, no full-screen program, no built-in agent at work, and no other
-/// agent command already in the shell. Not for csh/tcsh or a Windows server (the
-/// command line is POSIX sh).
+/// connected, shell integration on (to see the command end and its exit code), at an
+/// empty prompt, no full-screen program, no built-in agent at work, and no other agent
+/// command already in the shell. Over SSH not for csh/tcsh or a Windows server (the
+/// command line is POSIX sh); locally the agent knows which shell it writes for.
 pub fn acp_shell_free(s: &Session, now: f64) -> bool {
     let t = &s.term;
     let empty_line = match t.blocks.last().and_then(|b| b.input) {
         Some((row, col)) => t.cursor_abs() == row && t.parser.screen().cursor_position().1 == col,
         None => false,
     };
-    !s.is_local
-        && s.status == Status::Connected
+    s.status == Status::Connected
         && s.acp_shell.is_none()
         && s.agent.is_none()
         && s.remote.is_none()
@@ -5860,8 +6047,7 @@ pub fn acp_shell_free(s: &Session, now: f64) -> bool {
         && t.running_block().is_none()
         && empty_line
         && now - t.last_input > 0.5
-        && !matches!(t.shell.as_deref(), Some("csh") | Some("tcsh") | Some("pwsh") | Some("powershell") | Some("cmd"))
-        && !s.os_hint.to_lowercase().contains("windows")
+        && (s.is_local || (!matches!(t.shell.as_deref(), Some("csh") | Some("tcsh") | Some("pwsh") | Some("powershell") | Some("cmd")) && !s.os_hint.to_lowercase().contains("windows")))
 }
 
 /// Types an agent's command into the live shell, as the built-in agent does, and starts watching it.
@@ -5899,15 +6085,23 @@ pub fn acp_shell_follow(s: &mut Session, now: f64) -> bool {
     let mark = s.term.mark();
     if mark != r.seen || ended || lost {
         r.seen = mark;
+        let full = !ended && !lost && s.term.parser.screen().alternate_screen();
+        r.run.job.full_screen.store(full, std::sync::atomic::Ordering::SeqCst);
         let out = match &block {
+            // A full-screen program: what it shows now.
+            _ if full => s.term.parser.screen().contents(),
             Some(b) => s.term.block_output(b.id),
             None => without_marker_lines(&crate::term::without_markers(s.term.since(r.mark))),
         };
         r.run.job.set_output(&out);
     }
     if ended || lost {
-        let code = block.as_ref().and_then(|b| b.exit).or(if ended { s.term.last_exit } else { None });
+        let code = block.as_ref().and_then(|b| b.exit).or(if ended && s.term.exits > r.exits { s.term.last_exit } else { None });
         let signal = if r.interrupted { Some("SIGINT".to_string()) } else { None };
+        if ended && code.is_none() && !r.interrupted && crate::shell_integration::opens_nested_shell(&r.run.line) {
+            // (Its prompt came, not its end: a shell that reports its own prompts.)
+            r.run.job.note("[TermAI: it opened another shell, and its prompt is in the terminal now. run_command types into that shell, until `exit` leaves it.]");
+        }
         r.run.job.finish(code.map(|c| c as i64), signal);
         s.acp_shell = None;
         return false;
@@ -5977,11 +6171,54 @@ mod acp_shell_tests {
         s.term.feed(b"^C\r\n\x1b]133;D;130\x07", 10.4);
         assert!(!acp_shell_follow(&mut s, 10.5));
         assert_eq!(*job.exit.lock().unwrap(), Some((Some(130), Some("SIGINT".into()))));
-        // A local session never uses the visible shell.
+        // A local shell is free on the same terms, PowerShell included.
+        let mut l = session();
+        l.is_local = true;
+        l.os_hint = "windows".into();
+        l.term.shell = Some("pwsh".into());
+        assert!(!acp_shell_free(&l, 10.0));
+        l.term.feed(prompt().as_bytes(), 1.0);
+        assert!(acp_shell_free(&l, 10.0));
+        // `ssh` into a shell with prompts of its own: the agent hears that it is in there.
+        let (r, job, _tx) = run("ssh db-1");
+        acp_type_in_shell(&mut l, r, 10.0);
+        l.term.feed(b" ssh db-1\r\n\x1b]133;C\x07Welcome\r\n", 10.2);
+        assert!(acp_shell_follow(&mut l, 10.3));
+        l.term.feed(b"\x1b]133;A\x07me@db-1:~$ \x1b]133;B\x07", 10.4);
+        assert!(!acp_shell_follow(&mut l, 10.5));
+        assert!(job.output_for_agent().contains("opened another shell"));
+        assert!(acp_shell_free(&l, 12.0));
+    }
+
+    #[test]
+    fn nested_shell_ignores_prior_exit_code() {
         let mut l = session();
         l.is_local = true;
         l.term.feed(prompt().as_bytes(), 1.0);
-        assert!(!acp_shell_free(&l, 10.0));
+        // A prior command fails with exit code 1, populating s.term.last_exit.
+        l.term.feed(b" false\r\n\x1b]133;C\x07\x1b]133;D;1\x07", 2.0);
+        l.term.feed(prompt().as_bytes(), 2.1);
+        assert_eq!(l.term.last_exit, Some(1));
+        assert!(acp_shell_free(&l, 10.0));
+        // Now `ssh db-1` opens a nested shell (emitting 133;A without a new 133;D).
+        let (r, job, _tx) = run("ssh db-1");
+        acp_type_in_shell(&mut l, r, 10.0);
+        l.term.feed(b" ssh db-1\r\n\x1b]133;C\x07Welcome\r\n", 10.2);
+        assert!(acp_shell_follow(&mut l, 10.3));
+        l.term.feed(b"\x1b]133;A\x07me@db-1:~$ \x1b]133;B\x07", 10.4);
+        assert!(!acp_shell_follow(&mut l, 10.5));
+        assert!(job.output_for_agent().contains("opened another shell"));
+        assert_eq!(*job.exit.lock().unwrap(), Some((None, None)));
+    }
+
+    #[test]
+    fn close_acp_clears_pending_typed_waiters() {
+        let mut s = session();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.acp_typed.push(AcpTyped { mark: 0, began: 1.0, reply: tx });
+        close_acp(&mut s);
+        assert!(s.acp_typed.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 }
 
@@ -5991,13 +6228,35 @@ impl App {
     /// the shell reports the command ended. Also tells each agent whether the shell is free.
     fn acp_shell_tick(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let cards = self.vault.settings.detect_password_prompts;
         for s in &mut self.sessions {
             if s.acp.is_none() {
                 // The agent went away: its command stays in the person's shell, untracked.
+                s.acp_typed.clear();
                 if let Some(r) = s.acp_shell.take() {
                     r.run.job.finish(None, None);
                 }
                 continue;
+            }
+            if !s.acp_typed.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                if s.cred.is_some() {
+                    for t in &mut s.acp_typed {
+                        t.began = now;
+                    }
+                } else {
+                    for t in std::mem::take(&mut s.acp_typed) {
+                        let settled = now - t.began > 0.8 && now - s.term.last_output > 0.8;
+                        if !settled && now - t.began < AGENT_SEND_WAIT {
+                            s.acp_typed.push(t);
+                            continue;
+                        }
+                        let screen = s.term.parser.screen();
+                        let shown = if screen.alternate_screen() { screen.contents() } else { without_marker_lines(&crate::term::without_markers(s.term.since(t.mark))) };
+                        let shown = crate::credentials::redact(shown.trim()).into_owned();
+                        let _ = t.reply.send(if shown.is_empty() { "Typed. (no new output)".into() } else { format!("Typed. The terminal shows:\n{}", clip_middle(&shown, AGENT_OUTPUT_CHARS)) });
+                    }
+                }
             }
             if acp_shell_follow(s, now) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -6005,6 +6264,7 @@ impl App {
             let free = acp_shell_free(s, now);
             if let Some(c) = s.acp.as_ref() {
                 c.set_shell_ready(free);
+                c.set_auto_cards(cards);
             }
         }
     }

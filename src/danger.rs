@@ -65,6 +65,13 @@ fn assess_inner(cmd: &str, depth: u8) -> Option<DangerInfo> {
             best = Some(d);
         }
     };
+    if let Some((i, c)) = cmd.char_indices().find(|&(_, c)| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        add(DangerInfo {
+            severity: Severity::High,
+            reason: "Contains control characters that can alter what runs in the terminal".into(),
+            span: Some(i..i + c.len_utf8()),
+        });
+    }
     if let Some(span) = fork_bomb(cmd) {
         add(DangerInfo { severity: Severity::Critical, reason: "Fork bomb: exhausts the machine's processes".into(), span: Some(span) });
     }
@@ -174,7 +181,7 @@ fn lex(s: &str) -> Vec<Tok> {
                 flush(&mut cur, &mut cur_start, off[i], &mut out);
                 i += 1;
             }
-            '\n' | ';' => {
+            '\n' | '\r' | ';' => {
                 flush(&mut cur, &mut cur_start, off[i], &mut out);
                 out.push(Tok::Sep);
                 i += 1;
@@ -1885,5 +1892,25 @@ mod tests {
         assert_eq!(sev(r#"cmd /c "rd /s /q .\build""#), Some(Severity::High));
         assert_eq!(assess(r#"cmd /c "dir""#), None);
         assert_eq!(assess(r#"cmd /k "echo ok""#), None);
+    }
+
+    #[test]
+    fn control_characters_and_carriage_return_injection() {
+        // Carriage return splits commands just like newline.
+        assert_eq!(sev("y\rrm -rf ~"), Some(Severity::Critical));
+        assert!(is_destructive("y\rrm -rf ~"));
+        assert_eq!(sev("echo hi\rrm -rf /var/lib/x"), Some(Severity::High));
+        // Benign CRLF and tabs are still allowed.
+        assert_eq!(assess("ls -la\r\necho ok"), None);
+        assert_eq!(assess("echo\thello"), None);
+        // Terminal-editing and escape control characters are flagged as High.
+        for bad in ["ls\x15rm -rf /", "ls\x7f\x7frm -rf /", "ls\x08\x08rm -rf /", "ls\x1b[2Krm -rf /", "ls\x00rm -rf /"] {
+            let d = assess(bad).unwrap_or_else(|| panic!("missed control-char injection: {bad:?}"));
+            assert!(d.severity >= Severity::High, "{bad:?}: {d:?}");
+            assert!(is_destructive(bad), "{bad:?}");
+            if let Some(sp) = d.span {
+                assert!(bad.is_char_boundary(sp.start) && bad.is_char_boundary(sp.end) && sp.end <= bad.len(), "{bad:?}: {sp:?}");
+            }
+        }
     }
 }
