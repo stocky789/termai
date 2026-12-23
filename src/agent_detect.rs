@@ -1,8 +1,8 @@
-//! Finds how to start the built-in coding agents (Claude Code, Codex, Gemini) on this
+//! Finds how to start the built-in coding agents (Claude Code, Codex, Antigravity) on this
 //! machine, so the person never has to type a command line.
 //!
 //! A built-in agent whose command is left empty is "automatic". It prefers a globally
-//! installed ACP adapter (`claude-agent-acp`, `codex-acp`, `gemini`) and otherwise uses
+//! installed ACP adapter (`claude-agent-acp`, `codex-acp`, `agy`) and otherwise uses
 //! `npx -y <package>` when Node.js is present. A command the person typed is used as is.
 //!
 //! Programs are looked up on PATH and also in the usual install folders (npm global,
@@ -20,6 +20,7 @@ pub struct Known {
     /// The globally installed adapter program (`npm i -g <package>` puts it on PATH).
     pub bin: &'static str,
     /// The npm package that provides `bin`, run with `npx -y` when it isn't installed.
+    /// Empty: it comes with an installer of its own.
     pub package: &'static str,
     /// Arguments that make the program speak ACP.
     pub args: &'static [&'static str],
@@ -28,7 +29,7 @@ pub struct Known {
 pub const KNOWN: &[Known] = &[
     Known { id: "claude-code", bin: "claude-agent-acp", package: "@agentclientprotocol/claude-agent-acp", args: &[] },
     Known { id: "codex", bin: "codex-acp", package: "@agentclientprotocol/codex-acp", args: &[] },
-    Known { id: "gemini", bin: "gemini", package: "@google/gemini-cli", args: &["--experimental-acp"] },
+    Known { id: "antigravity", bin: "agy", package: "", args: &["acp"] },
 ];
 
 pub fn known(id: &str) -> Option<&'static Known> {
@@ -45,7 +46,8 @@ pub fn is_stock_command(id: &str, command: &str) -> bool {
             "npx -y @agentclientprotocol/claude-agent-acp" | "npx -y @zed-industries/claude-code-acp" | "npx @agentclientprotocol/claude-agent-acp" | "npx @zed-industries/claude-code-acp"
         ),
         "codex" => matches!(c.as_str(), "npx -y @agentclientprotocol/codex-acp" | "npx -y @zed-industries/codex-acp" | "npx @agentclientprotocol/codex-acp" | "npx @zed-industries/codex-acp"),
-        "gemini" => matches!(c.as_str(), "npx -y @google/gemini-cli --experimental-acp" | "npx @google/gemini-cli --experimental-acp" | "gemini --experimental-acp"),
+        // (Google's agent before Antigravity; `Vault::migrate` moves it over.)
+        "gemini" => matches!(c.as_str(), "" | "npx -y @google/gemini-cli --experimental-acp" | "npx @google/gemini-cli --experimental-acp" | "gemini --experimental-acp"),
         _ => false,
     }
 }
@@ -79,6 +81,9 @@ pub fn status(agent: &AcpAgent) -> Status {
         if let Some(k) = known(&agent.id) {
             if let Some(p) = find(k.bin) {
                 return Status::Installed(p);
+            }
+            if k.package.is_empty() {
+                return Status::Custom { found: false, program: k.bin.into() };
             }
             return if find("npx").is_some() { Status::ViaNpx } else { Status::NeedsNode };
         }
@@ -119,6 +124,9 @@ pub fn resolve(agent: &AcpAgent) -> Result<Launch, String> {
             pre.extend(node_dirs());
             return Ok(Launch { program: p, args: k.args.iter().map(|s| s.to_string()).collect(), path_prepend: pre });
         }
+        if k.package.is_empty() {
+            return Err(format!("{name} isn't installed on this computer. Install it, then try again."));
+        }
         let Some(npx) = find("npx") else {
             return Err(format!("{name} needs Node.js. Install it from nodejs.org (the LTS version), then try again. TermAI finds it without a restart."));
         };
@@ -150,6 +158,69 @@ pub fn installed_claude(launch: &Launch) -> Option<PathBuf> {
     let bundled = bundled_claude_version(&adapter_module_dirs(launch))?;
     let claude = find("claude")?;
     (claude_version(&claude)? >= bundled).then_some(claude)
+}
+
+/// The agent Antigravity runs as in an SSH session (antigravity_remote_args).
+const SERVER_AGENT: &str = "termai-server";
+
+/// Its definition: no tools of its own but the web ones, so nothing runs on this PC.
+/// Tools of MCP servers (TermAI's) are not affected by the list.
+const SERVER_AGENT_FILE: &str = "---
+name: termai-server
+description: Works on a server through TermAI.
+tools: [search_web, read_url_content]
+excludeDefaultComponents: true
+subagent: false
+---
+You are a careful engineer who works on the person's server through the tools of the MCP server \"termai\".
+";
+
+/// Antigravity's own shell and file tools always act on this PC, and it can only be told to
+/// go without them by a definition file: the arguments that select it. An error when it
+/// can't be written, as Antigravity silently keeps every tool when it finds no such agent.
+pub fn antigravity_remote_args(dir: &Path) -> Result<Vec<String>, String> {
+    let file = dir.join(".agents").join("agents").join(format!("{SERVER_AGENT}.md"));
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(SERVER_AGENT_FILE) {
+        let parent = file.parent().unwrap_or(dir);
+        write_server_agent_file(parent, &file)
+            .map_err(|e| format!("Couldn't set up Antigravity for the server ({}: {e}).", file.display()))?;
+    }
+    Ok(vec!["--agent".into(), SERVER_AGENT.into(), "--add-dir".into(), dir.to_string_lossy().into_owned()])
+}
+
+/// Writes [`SERVER_AGENT_FILE`] to `file` atomically via a unique temp file in `parent`,
+/// tolerating concurrent tabs writing the same file and Windows rename replacement races.
+fn write_server_agent_file(parent: &Path, file: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".{SERVER_AGENT}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
+    if let Err(e) = std::fs::write(&tmp, SERVER_AGENT_FILE) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, file) {
+        if std::fs::read_to_string(file).ok().as_deref() == Some(SERVER_AGENT_FILE) {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(file);
+            if std::fs::rename(&tmp, file).is_ok()
+                || std::fs::read_to_string(file).ok().as_deref() == Some(SERVER_AGENT_FILE)
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Where TermAI keeps that definition.
+pub fn antigravity_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("org", "TermAI", "TermAI").map(|d| d.data_local_dir().join("antigravity"))
 }
 
 type Version = (u64, u64, u64);
@@ -253,6 +324,7 @@ pub fn extra_dirs() -> Vec<PathBuf> {
             d.push(l.join("Microsoft").join("WinGet").join("Links"));
             d.push(l.join("pnpm"));
             d.push(l.join("Programs").join("nodejs"));
+            d.push(l.join("agy").join("bin"));
         }
         // nvm-windows links the active Node version here.
         if let Some(s) = env("NVM_SYMLINK") {
@@ -324,6 +396,27 @@ pub fn child_path(pre: &[PathBuf]) -> Option<std::ffi::OsString> {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple())))
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn stock_commands_are_automatic() {
         assert!(is_stock_command("claude-code", "npx -y @agentclientprotocol/claude-agent-acp"));
@@ -332,6 +425,56 @@ mod tests {
         assert!(is_stock_command("gemini", "npx -y @google/gemini-cli --experimental-acp"));
         assert!(!is_stock_command("claude-code", "C:/tools/claude-agent-acp.cmd"));
         assert!(!is_stock_command("my-agent", "npx -y @agentclientprotocol/claude-agent-acp"));
+    }
+
+    #[test]
+    fn antigravity_has_no_local_tools_on_a_server() {
+        let tmp = TempDir::new("termai-agy");
+        let args = antigravity_remote_args(&tmp).unwrap();
+        assert_eq!(args, vec!["--agent", "termai-server", "--add-dir", tmp.to_string_lossy().as_ref()]);
+        let file = tmp.join(".agents/agents/termai-server.md");
+        // Put back when something changed it.
+        std::fs::write(&file, "tools: [run_command]").unwrap();
+        antigravity_remote_args(&tmp).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("excludeDefaultComponents: true") && !text.contains("run_command"));
+        let leftovers: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        // It must not start without the file.
+        let blocked = tmp.join("file");
+        std::fs::write(&blocked, "x").unwrap();
+        assert!(antigravity_remote_args(&blocked).is_err());
+    }
+
+    #[test]
+    fn antigravity_remote_args_concurrent_writes_leave_no_temp_files() {
+        let tmp = TempDir::new("termai-agy-conc");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let root = tmp.to_path_buf();
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        let args = antigravity_remote_args(&root).expect("atomic write ok");
+                        assert_eq!(args, vec!["--agent", "termai-server", "--add-dir", root.to_string_lossy().as_ref()]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let file = tmp.join(".agents/agents/termai-server.md");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SERVER_AGENT_FILE);
+        let leftovers: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 
     #[test]
@@ -344,7 +487,7 @@ mod tests {
 
     #[test]
     fn bundled_claude_is_the_adapters() {
-        let tmp = std::env::temp_dir().join(format!("termai-bc-{}", std::process::id()));
+        let tmp = TempDir::new("termai-bc");
         let sdk = |root: &Path, v: &str| {
             let d = root.join("@anthropic-ai/claude-agent-sdk");
             std::fs::create_dir_all(&d).unwrap();
@@ -358,16 +501,14 @@ mod tests {
         sdk(&other, "3.0.0");
         assert_eq!(bundled_claude_version(&[a, b, other.clone()]), Some((2, 1, 353)));
         assert_eq!(bundled_claude_version(&[other]), None);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn newest_version_folder() {
-        let tmp = std::env::temp_dir().join(format!("termai-nv-{}", std::process::id()));
+        let tmp = TempDir::new("termai-nv");
         for v in ["v18.2.0", "v20.11.1", "v9.0.0"] {
             std::fs::create_dir_all(tmp.join(v)).unwrap();
         }
         assert_eq!(newest_child(&tmp).unwrap().file_name().unwrap(), "v20.11.1");
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
