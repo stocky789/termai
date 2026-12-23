@@ -1,5 +1,5 @@
 //! Agent Client Protocol (ACP) client: runs a coding agent such as Claude Code,
-//! Codex (ChatGPT) or Gemini CLI as a child process and talks JSON-RPC to it over
+//! Codex (ChatGPT) or Antigravity (Google) as a child process and talks JSON-RPC to it over
 //! stdin/stdout. TermAI offers the agent a terminal and file access, and both
 //! act on the session's machine: over SSH (exec channels and SFTP) for a server,
 //! or on this computer for a local shell.
@@ -138,6 +138,17 @@ pub struct Job {
     /// Notes for the agent about what happened at its prompts ("[TermAI: the person
     /// entered the password at the 'sudo' prompt]"), after the output.
     notes: Mutex<Vec<String>>,
+    began: std::sync::OnceLock<std::time::Instant>,
+    /// How often its output changed, and when it last did.
+    prints: AtomicU64,
+    printed: Mutex<Option<std::time::Instant>>,
+    /// `prints` (plus one) when its prompt was last answered or dismissed: the same prompt
+    /// isn't asked again until the command prints more.
+    answered: AtomicU64,
+    /// The person has a secure card open for it now.
+    pub card: AtomicBool,
+    /// A full-screen program shows (visible shell; the output is then its screen).
+    pub full_screen: AtomicBool,
 }
 
 /// An agent command meant for the person's visible shell (see `AcpEvent::RunInShell`).
@@ -192,19 +203,47 @@ impl std::fmt::Debug for ShellRun {
 }
 
 impl Job {
+    fn touch(&self) {
+        *lock_or_recover(&self.printed) = Some(std::time::Instant::now());
+        self.prints.fetch_add(1, Ordering::SeqCst);
+    }
+    /// How long it has printed nothing.
+    pub fn quiet(&self) -> Duration {
+        let last = *lock_or_recover(&self.printed);
+        last.or(self.began.get().copied()).map(|t| t.elapsed()).unwrap_or_default()
+    }
+    /// Its prompt was answered or dismissed.
+    pub fn mark_answered(&self) {
+        self.answered.store(self.prints.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+    }
+    pub fn prompt_answered(&self) -> bool {
+        self.answered.load(Ordering::SeqCst) == self.prints.load(Ordering::SeqCst) + 1
+    }
+    /// The last line it printed, while the cursor is still on it.
+    fn open_line(&self) -> String {
+        let o = lock_or_recover(&self.output);
+        o.rsplit(['\n', '\r']).next().unwrap_or("").trim().to_string()
+    }
     /// Replaces the whole output (the shell's block output, re-read as it grows).
     pub fn set_output(&self, s: &str) {
-        let mut o = lock_or_recover(&self.output);
-        if self.limit > 0 && s.len() > self.limit {
+        let sliced = if self.limit > 0 && s.len() > self.limit {
             let mut cut = s.len() - self.limit;
             while !s.is_char_boundary(cut) {
                 cut += 1;
             }
-            *o = s[cut..].to_string();
-            *lock_or_recover(&self.truncated) = true;
+            &s[cut..]
         } else {
-            *o = s.to_string();
+            s
+        };
+        let mut o = lock_or_recover(&self.output);
+        if *o == sliced {
+            return;
         }
+        self.touch();
+        if sliced.len() < s.len() {
+            *lock_or_recover(&self.truncated) = true;
+        }
+        *o = sliced.to_string();
     }
     pub fn finished(&self) -> bool {
         lock_or_recover(&self.exit).is_some()
@@ -244,9 +283,19 @@ impl Job {
     /// The output as the agent reads it: secrets a program echoed are redacted, and
     /// TermAI's notes follow.
     pub fn output_for_agent(&self) -> String {
+        self.output_since("", 0)
+    }
+    /// What it printed so far (secrets redacted), and how many notes it has.
+    fn seen(&self) -> (String, usize) {
         let out = lock_or_recover(&self.output).clone();
-        let mut t = crate::credentials::redact(&out).into_owned();
-        for n in lock_or_recover(&self.notes).iter() {
+        (crate::credentials::redact(&out).trim_end().to_string(), lock_or_recover(&self.notes).len())
+    }
+    /// `output_for_agent` without what `seen` had returned before.
+    fn output_since(&self, before: &str, notes: usize) -> String {
+        let out = lock_or_recover(&self.output).clone();
+        let out = crate::credentials::redact(&out);
+        let mut t = out.strip_prefix(before).map(|n| n.trim_start_matches(['\r', '\n'])).unwrap_or(&out).to_string();
+        for n in lock_or_recover(&self.notes).iter().skip(notes) {
             if !t.is_empty() && !t.ends_with('\n') {
                 t.push('\n');
             }
@@ -255,8 +304,12 @@ impl Job {
         t
     }
     pub fn push(&self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
         let mut o = lock_or_recover(&self.output);
         o.push_str(s);
+        self.touch();
         if self.limit > 0 && o.len() > self.limit {
             let mut cut = o.len() - self.limit;
             while !o.is_char_boundary(cut) {
@@ -412,18 +465,58 @@ struct Shared {
     mcp_full: AtomicBool,
     mcp_cred: AtomicBool,
     mcp_cross: AtomicBool,
+    /// Local sessions: commands typed into the person's visible shell (this one).
+    mcp_shell: Mutex<Option<String>>,
+    /// Handle to the bridge that serves the tools when the agent can't take them over
+    /// ACP (mcp_bridge.rs), and whether the agent's own configuration names it (Codex).
+    bridge: Mutex<Option<crate::mcp_bridge::BridgeHandle>>,
+    bridge_configured: AtomicBool,
+    /// How far the agent is with the bridge: 0 not there, 1 connected, 2 it has the tools.
+    bridge_step: AtomicU64,
+    /// Antigravity in an SSH session: its own shell and file tools act on this PC. It is
+    /// started without them; a question about one is refused all the same.
+    refuse_local: AtomicBool,
+    /// TermAI's own permission questions (calls over the bridge) that wait for an answer,
+    /// and the tools the person allowed for the rest of the session.
+    asks: Mutex<HashMap<u64, mpsc::Sender<Option<String>>>>,
+    allowed: Mutex<Vec<String>>,
+    /// The window opens a secure card for a password prompt by itself.
+    auto_cards: AtomicBool,
+    /// Tool calls that wait for a command now, and how often "Check now" was pressed.
+    waits: AtomicU64,
+    checks: AtomicU64,
+    /// Incremented on every `cancel()` so a prompt still setting up or waiting for tools
+    /// does not send `session/prompt` after being cancelled.
+    cancels: AtomicU64,
     /// The agent takes images in a prompt (`promptCapabilities.image`).
     prompt_images: AtomicBool,
     /// The model the session opens with (set before anything is sent to it).
     start_model: Mutex<Option<String>>,
+    /// The Permissions setting it opens with: the agent's mode is set before its first turn.
+    start_autonomy: Mutex<Option<String>>,
     /// Set when the client drops or the agent exits so waiting threads wake immediately.
     closed: AtomicBool,
 }
 
 impl Shared {
+    /// What the "termai" server offers in this session.
+    fn offer(&self) -> Offer {
+        Offer {
+            server: self.mcp_full.load(Ordering::SeqCst),
+            shell: lock_or_recover(&self.mcp_shell).clone(),
+            cred: self.mcp_cred.load(Ordering::SeqCst),
+            cross: self.mcp_cross.load(Ordering::SeqCst),
+        }
+    }
     fn emit(&self, e: AcpEvent) {
-        let _ = self.events.send(e);
-        self.ctx.request_repaint();
+        let _ = self.try_emit(e);
+    }
+    fn try_emit(&self, e: AcpEvent) -> bool {
+        let ok = self.events.send(e).is_ok();
+        if ok {
+            self.ctx.request_repaint();
+        }
+        ok
     }
     fn write(&self, v: &Value) {
         let mut w = lock_or_recover(&self.writer);
@@ -461,6 +554,11 @@ impl Shared {
             }
             let _g = lock_or_recover(&j.exit);
             j.done.notify_all();
+        }
+        lock_or_recover(&self.asks).clear();
+        lock_or_recover(&self.allowed).clear();
+        if let Some(handle) = lock_or_recover(&self.bridge).take() {
+            handle.close();
         }
     }
 }
@@ -505,6 +603,7 @@ fn ensure_session(sh: &Arc<Shared>, slot: &SessionSlot, meta: &Value) -> Result<
                 let r = setup(sh, meta, true).map(|(id, name, mut controls)| {
                     // Before the session is Ready, so the first prompt can't overtake it.
                     apply_start_model(sh, &id, &mut controls);
+                    apply_start_mode(sh, &id, &mut controls);
                     (id, name, controls)
                 });
                 let mut st = lock_or_recover(m);
@@ -550,6 +649,31 @@ fn apply_start_model(sh: &Arc<Shared>, session: &str, ctl: &mut Controls) {
         } else {
             ctl.options = opts;
         }
+    }
+}
+
+/// Puts a session that just opened in the mode that matches the Permissions setting. (Left
+/// to the window, the first turn could begin in the agent's own default mode.)
+fn apply_start_mode(sh: &Arc<Shared>, session: &str, ctl: &mut Controls) {
+    let Some(autonomy) = lock_or_recover(&sh.start_autonomy).clone() else { return };
+    let wait = Duration::from_secs(60);
+    match crate::app::wanted_mode(ctl, &autonomy) {
+        Some((None, mode)) => {
+            if sh.request("session/set_mode", json!({"sessionId": session, "modeId": mode}), wait).is_ok() {
+                ctl.mode = mode;
+            }
+        }
+        Some((Some(id), mode)) => {
+            if let Ok(v) = sh.request("session/set_config_option", json!({"sessionId": session, "configId": id, "value": mode}), wait) {
+                let opts = parse_config_options(&v["configOptions"]);
+                if !opts.is_empty() {
+                    ctl.options = opts;
+                } else if let Some(o) = ctl.options.iter_mut().find(|o| o.id == id) {
+                    o.current = mode;
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -653,9 +777,43 @@ impl AcpClient {
         self.shared.shell_ready.store(ready, Ordering::SeqCst);
     }
 
-    /// Runs a command the shell couldn't take on a hidden exec channel instead.
+    /// Whether the window opens a secure card for a password prompt by itself.
+    pub fn set_auto_cards(&self, on: bool) {
+        self.shared.auto_cards.store(on, Ordering::SeqCst);
+    }
+
+    /// The agent waits for a command it runs with TermAI's tools.
+    pub fn watching(&self) -> bool {
+        self.shared.waits.load(Ordering::SeqCst) > 0
+    }
+
+    /// "Check now": the agent gets the command's output so far.
+    pub fn check_now(&self) {
+        self.shared.checks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Commands that run on a channel of their own and take input: whether there are any,
+    /// and one that waits at a credential prompt nobody answered yet.
+    pub fn hidden_prompt(&self) -> (bool, Option<(Arc<Job>, crate::credentials::Detected)>) {
+        let jobs: Vec<Arc<Job>> = lock_or_recover(&self.shared.jobs).values().filter(|j| !j.in_shell.load(Ordering::SeqCst) && j.takes_input()).cloned().collect();
+        let found = jobs.iter().find_map(|j| {
+            if j.card.load(Ordering::SeqCst) || j.quiet().as_secs_f64() < crate::credentials::QUIET_SECS || j.prompt_answered() {
+                return None;
+            }
+            job_prompt(j).filter(|d| d.confidence >= crate::credentials::MIN_CONFIDENCE).map(|d| (j.clone(), d))
+        });
+        (!jobs.is_empty(), found)
+    }
+
+    /// Runs a command the shell couldn't take on a hidden exec channel instead (SSH).
+    /// Locally it was meant for the person's shell and nothing else, so it isn't run.
     pub fn run_hidden(&self, mut run: ShellRun) {
         run.job.in_shell.store(false, Ordering::SeqCst);
+        if matches!(self.shared.target, Target::Local) {
+            run.job.push("Not run: the person started using the terminal just now. Try again in a moment.");
+            run.job.finish(None, Some("TermAI before it started".into()));
+            return;
+        }
         if run.kill.try_recv().is_ok() {
             run.job.finish(None, Some("SIGINT".into()));
             return;
@@ -731,8 +889,20 @@ impl AcpClient {
             mcp_full: AtomicBool::new(false),
             mcp_cred: AtomicBool::new(false),
             mcp_cross: AtomicBool::new(false),
+            mcp_shell: Mutex::new(None),
+            bridge: Mutex::new(None),
+            bridge_configured: AtomicBool::new(false),
+            bridge_step: AtomicU64::new(0),
+            refuse_local: AtomicBool::new(false),
+            asks: Mutex::new(HashMap::new()),
+            allowed: Mutex::new(Vec::new()),
+            auto_cards: AtomicBool::new(false),
+            waits: AtomicU64::new(0),
+            checks: AtomicU64::new(0),
+            cancels: AtomicU64::new(0),
             prompt_images: AtomicBool::new(false),
             start_model: Mutex::new(None),
+            start_autonomy: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
         let sh = shared.clone();
@@ -767,6 +937,17 @@ impl AcpClient {
         *lock_or_recover(&self.shared.start_model) = model;
     }
 
+    /// The Permissions setting the session opens with (before the session opens).
+    pub fn set_start_autonomy(&self, autonomy: String) {
+        *lock_or_recover(&self.shared.start_autonomy) = Some(autonomy);
+    }
+
+    /// Refuses the agent's own shell and file tools (`agy_local_tool`), whatever the
+    /// Permissions setting. Before the session opens.
+    pub fn refuse_local_tools(&self) {
+        self.shared.refuse_local.store(true, Ordering::SeqCst);
+    }
+
     /// Start options passed as `_meta` in session/new (before the session opens).
     pub fn set_start_meta(&self, meta: Value) {
         *lock_or_recover(&self.start_meta) = meta;
@@ -780,6 +961,21 @@ impl AcpClient {
         self.shared.mcp_full.store(true, Ordering::SeqCst);
         self.shared.mcp_cred.store(true, Ordering::SeqCst);
         self.serve();
+    }
+
+    /// Local sessions: tools that type into the person's visible shell (`shell`: its name),
+    /// where a command can ask for a password or an answer. The agent's own shell and file
+    /// tools already act on this PC. Call before the session opens.
+    pub fn offer_shell_tools(&self, shell: String) {
+        *lock_or_recover(&self.shared.mcp_shell) = Some(shell);
+        self.shared.mcp_cred.store(true, Ordering::SeqCst);
+        self.serve();
+    }
+
+    /// Serves the tools through a bridge the agent's own configuration names (Codex).
+    pub fn serve_bridge(&self, b: crate::mcp_bridge::Bridge) {
+        self.shared.bridge_configured.store(true, Ordering::SeqCst);
+        start_bridge(&self.shared, b);
     }
 
     /// Declares the "termai" server for session/new (once).
@@ -835,7 +1031,13 @@ impl AcpClient {
         let sh = self.shared.clone();
         let slot = self.session.clone();
         let meta = lock_or_recover(&self.start_meta).clone();
+        let cancel_gen = sh.cancels.load(Ordering::SeqCst);
         std::thread::spawn(move || {
+            let cancelled = || sh.cancels.load(Ordering::SeqCst) != cancel_gen || sh.closed.load(Ordering::SeqCst);
+            if cancelled() {
+                sh.emit(AcpEvent::TurnDone("cancelled".into()));
+                return;
+            }
             let session = match ensure_session(&sh, &slot, &meta) {
                 Ok(s) => s,
                 Err(e) => {
@@ -843,6 +1045,15 @@ impl AcpClient {
                     return;
                 }
             };
+            if cancelled() {
+                sh.emit(AcpEvent::TurnDone("cancelled".into()));
+                return;
+            }
+            wait_for_tools(&sh, TOOLS_CONNECT, TOOLS_TOTAL, Some(cancel_gen));
+            if cancelled() {
+                sh.emit(AcpEvent::TurnDone("cancelled".into()));
+                return;
+            }
             let mut blocks = vec![json!({"type": "text", "text": text})];
             blocks.extend(crate::attach::acp_blocks(&media, sh.prompt_images.load(Ordering::SeqCst)));
             let params = json!({"sessionId": session, "prompt": blocks});
@@ -911,7 +1122,14 @@ impl AcpClient {
         );
     }
 
+    /// Clears tools previously allowed for this session (e.g. when the Permissions setting changes).
+    pub fn clear_allowed(&self) {
+        lock_or_recover(&self.shared.allowed).clear();
+    }
+
     pub fn cancel(&self) {
+        self.shared.cancels.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(&self.shared.mcp_calls).clear();
         if let Some(s) = self.session_id() {
             self.shared.notify("session/cancel", json!({"sessionId": s}));
         }
@@ -931,11 +1149,36 @@ impl AcpClient {
 
     /// Answers a permission request with the chosen option (None = cancelled).
     pub fn answer_permission(&self, request: &Value, option: Option<&str>) {
+        // TermAI's own question about a call of one of its tools.
+        if let Some(n) = request[OWN_ASK].as_u64() {
+            if let Some(tx) = lock_or_recover(&self.shared.asks).remove(&n) {
+                let _ = tx.send(option.map(str::to_string));
+            }
+            return;
+        }
         let outcome = match option {
             Some(o) => json!({"outcome": {"outcome": "selected", "optionId": o}}),
             None => json!({"outcome": {"outcome": "cancelled"}}),
         };
         self.shared.respond(request, outcome);
+    }
+
+    /// A client whose agent says nothing (tests).
+    #[cfg(test)]
+    pub fn idle() -> Self {
+        let (r, w) = std::io::pipe().unwrap();
+        std::mem::forget(w);
+        Self::from_io(Box::new(BufReader::new(r)), Box::new(std::io::sink()), Target::Local, egui::Context::default(), String::new())
+    }
+
+    /// A running command on a channel of its own that printed `output`; what is typed into it.
+    #[cfg(test)]
+    pub fn add_hidden_job(&self, command: &str, output: &str) -> (Arc<Job>, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = Arc::new(Job { command: command.into(), input: Mutex::new(Some(tx)), ..Default::default() });
+        job.push(output);
+        lock_or_recover(&self.shared.jobs).insert("term-1".into(), job.clone());
+        (job, rx)
     }
 
     pub fn job(&self, terminal: &str) -> Option<Arc<Job>> {
@@ -987,8 +1230,14 @@ fn setup(sh: &Arc<Shared>, meta: &Value, sign_in: bool) -> Result<(String, Strin
     // (claude-agent-acp advertises `agentCapabilities.mcpCapabilities.acp`).
     let mut servers = vec![];
     if let Some(id) = lock_or_recover(&sh.mcp_server).clone() {
-        if init["agentCapabilities"]["mcpCapabilities"]["acp"] == true {
+        if sh.bridge_configured.load(Ordering::SeqCst) {
+            // Its own configuration has it.
+        } else if init["agentCapabilities"]["mcpCapabilities"]["acp"] == true {
             servers.push(json!({"type": "acp", "name": MCP_SERVER_NAME, "serverId": id}));
+        } else if let (Ok(b), Ok(program)) = (crate::mcp_bridge::Bridge::bind(), crate::mcp_bridge::Bridge::program()) {
+            // Every agent can start a server as a program.
+            servers.push(json!({"name": MCP_SERVER_NAME, "command": program, "args": [crate::mcp_bridge::ARG], "env": [{"name": crate::mcp_bridge::ENV, "value": b.address()}]}));
+            start_bridge(sh, b);
         }
     }
     let mut params = json!({"cwd": sh.local_cwd, "mcpServers": servers});
@@ -996,7 +1245,8 @@ fn setup(sh: &Arc<Shared>, meta: &Value, sign_in: bool) -> Result<(String, Strin
         params["_meta"] = meta.clone();
     }
     let new_session = || sh.request("session/new", params.clone(), Duration::from_secs(120));
-    let res = match new_session() {
+    let mut began = std::time::Instant::now();
+    let mut res = match new_session() {
         Ok(v) => v,
         Err(e) if e.to_lowercase().contains("auth") => {
             let method = init["authMethods"][0]["id"].as_str().filter(|_| sign_in).map(str::to_string);
@@ -1004,6 +1254,7 @@ fn setup(sh: &Arc<Shared>, meta: &Value, sign_in: bool) -> Result<(String, Strin
                 Some(m) => {
                     sh.request("authenticate", json!({"methodId": m}), Duration::from_secs(300))
                         .map_err(|e| format!("The agent needs you to sign in to it first ({e}). Run it once in a terminal to log in."))?;
+                    began = std::time::Instant::now();
                     new_session()?
                 }
                 None => return Err(format!("The agent needs you to sign in to it first: {e}")),
@@ -1011,8 +1262,216 @@ fn setup(sh: &Arc<Shared>, meta: &Value, sign_in: bool) -> Result<(String, Strin
         }
         Err(e) => return Err(e),
     };
+    // Antigravity gives a session's servers five seconds; a session that opened without
+    // TermAI's tools never gets them. By now they are running, so a new one has them.
+    let bridged = lock_or_recover(&sh.bridge).is_some();
+    if bridged && !meta["antigravity"].is_null() && (sh.bridge_step.load(Ordering::SeqCst) < 2 || began.elapsed() > AGY_PRELOAD) {
+        wait_for_tools(sh, TOOLS_CONNECT, TOOLS_TOTAL, None);
+        if let Ok(again) = new_session() {
+            let old = std::mem::replace(&mut res, again);
+            let _ = sh.request("session/close", json!({"sessionId": old["sessionId"]}), Duration::from_secs(10));
+        }
+    }
     let sid = res["sessionId"].as_str().ok_or("The agent did not open a session.")?.to_string();
     Ok((sid, name, parse_controls(&res)))
+}
+
+/// How long an Antigravity session may take to open and still have loaded its servers.
+const AGY_PRELOAD: Duration = Duration::from_secs(4);
+const TOOLS_CONNECT: Duration = Duration::from_secs(12);
+const TOOLS_TOTAL: Duration = Duration::from_secs(30);
+
+/// Holds the first message until the agent has fetched the bridge's tools. Agents start
+/// the bridge while the session opens and don't all wait for it (Antigravity gives up after
+/// five seconds): the turn would then run without a way to act on the server. `connect`: for
+/// one that never starts it; `total`: for one that has, but asks for no tools.
+fn wait_for_tools(sh: &Shared, connect: Duration, total: Duration, cancel_gen: Option<u64>) {
+    if lock_or_recover(&sh.bridge).is_none() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    while !sh.closed.load(Ordering::SeqCst) {
+        if cancel_gen.is_some_and(|g| sh.cancels.load(Ordering::SeqCst) != g) {
+            break;
+        }
+        let limit = match sh.bridge_step.load(Ordering::SeqCst) {
+            0 => connect,
+            1 => total,
+            _ => break,
+        };
+        if began.elapsed() >= limit {
+            // Not again before the next message.
+            sh.bridge_step.store(2, Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn start_bridge(sh: &Arc<Shared>, b: crate::mcp_bridge::Bridge) {
+    sh.bridge_step.store(0, Ordering::SeqCst);
+    let s2 = sh.clone();
+    let handle = b.serve(Arc::new(move |method, params| bridge_request(&s2, method, params)));
+    let old = {
+        let mut slot = lock_or_recover(&sh.bridge);
+        if sh.closed.load(Ordering::SeqCst) {
+            drop(slot);
+            handle.close();
+            return;
+        }
+        slot.replace(handle)
+    };
+    if let Some(old) = old {
+        old.close();
+    }
+}
+
+/// The MCP revisions agents speak to a program (the ACP one is newer, see mcp_step_offer).
+const BRIDGE_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// One MCP request that came over the bridge. The agent may not have asked the person
+/// about a tool call (Codex is told not to), so TermAI does, by the Permissions setting.
+fn bridge_request(sh: &Arc<Shared>, method: &str, params: &Value) -> Value {
+    if sh.closed.load(Ordering::SeqCst) {
+        return json!({"error": {"code": -32000, "message": "Session closed"}});
+    }
+    let offer = sh.offer();
+    #[cfg(test)]
+    if let Some(s) = std::env::var("TERMAI_E2E_BRIDGE_DELAY").ok().and_then(|s| s.parse().ok()).filter(|_| sh.bridge_step.load(Ordering::SeqCst) == 0) {
+        std::thread::sleep(Duration::from_secs(s));
+    }
+    sh.bridge_step.fetch_max(if method == "tools/list" { 2 } else { 1 }, Ordering::SeqCst);
+    if method == "initialize" {
+        let asked = params["protocolVersion"].as_str().unwrap_or("");
+        let version = BRIDGE_VERSIONS.iter().find(|v| **v == asked).unwrap_or(&BRIDGE_VERSIONS[1]);
+        return json!({"result": {
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": MCP_SERVER_NAME, "title": "TermAI", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": mcp_instructions(&offer),
+        }});
+    }
+    // The newer revision (no `initialize`; each request names it) or a classic one.
+    let newer = method == "server/discover" || !params["_meta"][MCP_META_VERSION].is_null();
+    let step = if newer { mcp_step_offer(method, params, &offer) } else { mcp_step_inner(method, params, &offer) };
+    let mut answer = match step {
+        McpStep::Answer(v) => v,
+        McpStep::Call { name, args } => {
+            let call = reported_call(sh, &name, &args);
+            let (ok, text) = if may_run(sh, &name, &args, call.as_deref()) {
+                run_mcp_tool(sh, &name, &args, call)
+            } else {
+                (false, "The person didn't allow this, so it was not run. Choose another way, or finish if there is none.".into())
+            };
+            mcp_tool_result(ok, &text)
+        }
+    };
+    if let Some(r) = answer["result"].as_object_mut().filter(|_| !newer) {
+        for k in ["resultType", "ttlMs", "cacheScope", "_meta"] {
+            r.remove(k);
+        }
+    }
+    answer
+}
+
+/// The id of the tool call the agent reported for this (Codex), so its row gets the output.
+/// The report can come a moment after the call itself.
+fn reported_call(sh: &Shared, tool: &str, args: &Value) -> Option<String> {
+    if !sh.bridge_configured.load(Ordering::SeqCst) {
+        return None;
+    }
+    for _ in 0..10 {
+        let found = lock_or_recover(&sh.mcp_calls).iter().find(|(_, (t, a))| t == tool && (a == args || (a.is_null() && args.as_object().is_some_and(|o| o.is_empty())))).map(|(id, _)| id.clone());
+        if found.is_some() {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    None
+}
+
+/// The key of a permission request that is TermAI's own (its number), not the agent's.
+pub const OWN_ASK: &str = "termai";
+const ALLOW_SESSION: &str = "allow_session";
+
+/// ACP permission `kind` for one of TermAI's own MCP tools.
+fn mcp_tool_kind(tool: &str) -> &'static str {
+    match tool {
+        "run_command" | "send_input" | "run_in_thread" | "run_in_threads" | "send_to_thread" => "execute",
+        "edit_file" | "write_file" | "copy_between_threads" => "edit",
+        "read_file" | "command_output" => "read",
+        t if crate::crosstalk::only_reads(t) => "read",
+        _ => "other",
+    }
+}
+
+/// Whether a bridge tool call carries a destructive command or text that must never
+/// bypass permission checks via `ALLOW_SESSION`.
+fn is_dangerous_mcp_call(tool: &str, args: &Value) -> bool {
+    let text = match tool {
+        "run_command" | "run_in_thread" | "run_in_threads" => args["command"].as_str(),
+        "send_input" | "send_to_thread" => {
+            if args["key"].as_str().is_some_and(|k| !k.is_empty()) {
+                None
+            } else {
+                args["text"].as_str()
+            }
+        }
+        _ => None,
+    };
+    text.is_some_and(crate::ai::is_dangerous)
+}
+
+/// Whether a tool call that came over the bridge may run: the window decides by the
+/// Permissions setting, or asks the person.
+fn may_run(sh: &Arc<Shared>, tool: &str, args: &Value, call: Option<&str>) -> bool {
+    if sh.closed.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !is_dangerous_mcp_call(tool, args) && lock_or_recover(&sh.allowed).iter().any(|t| t == tool) {
+        return true;
+    }
+    let (tx, rx) = mpsc::channel();
+    let n = sh.next_id.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut asks = lock_or_recover(&sh.asks);
+        if sh.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        asks.insert(n, tx);
+    }
+    let id = call.map(str::to_string).unwrap_or_else(|| format!("termai-{n}"));
+    let tc = json!({"toolCallId": id, "name": format!("{MCP_TOOL_PREFIX}{tool}"), "kind": mcp_tool_kind(tool), "rawInput": args});
+    let option = |id: &str, name: &str, kind: &str| PermOption { id: id.into(), name: name.into(), kind: kind.into() };
+    let sent = ask_permission(sh, json!({OWN_ASK: n}), &tc, vec![option("allow", "Allow", "allow_once"), option(ALLOW_SESSION, "Allow for this session", "allow_always"), option("deny", "Deny", "reject_once")]);
+    if !sent || sh.closed.load(Ordering::SeqCst) {
+        lock_or_recover(&sh.asks).remove(&n);
+        return false;
+    }
+    // (Dropped when the agent goes.)
+    match rx.recv() {
+        Ok(Some(o)) if o == ALLOW_SESSION => {
+            let mut allowed = lock_or_recover(&sh.allowed);
+            if !allowed.iter().any(|t| t == tool) {
+                allowed.push(tool.to_string());
+            }
+            true
+        }
+        Ok(o) => o.as_deref() == Some("allow"),
+        Err(_) => false,
+    }
+}
+
+/// The TermAI tool an agent asks its own permission question about, when TermAI decides on
+/// that call itself as it comes over the bridge. Only by what the agent program says it
+/// is, never by a title (a command can be worded like one).
+fn decided_later(sh: &Shared, tc: &Value) -> bool {
+    if lock_or_recover(&sh.bridge).is_none() {
+        return false;
+    }
+    let gemini = &tc["_meta"]["gemini-cli"]["mcp"];
+    (gemini["server_name"] == MCP_SERVER_NAME && gemini["tool_name"].as_str().is_some_and(is_mcp_tool))
+        || tc["name"].as_str().and_then(|n| n.strip_prefix(MCP_TOOL_PREFIX)).is_some_and(is_mcp_tool)
 }
 
 fn read_loop(reader: Box<dyn BufRead + Send>, sh: Arc<Shared>) {
@@ -1028,7 +1487,7 @@ fn read_loop(reader: Box<dyn BufRead + Send>, sh: Arc<Shared>) {
             (Some(m), Some(id)) if !id.is_null() => handle_request(&sh, &m, id, msg["params"].clone()),
             (Some(m), _) => {
                 if m == "session/update" {
-                    handle_update(&sh, &msg["params"]["update"]);
+                    handle_update(&sh, &agy_call(&msg["params"]["update"]));
                 }
             }
             (None, Some(id)) => {
@@ -1048,6 +1507,7 @@ fn read_loop(reader: Box<dyn BufRead + Send>, sh: Arc<Shared>) {
     lock_or_recover(&sh.pending).clear();
     sh.shutdown_jobs();
     let tail = lock_or_recover(&STDERR_TAILS).get(&(Arc::as_ptr(&sh) as usize)).map(|t| lock_or_recover(t).clone()).unwrap_or_default();
+    let tail = crate::credentials::redact(&tail);
     let last: Vec<&str> = tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
     sh.emit(AcpEvent::Exited(if last.is_empty() { "The agent stopped.".into() } else { format!("The agent stopped: {}", last.join(" ")) }));
 }
@@ -1098,10 +1558,40 @@ fn codex_mcp_call(u: &Value) -> Option<(String, Value)> {
     Some((tool.to_string(), raw["arguments"].clone()))
 }
 
+/// A tool call as Antigravity reports it, with TermAI's tools named as other agents name
+/// them: they are `mcp_termai_<tool>`, or `call_mcp_tool` with the server and tool as arguments.
+fn agy_call(u: &Value) -> std::borrow::Cow<'_, Value> {
+    use std::borrow::Cow;
+    let Some(name) = u["name"].as_str() else { return Cow::Borrowed(u) };
+    let raw = &u["rawInput"];
+    let (tool, args) = match name.strip_prefix("mcp_termai_") {
+        Some(t) => (t, raw),
+        None if name == "call_mcp_tool" && raw["ServerName"] == MCP_SERVER_NAME => (raw["ToolName"].as_str().unwrap_or(""), &raw["Arguments"]),
+        None => return Cow::Borrowed(u),
+    };
+    if !is_mcp_tool(tool) {
+        return Cow::Borrowed(u);
+    }
+    let mut v = u.clone();
+    v["name"] = format!("{MCP_TOOL_PREFIX}{tool}").into();
+    v["rawInput"] = args.clone();
+    Cow::Owned(v)
+}
+
+/// One of Antigravity's own tools that act on this PC (not an MCP server's or web tool).
+fn agy_local_tool(tc: &Value) -> bool {
+    let name = tc["name"].as_str().unwrap_or("");
+    termai_tool_of(tc).is_none()
+        && !name.starts_with(MCP_TOOL_PREFIX)
+        && !name.starts_with("mcp_")
+        && name != "call_mcp_tool"
+        && !is_web_tool_call(tc)
+}
+
 /// Remembers Codex's calls of TermAI's tools until they end.
 fn note_mcp_call(sh: &Shared, u: &Value) {
     let Some(id) = u["toolCallId"].as_str() else { return };
-    if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+    if matches!(u["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
         lock_or_recover(&sh.mcp_calls).remove(id);
     } else if let Some(call) = codex_mcp_call(u) {
         lock_or_recover(&sh.mcp_calls).insert(id.to_string(), call);
@@ -1121,20 +1611,36 @@ fn known_tool_call(sh: &Shared, tc: &Value) -> Value {
     tc
 }
 
-/// What Codex's row for one of TermAI's server tools says ("termai: edit_file" otherwise).
-fn codex_tool_title(u: &Value) -> Option<String> {
-    let (tool, args) = codex_mcp_call(u)?;
+/// What the row for one of TermAI's tools says ("termai: edit_file" otherwise): as reported
+/// by Codex, or by an agent that names the tool (Claude Code).
+fn own_tool_title(u: &Value) -> Option<String> {
+    let (tool, args) = codex_mcp_call(u).or_else(|| Some((termai_tool_of(u)?, u["rawInput"].clone())))?;
     let path = args["path"].as_str().unwrap_or("");
     Some(match tool.as_str() {
-        "run_command" => args["command"].as_str()?.to_string(),
+        "run_command" => {
+            let command = args["command"].as_str()?;
+            args["description"].as_str().map(str::trim).filter(|d| !d.is_empty()).unwrap_or(command).to_string()
+        }
         "command_output" => "Check on a command it started".into(),
         "stop_command" => "Stop a command it started".into(),
+        "send_input" if args["key"].is_string() || args["text"].is_string() => typed_title(&args),
+        "ask_user" => "Ask you a question".into(),
+        // (Not reported yet.)
+        _ if path.is_empty() && !is_cred_tool(&tool) => return None,
         "read_file" => format!("Read {path}"),
         "edit_file" => format!("Edit {path}"),
         "write_file" => format!("Write {path}"),
         t if is_cred_tool(t) => "Ask you for a password securely".into(),
         _ => return None,
     })
+}
+
+/// "Type “y”" / "Press Ctrl+C".
+fn typed_title(args: &Value) -> String {
+    match args["key"].as_str().filter(|k| !k.is_empty()) {
+        Some(k) => format!("Press {}", crate::app::key_label(k)),
+        None => format!("Type “{}”", crate::app::one_line(args["text"].as_str().unwrap_or(""), 80)),
+    }
 }
 
 fn handle_update(sh: &Arc<Shared>, u: &Value) {
@@ -1151,7 +1657,7 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
         "agent_thought_chunk" => sh.emit(AcpEvent::Thought(text_of(&u["content"]))),
         "tool_call" => sh.emit(AcpEvent::ToolCall {
             id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            title: codex_tool_title(u).unwrap_or_else(|| u["title"].as_str().unwrap_or("Tool").to_string()),
+            title: own_tool_title(u).unwrap_or_else(|| u["title"].as_str().unwrap_or("Tool").to_string()),
             kind: u["kind"].as_str().unwrap_or("other").to_string(),
             status: u["status"].as_str().unwrap_or("pending").to_string(),
             text: text_of(&u["content"]),
@@ -1159,7 +1665,8 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
         }),
         "tool_call_update" => sh.emit(AcpEvent::ToolUpdate {
             id: u["toolCallId"].as_str().unwrap_or("").to_string(),
-            title: codex_tool_title(u).or_else(|| u["title"].as_str().map(str::to_string)),
+            // (An update that names no arguments keeps the title it has.)
+            title: own_tool_title(u).or_else(|| u["title"].as_str().filter(|_| termai_tool_of(u).is_none()).map(str::to_string)),
             status: u["status"].as_str().map(str::to_string),
             text: if u["content"].is_null() { None } else { Some(text_of(&u["content"])) },
             terminal: terminal_of(&u["content"]),
@@ -1193,11 +1700,90 @@ fn handle_update(sh: &Arc<Shared>, u: &Value) {
     }
 }
 
+/// Puts a permission question to the window. `id`: the agent's request, or TermAI's own
+/// (`OWN_ASK`). `tc`: the tool call it is about.
+fn ask_permission(sh: &Arc<Shared>, id: Value, tc: &Value, options: Vec<PermOption>) -> bool {
+    let raw = &tc["rawInput"];
+    let mut command = permission_command_of(raw);
+    let mut kind = permission_kind_of(tc);
+    let mut title = tc["title"].as_str().unwrap_or("The agent asks to continue").to_string();
+    let tool = termai_tool_of(tc).unwrap_or_default();
+    let web = is_web_tool_call(tc);
+    let mut file = None;
+    match tool.as_str() {
+        "run_command" => title = if matches!(sh.target, Target::Local) { "Run in your terminal".into() } else { "Run on the server".into() },
+        // Text is judged like a command; a key needs no OK.
+        "send_input" => {
+            if raw["key"].as_str().is_some_and(|k| !k.is_empty()) {
+                title = typed_title(raw);
+                command = String::new();
+                kind = "key".into();
+            } else {
+                title = "Type into the running program".into();
+                command = raw["text"].as_str().unwrap_or("").to_string();
+            }
+        }
+        "ask_user" => (title, command) = ("Ask you a question".into(), String::new()),
+        "command_output" => (title, command) = ("Check on a command it started".into(), String::new()),
+        "stop_command" => (title, command) = ("Stop a command it started".into(), String::new()),
+        t if is_cred_tool(t) => (title, command) = ("Ask you for a password securely".into(), String::new()),
+        t if crate::crosstalk::is_tool(t) => {
+            // What it does in which thread; a command is judged as any other.
+            let name = raw["thread"].as_str().or_else(|| raw["host"].as_str()).unwrap_or("another thread").trim().to_string();
+            let count = raw["threads"].as_array().map(|a| a.len()).unwrap_or(0);
+            let b = crate::crosstalk::brief(t, raw, false);
+            (title, command) = match t {
+                "run_in_thread" => (format!("Run in {name}"), b.text),
+                "send_to_thread" => (format!("Type into {name}"), b.text),
+                "message_thread" => (format!("Message the agent in {name}: “{}”", crate::app::one_line(&b.text, 160)), String::new()),
+                "open_thread" => (format!("Open a thread on {name}"), String::new()),
+                "run_in_threads" if count == 1 => ("Run in another thread".to_string(), b.text),
+                "run_in_threads" => (format!("Run in {count} threads"), b.text),
+                "copy_between_threads" => (format!("Copy a file between threads: {}", crate::app::one_line(&b.text, 200)), String::new()),
+                "stop_thread" => (format!("Stop the agent in {name}"), String::new()),
+                "close_thread" => (format!("Close {name}"), String::new()),
+                _ => ("Look at your other threads".into(), String::new()),
+            };
+        }
+        t if crate::agent_files::is_file_tool(t) => {
+            let path = raw["path"].as_str().unwrap_or("").to_string();
+            let call = crate::ai::ToolCall { id: tc["toolCallId"].as_str().unwrap_or("").to_string(), name: t.to_string(), args: raw.clone() };
+            // Work out the real diff against the current file while the person looks.
+            if crate::agent_files::changes_files(t) && !call.id.is_empty() {
+                let (host, resolved) = file_target(sh, &path);
+                crate::agent_files::request_preview(call.clone(), host, resolved, sh.ctx.clone());
+            }
+            let verb = match t {
+                "read_file" => "Read",
+                "edit_file" => "Edit",
+                _ => "Write",
+            };
+            title = format!("{verb} {path}");
+            command = path;
+            file = Some(call);
+        }
+        _ if web => {
+            if command.is_empty() {
+                command = ["query", "url", "search_query", "q"]
+                    .iter()
+                    .find_map(|k| raw[*k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                    .unwrap_or_default();
+            }
+            if title == "The agent asks to continue" {
+                let is_fetch = kind == "fetch" || raw["url"].as_str().is_some_and(|s| !s.trim().is_empty());
+                title = if is_fetch { "Fetch a web page".into() } else { "Search the web".into() };
+            }
+        }
+        _ => {}
+    }
+    sh.try_emit(AcpEvent::Permission { request: id, title, command, options, tool, kind, file, web })
+}
+
 fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
     match method {
         "session/request_permission" => {
-            let tc = &known_tool_call(sh, &params["toolCall"]);
-            let options = params["options"]
+            let tc = known_tool_call(sh, &agy_call(&params["toolCall"]));
+            let options: Vec<PermOption> = params["options"]
                 .as_array()
                 .map(|a| {
                     a.iter()
@@ -1209,68 +1795,21 @@ fn handle_request(sh: &Arc<Shared>, method: &str, id: Value, params: Value) {
                         .collect()
                 })
                 .unwrap_or_default();
-            let raw = &tc["rawInput"];
-            let mut command = permission_command_of(raw);
-            let kind = permission_kind_of(tc);
-            let mut title = tc["title"].as_str().unwrap_or("The agent asks to continue").to_string();
-            let tool = termai_tool_of(tc).unwrap_or_default();
-            let web = is_web_tool_call(tc);
-            let mut file = None;
-            match tool.as_str() {
-                "run_command" => title = "Run on the server".into(),
-                "command_output" => (title, command) = ("Check on a command it started".into(), String::new()),
-                "stop_command" => (title, command) = ("Stop a command it started".into(), String::new()),
-                t if is_cred_tool(t) => (title, command) = ("Ask you for a password securely".into(), String::new()),
-                t if crate::crosstalk::is_tool(t) => {
-                    // What it does in which thread; a command is judged as any other.
-                    let name = raw["thread"].as_str().or_else(|| raw["host"].as_str()).unwrap_or("another thread").trim().to_string();
-                    let count = raw["threads"].as_array().map(|a| a.len()).unwrap_or(0);
-                    let b = crate::crosstalk::brief(t, raw, false);
-                    (title, command) = match t {
-                        "run_in_thread" => (format!("Run in {name}"), b.text),
-                        "send_to_thread" => (format!("Type into {name}"), b.text),
-                        "message_thread" => (format!("Message the agent in {name}: “{}”", crate::app::one_line(&b.text, 160)), String::new()),
-                        "open_thread" => (format!("Open a thread on {name}"), String::new()),
-                        "run_in_threads" if count == 1 => ("Run in another thread".to_string(), b.text),
-                        "run_in_threads" => (format!("Run in {count} threads"), b.text),
-                        "copy_between_threads" => (format!("Copy a file between threads: {}", crate::app::one_line(&b.text, 200)), String::new()),
-                        "stop_thread" => (format!("Stop the agent in {name}"), String::new()),
-                        "close_thread" => (format!("Close {name}"), String::new()),
-                        _ => ("Look at your other threads".into(), String::new()),
-                    };
-                }
-                t if crate::agent_files::is_file_tool(t) => {
-                    let path = raw["path"].as_str().unwrap_or("").to_string();
-                    let call = crate::ai::ToolCall { id: tc["toolCallId"].as_str().unwrap_or("").to_string(), name: t.to_string(), args: raw.clone() };
-                    // Work out the real diff against the current file while the person looks.
-                    if crate::agent_files::changes_files(t) && !call.id.is_empty() {
-                        let (host, resolved) = file_target(sh, &path);
-                        crate::agent_files::request_preview(call.clone(), host, resolved, sh.ctx.clone());
-                    }
-                    let verb = match t {
-                        "read_file" => "Read",
-                        "edit_file" => "Edit",
-                        _ => "Write",
-                    };
-                    title = format!("{verb} {path}");
-                    command = path;
-                    file = Some(call);
-                }
-                _ if web => {
-                    if command.is_empty() {
-                        command = ["query", "url", "search_query", "q"]
-                            .iter()
-                            .find_map(|k| raw[*k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                            .unwrap_or_default();
-                    }
-                    if title == "The agent asks to continue" {
-                        let is_fetch = kind == "fetch" || raw["url"].as_str().is_some_and(|s| !s.trim().is_empty());
-                        title = if is_fetch { "Fetch a web page".into() } else { "Search the web".into() };
-                    }
-                }
-                _ => {}
+            if sh.refuse_local.load(Ordering::SeqCst) && agy_local_tool(&tc) {
+                let outcome = match options.iter().find(|o| o.kind == "reject_once") {
+                    Some(o) => json!({"outcome": "selected", "optionId": o.id}),
+                    None => json!({"outcome": "cancelled"}),
+                };
+                sh.respond(&id, json!({"outcome": outcome}));
+                return;
             }
-            sh.emit(AcpEvent::Permission { request: id, title, command, options, tool, kind, file, web });
+            if decided_later(sh, &tc) {
+                if let Some(o) = options.iter().find(|o| o.kind == "allow_once") {
+                    sh.respond(&id, json!({"outcome": {"outcome": "selected", "optionId": o.id}}));
+                    return;
+                }
+            }
+            ask_permission(sh, id, &tc, options);
         }
         "mcp/message" => handle_mcp(sh, id, params),
         "fs/read_text_file" => {
@@ -1378,19 +1917,52 @@ fn launch(sh: &Arc<Shared>, params: &Value, env: Vec<(String, String)>, limit: u
     let tid = format!("term-{}", uuid::Uuid::new_v4().simple());
     let typed = shell_line(params, &sh.local_cwd, shell_cwd.as_deref());
     let in_shell = remote && env.is_empty() && shell_eligible(&typed) && sh.shell_ready.swap(false, Ordering::SeqCst);
-    let shown = if in_shell { typed.clone() } else { line.clone() };
-    let job = Arc::new(Job { command: shown.clone(), limit, ..Default::default() });
-    job.in_shell.store(in_shell, Ordering::SeqCst);
-    lock_or_recover(&sh.jobs).insert(tid.clone(), job.clone());
     if in_shell {
-        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-        *lock_or_recover(&job.kill) = Some(kill_tx);
-        sh.emit(AcpEvent::RunInShell(ShellRun { terminal: tid.clone(), job: job.clone(), line: typed, hidden_line: line, kill: kill_rx }));
-    } else {
-        start_job(sh, job.clone(), line, local_exec, env);
+        return type_in_shell(sh, tid, typed, line, limit, tool_call);
     }
+    let shown = line.clone();
+    let job = Arc::new(Job { command: shown.clone(), limit, ..Default::default() });
+    let _ = job.began.set(std::time::Instant::now());
+    lock_or_recover(&sh.jobs).insert(tid.clone(), job.clone());
+    start_job(sh, job.clone(), line, local_exec, env);
     sh.emit(AcpEvent::Command { terminal: tid.clone(), command: shown, tool_call });
     (tid, job)
+}
+
+/// Hands a command to the window for the person's visible shell (`shell_ready` was taken).
+fn type_in_shell(sh: &Arc<Shared>, tid: String, line: String, hidden_line: String, limit: usize, tool_call: Option<String>) -> (String, Arc<Job>) {
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+    let job = Arc::new(Job { command: line.clone(), limit, kill: Mutex::new(Some(kill_tx)), in_shell: AtomicBool::new(true), ..Default::default() });
+    let _ = job.began.set(std::time::Instant::now());
+    lock_or_recover(&sh.jobs).insert(tid.clone(), job.clone());
+    sh.emit(AcpEvent::RunInShell(ShellRun { terminal: tid.clone(), job: job.clone(), line: line.clone(), hidden_line, kill: kill_rx }));
+    sh.emit(AcpEvent::Command { terminal: tid.clone(), command: line, tool_call });
+    (tid, job)
+}
+
+/// run_command in a local session: only ever in the person's shell, as that is what it is
+/// for (the agent has a shell of its own). Says why when the shell isn't free.
+fn launch_local(sh: &Arc<Shared>, command: &str, tool_call: Option<String>) -> Result<(String, Arc<Job>), String> {
+    if command.contains(['\n', '\r']) {
+        return Err("Not run: give one line (join commands with ; or &&).".into());
+    }
+    if command.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("Not run: control characters are not allowed in a terminal command.".into());
+    }
+    // The shell is free again a moment after the last command ended.
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !sh.shell_ready.swap(false, Ordering::SeqCst) {
+        let mine = lock_or_recover(&sh.jobs).iter().find(|(_, j)| j.in_shell.load(Ordering::SeqCst) && !j.finished()).map(|(t, j)| (t.clone(), j.command.clone()));
+        if let Some((tid, cmd)) = mine {
+            return Err(format!("Not run: `{cmd}` is still running in the terminal (job_id: {tid}). Type into it with send_input, wait for it with command_output, or stop it with stop_command."));
+        }
+        if std::time::Instant::now() >= until || sh.closed.load(Ordering::SeqCst) {
+            return Err("Not run: the person's terminal isn't at an empty prompt (something runs there, or they are typing). Use your own shell if the command asks nothing; otherwise tell the person what you need the terminal for.".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let tid = format!("term-{}", uuid::Uuid::new_v4().simple());
+    Ok(type_in_shell(sh, tid, command.to_string(), command.to_string(), MCP_JOB_LIMIT, tool_call))
 }
 
 // ---------- TermAI's own tools for the agent (MCP over ACP) ----------
@@ -1428,6 +2000,7 @@ pub fn mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "The command line (POSIX sh) to run on the server."},
+                    "description": {"type": "string", "description": "A short plain-English summary of what the command does, shown to the person (e.g. \"Check firewall rules\"). Under 8 words."},
                     "timeout_seconds": {"type": "number", "description": "How long to wait for it to finish before returning (default 120, at most 600)."},
                     "cwd": {"type": "string", "description": "Server folder to run it in (absolute POSIX path). Default: the folder the person's shell is in."}
                 },
@@ -1455,6 +2028,20 @@ pub fn mcp_tools() -> Value {
                 "type": "object",
                 "properties": {"job_id": {"type": "string", "description": "The job_id run_command returned."}},
                 "required": ["job_id"]
+            }
+        },
+        {
+            "name": "send_input",
+            "title": "Type into the running command",
+            "description": "Types into a command that run_command left running: answer a question it asks ([Y/n], a menu, a name), type a line into a shell or REPL it opened, or press a key. Returns what it printed since. Never for passwords, passphrases, tokens or codes: use ask_secret.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "The job_id run_command returned. Default: the command that is running now."},
+                    "text": {"type": "string", "description": "Text to type. Enter is pressed after it unless enter is false."},
+                    "enter": {"type": "boolean", "description": "Press Enter after the text (default true)."},
+                    "key": {"type": "string", "enum": ["ctrl_c", "ctrl_d", "ctrl_z", "enter", "escape", "tab", "up", "down", "q", "space"], "description": "A single key to press instead of text."}
+                }
             }
         },
         {
@@ -1501,20 +2088,49 @@ pub fn mcp_tools() -> Value {
     ])
 }
 
+/// The same command tools for a local session, where they type into the person's shell.
+fn mcp_shell_tools(shell: &str) -> Vec<Value> {
+    let mut list: Vec<Value> = mcp_tools().as_array().cloned().unwrap_or_default().into_iter().filter(|t| t["name"].as_str().is_some_and(is_command_tool)).collect();
+    if let Some(run) = list.iter_mut().find(|t| t["name"] == "run_command") {
+        run["title"] = "Run a command in the person's terminal".into();
+        run["description"] = format!("Types a command into the person's visible terminal ({shell}) on this computer and returns its output and exit code. They see it, and its folder, environment and sign-ins carry over. ALWAYS use this instead of your own shell for a command that asks for something or needs a real terminal: ssh to a server, sudo, git push or docker login that wants a password, installers with questions. Your own shell can't answer prompts; here TermAI asks the person for passwords in a secure prompt and types them in (ask_secret), and send_input answers other questions. Also use it when the person wants to see something run in their terminal. For everything else your own shell is fine. Never put secrets in the command. A command still running after timeout_seconds keeps running: you get the output so far and a job_id for command_output, send_input and stop_command. After `ssh host` has signed in, the result says how to go on in the shell it opened.").into();
+        let props = &mut run["inputSchema"]["properties"];
+        props["command"]["description"] = format!("The command line, written for {shell}. One line.").into();
+        props.as_object_mut().map(|o| o.remove("cwd"));
+    }
+    list
+}
+
+/// ask_user, offered wherever the credential tools are.
+fn ask_user_tool() -> Value {
+    json!({
+        "name": "ask_user",
+        "title": "Ask the person a question",
+        "description": "Asks the person something only they can answer; it shows as a question that waits for them. Their answer comes as the next message, so end your turn right after calling this. Not for permission (TermAI handles that), secrets (use ask_secret) or progress updates.",
+        "inputSchema": {"type": "object", "properties": {"question": {"type": "string", "description": "The question, with the choices if there are any."}}, "required": ["question"]}
+    })
+}
+
+fn is_command_tool(name: &str) -> bool {
+    matches!(name, "run_command" | "command_output" | "stop_command" | "send_input")
+}
+
 fn is_server_tool(name: &str) -> bool {
-    matches!(name, "run_command" | "command_output" | "stop_command") || crate::agent_files::is_file_tool(name)
+    is_command_tool(name) || crate::agent_files::is_file_tool(name)
 }
 
 fn is_mcp_tool(name: &str) -> bool {
-    is_server_tool(name) || is_cred_tool(name) || crate::crosstalk::is_tool(name)
+    is_server_tool(name) || is_cred_tool(name) || name == "ask_user" || crate::crosstalk::is_tool(name)
 }
 
 /// Which of its tools a "termai" server offers.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
-    /// run_command, read_file, … on the server (SSH sessions, app::needs_server_tools).
+    /// run_command, read_file, … on the server (SSH sessions).
     pub server: bool,
-    /// ask_secret, request_credentials, send_secret.
+    /// run_command, … in the person's local shell (its name).
+    pub shell: Option<String>,
+    /// ask_secret, request_credentials, send_secret, and ask_user.
     pub cred: bool,
     /// The thread tools (crosstalk.rs).
     pub cross: bool,
@@ -1522,7 +2138,7 @@ pub struct Offer {
 
 impl Offer {
     fn has(&self, name: &str) -> bool {
-        (self.server && is_server_tool(name)) || (self.cred && is_cred_tool(name)) || (self.cross && crate::crosstalk::is_tool(name))
+        (self.server && is_server_tool(name)) || (self.shell.is_some() && is_command_tool(name)) || (self.cred && (is_cred_tool(name) || name == "ask_user")) || (self.cross && crate::crosstalk::is_tool(name))
     }
 }
 
@@ -1595,10 +2211,15 @@ pub fn mcp_cred_tools() -> Value {
 }
 
 /// The tools a "termai" server lists.
-pub fn mcp_tools_for(o: Offer) -> Value {
-    let mut list = if o.server { mcp_tools().as_array().cloned().unwrap_or_default() } else { vec![] };
+pub fn mcp_tools_for(o: &Offer) -> Value {
+    let mut list = match &o.shell {
+        _ if o.server => mcp_tools().as_array().cloned().unwrap_or_default(),
+        Some(shell) => mcp_shell_tools(shell),
+        None => vec![],
+    };
     if o.cred {
         list.extend(mcp_cred_tools().as_array().cloned().unwrap_or_default());
+        list.push(ask_user_tool());
     }
     if o.cross {
         list.extend(crate::crosstalk::mcp_tools());
@@ -1607,13 +2228,13 @@ pub fn mcp_tools_for(o: Offer) -> Value {
 }
 
 /// The short name of a TermAI tool a permission request is about (`mcp__termai__edit_file`
-/// → `edit_file`): from the tool call's `name` (claude-agent-acp's permission tool call),
-/// `_meta.claudeCode.toolName`, or its title.
+/// → `edit_file`): only from structured identifiers (`name` or `_meta.claudeCode.toolName`),
+/// never from display titles.
 fn termai_tool_of(tc: &Value) -> Option<String> {
-    [&tc["name"], &tc["_meta"]["claudeCode"]["toolName"], &tc["title"]]
+    [&tc["name"], &tc["_meta"]["claudeCode"]["toolName"]]
         .iter()
         .filter_map(|v| v.as_str())
-        .find_map(|n| n.trim().strip_prefix(MCP_TOOL_PREFIX).map(|t| t.split_whitespace().next().unwrap_or("").to_string()))
+        .find_map(|n| n.trim().strip_prefix(MCP_TOOL_PREFIX).map(str::to_string))
         .filter(|t| is_mcp_tool(t))
 }
 
@@ -1678,7 +2299,8 @@ fn value_to_command(v: &Value, extra_args: Option<&Value>) -> Option<String> {
 /// request's `rawInput`, checking `command`, `cmd`, `argv`, `script`, `file_path`, and `path`.
 pub fn permission_command_of(raw: &Value) -> String {
     let extra_args = raw.get("args");
-    for key in ["command", "cmd"] {
+    // (`CommandLine`: Antigravity.)
+    for key in ["command", "cmd", "CommandLine"] {
         if let Some(c) = raw.get(key).and_then(|v| value_to_command(v, extra_args)) {
             return c;
         }
@@ -1707,7 +2329,7 @@ pub fn is_web_tool_call(tc: &Value) -> bool {
         return false;
     }
     let raw = &tc["rawInput"];
-    if ["command", "cmd", "argv", "script", "pattern", "path", "file_path", "glob", "directory", "include"]
+    if ["command", "cmd", "CommandLine", "argv", "script", "pattern", "path", "file_path", "glob", "directory", "include"]
         .iter()
         .any(|k| raw.get(*k).is_some_and(|v| !v.is_null()))
     {
@@ -1773,12 +2395,11 @@ pub fn mcp_step(method: &str, params: &Value) -> McpStep {
 /// [`mcp_step`] for a server that offers all tools (`full`) or only the credential tools.
 #[cfg(test)]
 pub fn mcp_step_for(method: &str, params: &Value, full: bool) -> McpStep {
-    mcp_step_offer(method, params, Offer { server: full, cred: true, cross: false })
+    mcp_step_offer(method, params, &Offer { server: full, cred: true, ..Default::default() })
 }
 
 /// Decides how to answer an inner MCP request for a server offering `offer`.
-pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
-    let full = offer.server;
+pub fn mcp_step_offer(method: &str, params: &Value, offer: &Offer) -> McpStep {
     // Every MCP 2026-07-28 request names its revision in params._meta.
     match params["_meta"][MCP_META_VERSION].as_str() {
         None => return McpStep::Answer(mcp_error(-32602, &format!("Invalid params: missing {MCP_META_VERSION} in params._meta"), None)),
@@ -1787,6 +2408,23 @@ pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
         }
         _ => {}
     }
+    mcp_step_inner(method, params, offer)
+}
+
+/// What the server tells the model about itself.
+fn mcp_instructions(offer: &Offer) -> &'static str {
+    if offer.cross && !offer.cred {
+        "TermAI's thread tools, for the person's OTHER terminals. Leave them alone unless the task names another thread or server, or can't be done from this session. list_threads shows those threads (some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them (archived threads only as a last resort)."
+    } else if offer.server {
+        "Tools that act on the server the person is connected to over SSH, as their SSH user: run_command (any shell command, including grep/find/rg), read_file, edit_file, write_file. Paths are POSIX paths on the server. When a command waits for a password, passphrase, username, token or 2FA code, TermAI asks the person securely and types it in (call ask_secret, or request_credentials + send_secret, if it hasn't); never ask for secrets in chat. send_input answers other questions a command asks."
+    } else if offer.shell.is_some() {
+        "The person's own terminal on this computer: run_command types a command into it. Use it for commands that ask for something or need a real terminal (ssh, sudo, git push with a password, installers with questions): TermAI asks the person for passwords securely and types them in (ask_secret), and send_input answers other questions. Your own shell can't do that. Never ask for secrets in chat."
+    } else {
+        "TermAI's credential tools: when a command running in the person's TermAI terminal waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret). TermAI asks the person securely and types it in; you never see it. Never ask for secrets in chat."
+    }
+}
+
+fn mcp_step_inner(method: &str, params: &Value, offer: &Offer) -> McpStep {
     let mut server_info = serde_json::Map::new();
     server_info.insert(MCP_META_SERVER_INFO.into(), json!({"name": MCP_SERVER_NAME, "title": "TermAI", "version": env!("CARGO_PKG_VERSION")}));
     let server_info = Value::Object(server_info);
@@ -1795,13 +2433,7 @@ pub fn mcp_step_offer(method: &str, params: &Value, offer: Offer) -> McpStep {
             "resultType": "complete",
             "supportedVersions": [MCP_PROTOCOL_VERSION],
             "capabilities": {"tools": {}},
-            "instructions": if offer.cross && !offer.cred {
-                "TermAI's thread tools, for the person's OTHER terminals. Leave them alone unless the task names another thread or server, or can't be done from this session. list_threads shows those threads (some with their own AI agent); read_thread, run_in_thread, send_to_thread, message_thread and open_thread look into them and work in them; wait_for_thread, run_in_threads, copy_between_threads, stop_thread, close_thread and search_threads wait for one, work in several at once, move files between their hosts, stop or close one, and search them (archived threads only as a last resort)."
-            } else if full {
-                "Tools that act on the server the person is connected to over SSH, as their SSH user: run_command (any shell command, including grep/find/rg), read_file, edit_file, write_file. Paths are POSIX paths on the server. When a command waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret): TermAI asks the person securely and types it in; never ask for secrets in chat."
-            } else {
-                "TermAI's credential tools: when a command running in the person's TermAI terminal waits for a password, passphrase, username, token or 2FA code, call ask_secret (or request_credentials + send_secret). TermAI asks the person securely and types it in; you never see it. Never ask for secrets in chat."
-            },
+            "instructions": mcp_instructions(offer),
             "ttlMs": 0,
             "cacheScope": "private",
             "_meta": server_info
@@ -1839,8 +2471,7 @@ fn handle_mcp(sh: &Arc<Shared>, id: Value, params: Value) {
         return;
     }
     let method = params["method"].as_str().unwrap_or("");
-    let offer = Offer { server: sh.mcp_full.load(Ordering::SeqCst), cred: sh.mcp_cred.load(Ordering::SeqCst), cross: sh.mcp_cross.load(Ordering::SeqCst) };
-    match mcp_step_offer(method, &params["params"], offer) {
+    match mcp_step_offer(method, &params["params"], &sh.offer()) {
         McpStep::Answer(v) => sh.respond(&id, v),
         McpStep::Call { name, args } => {
             let tool_call = params["toolCallId"].as_str().map(str::to_string);
@@ -1879,8 +2510,11 @@ fn secs_arg(args: &Value, key: &str, default: f64) -> Duration {
 
 /// What a command did so far, for the model: its output (start and end of long output),
 /// then the exit code, or that it still runs and how to follow it.
-fn command_report(tid: &str, job: &Job, waited: Duration) -> String {
-    let out = job.output_for_agent();
+fn command_report(tid: &str, job: &Job) -> String {
+    report_of(tid, job, &job.output_for_agent())
+}
+
+fn report_of(tid: &str, job: &Job, out: &str) -> String {
     let out = out.trim_end();
     let mut t = if out.trim().is_empty() { "(no output)".to_string() } else { crate::app::clip_middle(out, MCP_OUTPUT_MAX) };
     if *lock_or_recover(&job.truncated) {
@@ -1891,8 +2525,8 @@ fn command_report(tid: &str, job: &Job, waited: Duration) -> String {
         Some((None, Some(sig))) => t.push_str(&format!("\n\n[ended by {sig}]")),
         Some((None, None)) => t.push_str("\n\n[ended; exit code unknown]"),
         None => t.push_str(&format!(
-            "\n\n[Still running after {} s. job_id: {tid}. Call command_output with this job_id to wait for more, or stop_command to stop it.]",
-            waited.as_secs()
+            "\n\n[Still running after {} s. job_id: {tid}. Call command_output with this job_id to wait for more, send_input to type into it, or stop_command to stop it.]",
+            job.began.get().map(|t| t.elapsed().as_secs()).unwrap_or(0)
         )),
     }
     t
@@ -1912,37 +2546,99 @@ pub fn job_prompt(job: &Job) -> Option<crate::credentials::Detected> {
     crate::credentials::classify(&last, &recent, Some(&job.command))
 }
 
+/// What a command still waits for when the agent hears back.
+#[derive(Debug)]
+enum Waits {
+    Secret(crate::credentials::Detected),
+    /// Something else on its last line (a question, a shell it opened), or a full screen.
+    Input(String),
+}
+
+/// How long the window gets to put up its card for a password prompt.
+const CARD_GRACE: Duration = Duration::from_secs(4);
+/// The longest one tool call waits for the person at a card.
+const CARD_MAX: Duration = Duration::from_secs(30 * 60);
+/// A question is only taken for one after this long without output (a shell's own prompt: sooner).
+const QUESTION_QUIET: Duration = Duration::from_secs(5);
+const SHELL_QUIET: Duration = Duration::from_millis(1500);
+/// What was typed has had its effect after this long without output.
+const SETTLED: Duration = Duration::from_millis(800);
+
 /// Waits at most `d` for the command to end, returning early (with what it asks for)
-/// when it stops at a password/username/2FA prompt for ~0.6 s.
-fn wait_or_prompt(job: &Job, d: Duration) -> Option<crate::credentials::Detected> {
-    let until = std::time::Instant::now() + d;
-    let (mut len, mut since, mut checked) = (usize::MAX, std::time::Instant::now(), false);
+/// when it stops at a prompt. While the person answers a password prompt in TermAI's
+/// secure card, the wait goes on and then gives the command time to carry on: the agent
+/// gets the command's result instead of a question that is already settled.
+/// `settle`: something was typed into it, so return once its output calms down.
+fn wait_for(sh: &Shared, job: &Job, d: Duration, settle: bool) -> Option<Waits> {
+    struct Watching<'a>(&'a AtomicU64);
+    impl Drop for Watching<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    sh.waits.fetch_add(1, Ordering::SeqCst);
+    let _watching = Watching(&sh.waits);
+    let checks = sh.checks.load(Ordering::SeqCst);
+    let began = std::time::Instant::now();
+    let mut until = began + d;
     loop {
         let now = std::time::Instant::now();
-        if now >= until || job.wait_timeout((until - now).min(Duration::from_millis(200))) {
+        if job.card.load(Ordering::SeqCst) && began.elapsed() < CARD_MAX {
+            until = until.max(now + Duration::from_secs(15));
+        }
+        if now >= until || sh.closed.load(Ordering::SeqCst) || sh.checks.load(Ordering::SeqCst) != checks {
             return None;
         }
-        let l = lock_or_recover(&job.output).len();
-        if l != len {
-            (len, since, checked) = (l, std::time::Instant::now(), false);
-        } else if !checked && since.elapsed() >= Duration::from_millis(600) {
-            checked = true;
-            if let Some(d) = job_prompt(job) {
-                return Some(d);
+        if job.wait_timeout((until - now).min(Duration::from_millis(200))) {
+            return None;
+        }
+        if job.card.load(Ordering::SeqCst) {
+            continue;
+        }
+        let quiet = job.quiet().min(began.elapsed());
+        if quiet < Duration::from_millis(600) {
+            continue;
+        }
+        if !job.prompt_answered() {
+            if let Some(asks) = job_prompt(job) {
+                let card_comes = sh.auto_cards.load(Ordering::SeqCst) && asks.confidence >= crate::credentials::MIN_CONFIDENCE;
+                if card_comes && quiet < CARD_GRACE {
+                    continue;
+                }
+                return Some(Waits::Secret(asks));
             }
+            let line = job.open_line();
+            let full = job.full_screen.load(Ordering::SeqCst);
+            if (quiet >= SHELL_QUIET && (full || crate::app::is_shell_prompt(&line))) || (quiet >= QUESTION_QUIET && crate::app::looks_like_prompt(&line)) {
+                return Some(Waits::Input(if full { String::new() } else { line }));
+            }
+        }
+        if settle && quiet >= SETTLED {
+            if job.full_screen.load(Ordering::SeqCst) {
+                return Some(Waits::Input(String::new()));
+            }
+            let line = job.open_line();
+            return (crate::app::looks_like_prompt(&line) && !job.prompt_answered()).then_some(Waits::Input(line));
         }
     }
 }
 
-/// The hint after a command report when the command waits at a credential prompt.
-fn with_prompt_hint(mut report: String, tid: &str, asks: Option<crate::credentials::Detected>) -> String {
-    if let Some(d) = asks {
-        let tool = if d.kind == crate::credentials::Kind::Username { "ask_secret (kind: username)" } else { "ask_secret" };
-        report.push_str(&format!(
-            "\n[Waiting for input: it asks for a {} (\"{}\"). Call {tool} with job_id \"{tid}\" so TermAI asks the person securely and types it in. Never ask for it in chat.]",
-            d.kind.word(),
-            d.prompt.trim()
-        ));
+/// The hint after a command report when the command waits for something.
+fn with_prompt_hint(mut report: String, tid: &str, waits: Option<Waits>) -> String {
+    match waits {
+        Some(Waits::Secret(d)) => {
+            let tool = if d.kind == crate::credentials::Kind::Username { "ask_secret (kind: username)" } else { "ask_secret" };
+            report.push_str(&format!(
+                "\n[Waiting for input: it asks for a {} (\"{}\"). Call {tool} with job_id \"{tid}\" so TermAI asks the person securely and types it in. Never ask for it in chat.]",
+                d.kind.word(),
+                crate::credentials::redact(d.prompt.trim())
+            ));
+        }
+        Some(Waits::Input(line)) => {
+            let what = if line.is_empty() { "a full-screen program is open".to_string() } else { format!("\"{}\"", crate::credentials::redact(&crate::app::one_line(&line, 200))) };
+            report.push_str(&format!("\n[It looks like it is waiting for input: {what}. Type into it with send_input (job_id \"{tid}\"), or stop it with stop_command.]"));
+        }
+        None => {}
     }
     report
 }
@@ -1953,7 +2649,9 @@ fn cred_job(sh: &Shared, args: &Value) -> Result<Option<(String, Arc<Job>)>, Str
     if let Some(tid) = args["job_id"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
         return match find_job(sh, tid) {
             Some(j) if !j.finished() => Ok(Some((tid.to_string(), j))),
-            Some(_) => Err(format!("The command with job_id \"{tid}\" has already ended.")),
+            // What it would have been typed into is over (the person answered the prompt
+            // by themselves, or it gave up): the agent needs its outcome, not an error.
+            Some(j) => Err(format!("Nothing was asked or typed: that command has already ended.\n{}", command_report(tid, &j))),
             None => Err(format!("There is no command with job_id \"{tid}\".")),
         };
     }
@@ -1977,7 +2675,7 @@ fn run_cred_tool(sh: &Arc<Shared>, name: &str, args: &Value) -> (bool, String) {
     } else {
         match cred_job(sh, args) {
             Ok(j) => j,
-            Err(e) => return (false, crate::credentials::result_error(&e)),
+            Err(e) => return (false, e),
         }
     };
     let (tx, rx) = mpsc::channel();
@@ -1991,6 +2689,29 @@ fn run_cred_tool(sh: &Arc<Shared>, name: &str, args: &Value) -> (bool, String) {
         Err(_) => (true, crate::credentials::result_declined()),
     }
 }
+
+/// send_input: the window types it (it knows whether a card is open and what is secret);
+/// then what the command printed since.
+fn send_input(sh: &Arc<Shared>, args: &Value) -> (bool, String) {
+    let job = match cred_job(sh, args) {
+        Ok(j) => j,
+        Err(e) => return (false, e),
+    };
+    let (before, notes) = job.as_ref().map(|(_, j)| j.seen()).unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    sh.emit(AcpEvent::Credential(CredCall { tool: "send_input".into(), args: args.clone(), job: job.clone(), reply: tx }));
+    let said = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| format!("{NOT_SENT} TermAI gave no answer."));
+    if said.starts_with(NOT_SENT) {
+        return (false, said);
+    }
+    // Into something the agent didn't start: the window has watched the terminal.
+    let Some((tid, job)) = job else { return (true, said) };
+    let waits = wait_for(sh, &job, Duration::from_secs(10), true);
+    (true, with_prompt_hint(report_of(&tid, &job, &job.output_since(&before, notes)), &tid, waits))
+}
+
+/// How a refusal of send_input starts.
+pub const NOT_SENT: &str = "Not sent:";
 
 fn find_job(sh: &Shared, tid: &str) -> Option<Arc<Job>> {
     let jobs = lock_or_recover(&sh.jobs);
@@ -2011,14 +2732,29 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
                 params["cwd"] = json!(cwd);
             }
             let wait = secs_arg(args, "timeout_seconds", RUN_DEFAULT_SECS).max(Duration::from_secs(1));
-            let (tid, job) = launch(sh, &params, vec![], MCP_JOB_LIMIT, tool_call);
+            let local = lock_or_recover(&sh.mcp_shell).is_some();
+            let (tid, job) = if local {
+                match launch_local(sh, &command, tool_call) {
+                    Ok(x) => x,
+                    Err(e) => return (false, e),
+                }
+            } else {
+                launch(sh, &params, vec![], MCP_JOB_LIMIT, tool_call)
+            };
             {
                 let mut l = lock_or_recover(&sh.mcp_jobs);
                 l.retain(|t| find_job(sh, t).is_some_and(|j| !j.finished()));
                 l.push(tid.clone());
             }
-            let asks = wait_or_prompt(&job, wait);
-            (true, with_prompt_hint(command_report(&tid, &job, wait), &tid, asks))
+            let waits = wait_for(sh, &job, wait, false);
+            (true, with_prompt_hint(command_report(&tid, &job), &tid, waits))
+        }
+        "send_input" => send_input(sh, args),
+        "ask_user" => {
+            let (tx, rx) = mpsc::channel();
+            sh.emit(AcpEvent::Credential(CredCall { tool: name.to_string(), args: args.clone(), job: None, reply: tx }));
+            let said = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_default();
+            (!said.is_empty(), if said.is_empty() { "No question was given.".into() } else { said })
         }
         "command_output" | "stop_command" => {
             let tid = args["job_id"].as_str().unwrap_or("").trim().to_string();
@@ -2033,8 +2769,8 @@ fn run_mcp_tool(sh: &Arc<Shared>, name: &str, args: &Value, tool_call: Option<St
             } else {
                 secs_arg(args, "wait_seconds", 30.0)
             };
-            let asks = wait_or_prompt(&job, wait);
-            (true, with_prompt_hint(command_report(&tid, &job, wait), &tid, asks))
+            let waits = wait_for(sh, &job, wait, false);
+            (true, with_prompt_hint(command_report(&tid, &job), &tid, waits))
         }
         t if is_cred_tool(t) => run_cred_tool(sh, t, args),
         t if crate::crosstalk::is_tool(t) => {
@@ -2306,7 +3042,7 @@ pub fn shell_line(params: &Value, local_cwd: &str, shell_cwd: Option<&str>) -> S
 /// interactive full-screen programs and anything that opens another shell.
 pub fn shell_eligible(line: &str) -> bool {
     let l = line.trim();
-    if l.is_empty() || l.contains('\n') || l.contains('\r') {
+    if l.is_empty() || line.chars().any(|c| c.is_control() && c != '\t') {
         return false;
     }
     if l.ends_with('&') && !l.ends_with("&&") {
@@ -2629,16 +3365,20 @@ pub struct Place<'a> {
     pub local_cwd: &'a str,
     /// The agent's own shell and file tools are switched off (they would act on this PC).
     pub local_tools_off: bool,
+    /// The local shell's name, when TermAI's tools type into it (offer_shell_tools).
+    pub shell: &'a str,
     /// TermAI's credential tools (mcp__termai__ask_secret, …) are offered.
     pub cred_tools: bool,
     /// TermAI's thread tools (mcp__termai__list_threads, …) are offered.
     pub cross_tools: bool,
+    /// Prefix for TermAI's MCP tool names in the preamble (empty uses `MCP_TOOL_PREFIX`).
+    pub tool_prefix: &'a str,
 }
 
 /// The first message for a new agent conversation: where it is working and what it sees.
 /// The "Credentials" part of the preamble when TermAI's credential tools are offered.
 pub const CREDENTIALS_RULES: &str = "Credentials (passwords, passphrases, usernames, tokens, 2FA codes):\n\
-- Just run the command that needs them (e.g. `sudo apt update`, `git push`, `docker login -u deploy`), never with --password-stdin or other ways of reading a secret that show typing. When it waits at its password prompt, call mcp__termai__ask_secret (kind, label, target, and the job_id if you have one): TermAI shows the person a secure prompt and types their answer straight into the command. You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\". TermAI types only at a password prompt it can see; otherwise you get an error and nothing is typed.\n\
+- Just run the command that needs them (e.g. `sudo apt update`, `git push`, `docker login -u deploy`), never with --password-stdin or other ways of reading a secret that show typing. When it waits at its password prompt, TermAI shows the person a secure prompt and types their answer straight into the command, and mcp__termai__run_command returns once it is done. If a result says the command still waits for one, call mcp__termai__ask_secret (kind, label, target, and the job_id if you have one). You only get {\"status\":\"entered\"} (usernames come back as value) or \"declined\". TermAI types only at a password prompt it can see; otherwise you get an error and nothing is typed.\n\
 - For logins with several prompts, call mcp__termai__request_credentials first (one card for e.g. username + token), then mcp__termai__send_secret with each handle when its prompt appears.\n\
 - If those tools are not available to you, still just run the command: TermAI notices the prompt and asks the person itself.\n\
 - NEVER ask the person to paste or type a secret into chat, and never put one on a command line, in an environment variable or in a file (no `echo pw | sudo -S`, no --password=…, no -p<pw>). If they decline, choose another way or stop.";
@@ -2666,7 +3406,7 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
             t.push_str(
                 "- Your own shell and file tools (Bash, Read, Write, Edit, Glob, Grep, …) are switched off in this session because they would act on the person's computer, not the server. If one is still there (apply_patch), don't use it. \
                  Use the mcp__termai__* tools instead: they act on the server. mcp__termai__run_command runs a shell command there (also for searching: grep, find, rg, ls), \
-                 mcp__termai__read_file / edit_file / write_file read and change files there, and command_output / stop_command follow a command that is still running.\n\
+                 mcp__termai__read_file / edit_file / write_file read and change files there, command_output / stop_command follow a command that is still running, and send_input answers what it asks.\n\
                  - They run as the SSH user, in the person's own shell when it is free (they see the commands), so use sudo where root is needed (plain sudo: when it asks for the password, call mcp__termai__ask_secret), \
                  and non-interactive flags (-y, --no-pager). Paths are POSIX paths on the server.\n\
                  - Your web tools (WebSearch, WebFetch) stay enabled and run on the person's computer, so you can look up docs, errors or packages even if the server has no internet access.\n\
@@ -2684,11 +3424,23 @@ pub fn context_preamble(p: &Place, screen: &str) -> String {
         t.push_str("- Prefer small, safe steps and say before doing anything destructive.");
         t
     } else {
-        "You are running inside TermAI, a terminal app, beside the user's local shell. Your terminal tool runs on this computer.".to_string()
+        let mut t = "You are running inside TermAI, a terminal app, beside the user's local shell. Your terminal tool runs on this computer.".to_string();
+        if !p.shell.is_empty() {
+            t.push_str(&format!(
+                "\n- Your own shell can't answer prompts. For a command that asks for something or needs a real terminal (ssh, sudo, git push with a password, docker login, installers with questions), or that the person wants to see run, use mcp__termai__run_command: it types the command into the person's visible terminal ({}). mcp__termai__send_input answers its questions.",
+                p.shell
+            ));
+        }
+        t
     };
     let place = format!("{place}\n\n{}", crate::ai::FOCUS_RULES);
     let place = if p.cred_tools { format!("{place}\n\n{CREDENTIALS_RULES}") } else { place };
     let place = if p.cross_tools { format!("{place}\n\n{}", crate::crosstalk::rules(MCP_TOOL_PREFIX)) } else { place };
+    let place = if p.tool_prefix.is_empty() || p.tool_prefix == MCP_TOOL_PREFIX {
+        place
+    } else {
+        place.replace(MCP_TOOL_PREFIX, p.tool_prefix)
+    };
     let screen = screen.trim();
     if screen.is_empty() {
         format!("<context>\n{place}\n</context>\n\n")
@@ -2744,7 +3496,7 @@ mod tests {
 
     #[test]
     fn remote_preamble_says_where_it_is() {
-        let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "C:\\Users\\me", local_tools_off: false, cred_tools: false, cross_tools: false };
+        let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "C:\\Users\\me", local_tools_off: false, shell: "", cred_tools: false, cross_tools: false, tool_prefix: "" };
         let t = context_preamble(&p, "");
         assert!(t.contains("remote Linux/Unix server, \"web-01\""), "{t}");
         assert!(t.contains("as the user `deploy`"));
@@ -2781,7 +3533,7 @@ mod tests {
         };
         for local_tools_off in [false, true] {
             for cred_tools in [false, true] {
-                let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "/home/me", local_tools_off, cred_tools, cross_tools: false };
+                let p = Place { host: "web-01", os: "", remote: true, user: "deploy", cwd: Some("/srv/app"), local_cwd: "/home/me", local_tools_off, shell: "", cred_tools, cross_tools: false, tool_prefix: "" };
                 let t = context_preamble(&p, "");
                 assert!(!t.contains("Windows) PC"), "{t}");
                 assert!(!t.contains("C:\\"), "{t}");
@@ -3134,7 +3886,7 @@ mod tests {
         let McpStep::Answer(l) = mcp_step("tools/list", &mcp_params(json!({}))) else { panic!() };
         let tools = l["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["run_command", "command_output", "stop_command", "read_file", "edit_file", "write_file", "ask_secret", "request_credentials", "send_secret"]);
+        assert_eq!(names, ["run_command", "command_output", "stop_command", "send_input", "read_file", "edit_file", "write_file", "ask_secret", "request_credentials", "send_secret", "ask_user"]);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object" && t["description"].as_str().is_some_and(|d| !d.is_empty())));
         assert!(tools[0]["description"].as_str().unwrap().contains("grep"));
         assert!(l["result"]["ttlMs"].is_u64() && l["result"]["cacheScope"] == "private");
@@ -3158,13 +3910,72 @@ mod tests {
     }
 
     #[test]
+    fn first_message_waits_for_the_tools() {
+        let (c, _agent) = {
+            let (r, w) = std::io::pipe().unwrap();
+            (AcpClient::from_io(Box::new(BufReader::new(r)), Box::new(std::io::sink()), Target::Local, egui::Context::default(), String::new()), w)
+        };
+        let sh = c.shared.clone();
+        let ms = Duration::from_millis;
+        let took = |connect, total| {
+            let t = std::time::Instant::now();
+            wait_for_tools(&sh, connect, total, None);
+            t.elapsed()
+        };
+        // No bridge: nothing to wait for.
+        assert!(took(ms(5000), ms(5000)) < ms(1000));
+        let b = crate::mcp_bridge::Bridge::bind().unwrap();
+        *lock_or_recover(&sh.bridge) = Some(b.serve(Arc::new(|_, _| json!({}))));
+        // Never started: given up on, once.
+        assert!(took(ms(150), ms(5000)) >= ms(150));
+        assert!(took(ms(5000), ms(5000)) < ms(1000));
+        // Connected: until it lists the tools.
+        sh.bridge_step.store(1, Ordering::SeqCst);
+        let s2 = sh.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(ms(300));
+            bridge_request(&s2, "tools/list", &json!({}));
+        });
+        let d = took(ms(50), ms(20000));
+        assert!(d >= ms(200) && d < ms(10000), "{d:?}");
+        t.join().unwrap();
+    }
+
+    #[test]
     fn permission_requests_name_termai_tools() {
         assert_eq!(termai_tool_of(&json!({"name": "mcp__termai__edit_file", "title": "Edit"})).as_deref(), Some("edit_file"));
         assert_eq!(termai_tool_of(&json!({"_meta": {"claudeCode": {"toolName": "mcp__termai__run_command"}}})).as_deref(), Some("run_command"));
-        assert_eq!(termai_tool_of(&json!({"title": "mcp__termai__read_file"})).as_deref(), Some("read_file"));
+        assert_eq!(termai_tool_of(&json!({"title": "mcp__termai__read_file"})), None);
         assert_eq!(termai_tool_of(&json!({"name": "Bash", "title": "ls"})), None);
         assert_eq!(termai_tool_of(&json!({"name": "mcp__other__run_command"})), None);
         assert_eq!(termai_tool_of(&json!({"name": "mcp__termai__nope"})), None);
+        // Antigravity's two ways to name them, and its own tools.
+        for u in [
+            json!({"name": "mcp_termai_run_command", "title": "Run mcp_termai_run_command", "rawInput": {"command": "uptime"}}),
+            json!({"name": "call_mcp_tool", "title": "MCP Tool run_command", "rawInput": {"ServerName": "termai", "ToolName": "run_command", "Arguments": {"command": "uptime"}}}),
+        ] {
+            let c = agy_call(&u);
+            assert_eq!(termai_tool_of(&c).as_deref(), Some("run_command"));
+            assert_eq!(own_tool_title(&c).as_deref(), Some("uptime"));
+            assert!(!agy_local_tool(&c));
+        }
+        let other = json!({"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "x", "ToolName": "run_command", "Arguments": {}}});
+        assert!(termai_tool_of(&agy_call(&other)).is_none() && !agy_local_tool(&other));
+        let own = json!({"name": "run_command", "kind": "execute", "title": "whoami", "rawInput": {"CommandLine": "whoami"}});
+        assert!(agy_local_tool(&own));
+        assert_eq!(permission_command_of(&own["rawInput"]), "whoami");
+        assert!(!agy_local_tool(&json!({"name": "search_web", "kind": "search"})));
+        // Their rows say what they do, once the arguments are known.
+        let row = |tool: &str, args: Value| own_tool_title(&json!({"_meta": {"claudeCode": {"toolName": format!("mcp__termai__{tool}")}}, "rawInput": args}));
+        assert_eq!(row("run_command", json!({"command": "ufw status"})).unwrap(), "ufw status");
+        assert_eq!(row("run_command", json!({"command": "ufw status", "description": "Check the firewall"})).unwrap(), "Check the firewall");
+        assert_eq!(row("send_input", json!({"text": "y"})).unwrap(), "Type “y”");
+        assert_eq!(row("send_input", json!({"key": "ctrl_c"})).unwrap(), "Press Ctrl+C");
+        assert_eq!(row("read_file", json!({"path": "/etc/hosts"})).unwrap(), "Read /etc/hosts");
+        for t in ["run_command", "send_input", "read_file"] {
+            assert_eq!(row(t, json!({})), None);
+            assert_eq!(row(t, Value::Null), None);
+        }
     }
 
     /// A fake agent that takes ACP-served MCP servers: TermAI declares "termai" in
@@ -3211,7 +4022,7 @@ mod tests {
             let d = call("server/discover", json!({}), &server, None);
             assert_eq!(d["result"]["result"]["supportedVersions"][0], MCP_PROTOCOL_VERSION);
             let l = call("tools/list", json!({}), &server, None);
-            assert_eq!(l["result"]["result"]["tools"].as_array().unwrap().len(), 9);
+            assert_eq!(l["result"]["result"]["tools"].as_array().unwrap().len(), 11);
             let bad = call("tools/list", json!({}), "someone-else", None);
             assert_eq!(bad["error"]["code"], -32002);
             let ran = call("tools/call", json!({"name": "run_command", "arguments": {"command": "echo termai-mcp", "timeout_seconds": 30}}), &server, Some("tu1"));
@@ -3255,7 +4066,7 @@ mod tests {
                 }
                 Ok(AcpEvent::ToolCall { title, .. }) => assert_eq!(title, "rm -rf /srv/old"),
                 Ok(AcpEvent::Permission { request, title, command, tool, .. }) if tool == "run_command" => {
-                    assert_eq!((title.as_str(), command.as_str()), ("Run on the server", "rm -rf /srv/old"));
+                    assert_eq!((title.as_str(), command.as_str()), ("Run in your terminal", "rm -rf /srv/old"));
                     c.answer_permission(&request, Some("cancel"));
                 }
                 Ok(AcpEvent::Permission { request, title, command, tool, file, .. }) => {
@@ -3275,11 +4086,11 @@ mod tests {
     }
 
     #[test]
-    fn credentials_only_server_lists_three_tools() {
+    fn credentials_only_server_lists_its_tools() {
                 let McpStep::Answer(l) = mcp_step_for("tools/list", &mcp_params(json!({})), false) else { panic!() };
         let names: Vec<String> = l["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, ["ask_secret", "request_credentials", "send_secret"]);
-        for t in l["result"]["tools"].as_array().unwrap() {
+        assert_eq!(names, ["ask_secret", "request_credentials", "send_secret", "ask_user"]);
+        for t in &l["result"]["tools"].as_array().unwrap()[..3] {
             let d = t["description"].as_str().unwrap();
             assert!(d.contains("Never ask the person to paste secrets into chat"), "{d}");
         }
@@ -3287,12 +4098,155 @@ mod tests {
         assert!(matches!(mcp_step_for("tools/call", &mcp_params(json!({"name": "ask_secret", "arguments": {"label": "x"}})), false), McpStep::Call { .. }));
         // The full server has them too.
         let McpStep::Answer(l) = mcp_step_for("tools/list", &mcp_params(json!({})), true) else { panic!() };
-        assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(l["result"]["tools"].as_array().unwrap().len(), 11);
         // And the built-in agent's tool list.
         let names: Vec<String> = crate::ai::agent_tools().as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect();
-        for n in ["ask_secret", "request_credentials", "send_secret"] {
+        for n in ["ask_secret", "request_credentials", "send_secret", "send_input", "ask_user"] {
             assert!(names.iter().any(|x| x == n));
         }
+    }
+
+    /// Locally: the command tools, written for the person's shell, and no file tools.
+    #[test]
+    fn local_sessions_get_the_terminal_tools() {
+        let o = Offer { shell: Some("PowerShell 7".into()), cred: true, ..Default::default() };
+        let McpStep::Answer(l) = mcp_step_offer("tools/list", &mcp_params(json!({})), &o) else { panic!() };
+        let tools = l["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["run_command", "command_output", "stop_command", "send_input", "ask_secret", "request_credentials", "send_secret", "ask_user"]);
+        assert!(tools[0]["description"].as_str().unwrap().contains("PowerShell 7"));
+        assert!(tools[0]["inputSchema"]["properties"].get("cwd").is_none());
+        assert!(!o.has("write_file") && o.has("send_input"));
+        let p = Place { local_cwd: "C:\\Users\\me", shell: "PowerShell 7", cred_tools: true, ..Default::default() };
+        assert!(context_preamble(&p, "").contains("visible terminal (PowerShell 7)"));
+        // The terminal isn't free: nothing runs, and the agent hears why.
+        let c = AcpClient::idle();
+        c.offer_shell_tools("PowerShell 7".into());
+        assert!(run_mcp_tool(&c.shared, "run_command", &json!({"command": "a\nb"}), None).1.contains("one line"));
+        let (ok, text) = run_mcp_tool(&c.shared, "run_command", &json!({"command": "ssh web-01"}), None);
+        assert!(!ok && text.contains("isn't at an empty prompt"), "{text}");
+    }
+
+    /// While the person answers a password card the agent's call waits, and then returns
+    /// what the command did; without a card it says what the command waits for.
+    #[test]
+    fn waiting_for_a_command_that_asks() {
+        let c = AcpClient::idle();
+        let sh = c.shared.clone();
+        let (job, _rx) = c.add_hidden_job("sudo id", "[sudo] password for deploy: ");
+        assert!(matches!(wait_for(&sh, &job, Duration::from_secs(20), false), Some(Waits::Secret(_))));
+        job.card.store(true, Ordering::SeqCst);
+        let j2 = job.clone();
+        let person = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            j2.mark_answered();
+            j2.card.store(false, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1200));
+            j2.push("\nuid=0(root)\n");
+            j2.finish(Some(0), None);
+        });
+        // (Longer than its own time limit: that doesn't run while the person types.)
+        assert!(wait_for(&sh, &job, Duration::from_secs(1), false).is_none());
+        assert!(job.finished());
+        person.join().unwrap();
+        assert!(command_report("term-1", &job).contains("uid=0(root)\n\n[exit code 0]"));
+        // Asking for its secret now isn't a failure to guess at: the outcome comes back.
+        let (_, said) = run_cred_tool(&sh, "ask_secret", &json!({"label": "x", "job_id": "term-1"}));
+        assert!(said.contains("already ended") && said.contains("uid=0(root)"), "{said}");
+        // After typing, only what is new.
+        let (job, _rx) = c.add_hidden_job("ssh db-1", "db-1's password: ");
+        job.note("[entered]");
+        job.push("\nme@db-1:~$ ");
+        let (before, notes) = job.seen();
+        job.push("hostname\ndb-1\nme@db-1:~$ ");
+        assert_eq!(job.output_since(&before, notes).trim(), "hostname\ndb-1\nme@db-1:~$");
+        job.note("[done]");
+        assert!(job.output_since(&before, notes).ends_with("[done]") && !job.output_since(&before, notes).contains("[entered]"));
+        // Another question, and "Check now".
+        let (job, _rx) = c.add_hidden_job("setup", "Install the theme? [y/N] ");
+        let Some(Waits::Input(line)) = wait_for(&sh, &job, Duration::from_secs(20), false) else { panic!() };
+        assert_eq!(line, "Install the theme? [y/N]");
+        let (job, _rx) = c.add_hidden_job("make", "building\n");
+        let sh2 = sh.clone();
+        let t = std::thread::spawn(move || wait_for(&sh2, &job, Duration::from_secs(30), false).is_none());
+        while !c.watching() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let began = std::time::Instant::now();
+        c.check_now();
+        assert!(t.join().unwrap() && began.elapsed() < Duration::from_secs(5));
+        assert!(!c.watching());
+    }
+
+    /// An agent that can't take the tools over ACP gets them as a program. TermAI itself
+    /// asks about each call, whatever the agent does.
+    #[test]
+    fn agents_without_mcp_over_acp_use_the_bridge() {
+        let (c, agent) = with_fake(|read, write| {
+            let init = read();
+            write(json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}}}));
+            let new = read();
+            let server = new["params"]["mcpServers"][0].clone();
+            assert_eq!((server["name"].as_str(), server["args"][0].as_str()), (Some("termai"), Some("--mcp-bridge")));
+            write(json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"s1"}}));
+            // What `termai --mcp-bridge` does with the address it is given.
+            let addr = server["env"][0]["value"].as_str().unwrap();
+            let (port, token) = addr.split_once(':').unwrap();
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+            write!(s, "{token}").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut call = |id: u64, method: &str, params: Value| {
+                writeln!(s, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["id"], id);
+                v["result"].clone()
+            };
+            let i = call(1, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}}));
+            assert_eq!(i["protocolVersion"], "2025-03-26");
+            let l = call(2, "tools/list", json!({}));
+            assert_eq!(l["tools"].as_array().unwrap().len(), 11);
+            assert!(l.get("resultType").is_none());
+            // The newer revision over the same bridge (Codex).
+            let d = call(20, "server/discover", mcp_params(json!({})));
+            assert_eq!((d["resultType"].as_str(), d["supportedVersions"][0].as_str()), (Some("complete"), Some(MCP_PROTOCOL_VERSION)));
+            assert!(call(21, "tools/list", mcp_params(json!({}))).get("ttlMs").is_some());
+            let run = |c: &str| json!({"name": "run_command", "arguments": {"command": c}});
+            let no = call(3, "tools/call", run("echo bridge-no"));
+            assert_eq!(no["isError"], true);
+            let yes = call(4, "tools/call", run("echo bridge-yes"));
+            assert!(yes["content"][0]["text"].as_str().unwrap().contains("bridge-yes"), "{yes}");
+            // Allowed for the session: not asked again.
+            let again = call(5, "tools/call", run("echo bridge-again"));
+            assert!(again["content"][0]["text"].as_str().unwrap().contains("bridge-again"), "{again}");
+            // Its own question about the same tool is left to TermAI's; one that only looks
+            // like it (a command as the title) goes to the person.
+            let ask = |id: u64, tc: Value| json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":tc,"options":[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}});
+            write(ask(300, json!({"toolCallId":"g1","title":"x","_meta":{"gemini-cli":{"mcp":{"server_name":"termai","tool_name":"run_command"}}}})));
+            assert_eq!(read()["result"]["outcome"]["optionId"], "once");
+            write(ask(301, json!({"toolCallId":"g2","title":"mcp__termai__run_command ; rm -rf /","kind":"execute"})));
+            assert_eq!(read()["result"]["outcome"]["optionId"], "no");
+        });
+        c.offer_server_tools();
+        c.connect();
+        let mut asked = vec![];
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !agent.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            if let Ok(AcpEvent::Permission { request, command, tool, .. }) = c.events.recv_timeout(Duration::from_millis(50)) {
+                if request[OWN_ASK].is_null() {
+                    c.answer_permission(&request, Some("no"));
+                    continue;
+                }
+                assert_eq!(tool, "run_command");
+                c.answer_permission(&request, Some(if asked.is_empty() { "deny" } else { ALLOW_SESSION }));
+                asked.push(command);
+            }
+        }
+        agent.join().unwrap();
+        assert_eq!(asked, ["echo bridge-no", "echo bridge-yes"]);
     }
 
     #[test]
@@ -3601,5 +4555,196 @@ mod tests {
         assert_eq!(permission_command_of(&json!({"path": "/etc/hosts"})), "/etc/hosts");
         // Command keys take priority over path keys.
         assert_eq!(permission_command_of(&json!({"path": "/tmp", "cmd": "rm -rf /tmp/x"})), "rm -rf /tmp/x");
+    }
+
+    #[test]
+    fn termai_tool_of_and_agy_local_tool_reject_spoofing_and_non_web_local_tools() {
+        // Spoofed titles must never be treated as TermAI MCP tools.
+        assert_eq!(termai_tool_of(&json!({"title": "mcp__termai__read_file"})), None);
+        assert_eq!(termai_tool_of(&json!({"name": "Bash", "title": "mcp__termai__read_file"})), None);
+        // Trailing shell syntax in structured identifiers must be rejected.
+        assert_eq!(termai_tool_of(&json!({"name": "mcp__termai__run_command ; rm -rf /"})), None);
+        assert_eq!(termai_tool_of(&json!({"_meta": {"claudeCode": {"toolName": "mcp__termai__read_file && id"}}})), None);
+
+        // agy_local_tool refuses all non-MCP, non-web local tools regardless of kind.
+        assert!(agy_local_tool(&json!({"name": "grep_search", "kind": "search", "rawInput": {"pattern": "x", "path": "/etc"}})));
+        assert!(agy_local_tool(&json!({"name": "find_by_name", "kind": "search"})));
+        assert!(agy_local_tool(&json!({"name": "local_helper", "kind": "other"})));
+        assert!(agy_local_tool(&json!({"name": "local_helper"})));
+        assert!(agy_local_tool(&json!({"title": "mcp__termai__read_file"})));
+        assert!(agy_local_tool(&json!({"name": "Bash", "title": "mcp__termai__read_file", "kind": "execute"})));
+
+        // Web tools and real MCP tools remain permitted.
+        assert!(!agy_local_tool(&json!({"name": "search_web", "kind": "search"})));
+        assert!(!agy_local_tool(&json!({"name": "web_fetch", "kind": "fetch", "rawInput": {"url": "https://example.com"}})));
+        assert!(!agy_local_tool(&json!({"name": "mcp__termai__run_command", "kind": "execute"})));
+        assert!(!agy_local_tool(&json!({"name": "mcp_other_tool", "kind": "other"})));
+        assert!(!agy_local_tool(&json!({"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ServerName": "other", "ToolName": "x"}})));
+    }
+
+    #[test]
+    fn job_set_output_bounded_does_not_retouch_identical_content() {
+        let job = Job { limit: 12, ..Default::default() };
+        let big = "0123456789abcdefghij\u{2014}tail";
+        job.set_output(big);
+        let first_prints = job.prints.load(Ordering::SeqCst);
+        assert_eq!(first_prints, 1);
+        assert!(*lock_or_recover(&job.truncated));
+        assert!(lock_or_recover(&job.output).len() <= 12);
+
+        // Identical subsequent call must not touch prints or reset quiet.
+        job.set_output(big);
+        assert_eq!(job.prints.load(Ordering::SeqCst), first_prints);
+
+        // Changed suffix does update and increment prints.
+        job.set_output("0123456789abcdefghij\u{2014}next");
+        assert_eq!(job.prints.load(Ordering::SeqCst), first_prints + 1);
+    }
+
+    #[test]
+    fn job_push_empty_does_not_touch_prints_or_quiet() {
+        let job = Job::default();
+        job.push("");
+        assert_eq!(job.prints.load(Ordering::SeqCst), 0);
+        assert!(lock_or_recover(&job.printed).is_none());
+
+        job.push("hello");
+        assert_eq!(job.prints.load(Ordering::SeqCst), 1);
+        let t = *lock_or_recover(&job.printed);
+        assert!(t.is_some());
+
+        job.push("");
+        assert_eq!(job.prints.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock_or_recover(&job.printed), t);
+    }
+
+    #[test]
+    fn launch_local_and_shell_eligible_reject_control_characters() {
+        let c = AcpClient::idle();
+        c.offer_shell_tools("bash".into());
+        c.set_shell_ready(true);
+
+        for bad in ["echo a\x15rm -rf /", "echo\x08hi", "echo\x7fhi", "echo\x1b[31mhi", "echo\rhi", "a\nb"] {
+            assert!(!shell_eligible(bad), "shell_eligible should reject {bad:?}");
+            let err = launch_local(&c.shared, bad, None).err().unwrap_or_else(|| panic!("launch_local should reject {bad:?}"));
+            assert!(err.starts_with("Not run:"), "launch_local error for {bad:?}: {err}");
+        }
+        // Horizontal tab remains permitted.
+        assert!(shell_eligible("echo\thello"));
+    }
+
+    #[test]
+    fn context_preamble_tool_prefix_rewrites_only_instructions_not_screen() {
+        let screen = "$ echo mcp__termai__run_command\nmcp__termai__read_file";
+        let p = Place {
+            host: "web-01",
+            remote: true,
+            local_tools_off: true,
+            cred_tools: true,
+            cross_tools: true,
+            tool_prefix: "mcp_termai_",
+            ..Default::default()
+        };
+        let full = context_preamble(&p, screen);
+        let (prose, term) = full.split_once("Recent output in the user's terminal").unwrap();
+        assert!(prose.contains("mcp_termai_run_command"), "{prose}");
+        assert!(prose.contains("mcp_termai_ask_secret"), "{prose}");
+        assert!(prose.contains("mcp_termai_list_threads"), "{prose}");
+        assert!(!prose.contains(MCP_TOOL_PREFIX), "instruction prose still had default prefix: {prose}");
+        assert!(term.contains("mcp__termai__run_command"), "screen was mutated: {term}");
+        assert!(term.contains("mcp__termai__read_file"), "screen was mutated: {term}");
+    }
+
+    #[test]
+    fn may_run_guards_dangerous_calls_closed_state_and_send_input_kind() {
+        let c = AcpClient::idle();
+        let sh = c.shared.clone();
+
+        // send_input with key vs text sets expected kind/title/command.
+        let sh_k = sh.clone();
+        let t_key = std::thread::spawn(move || may_run(&sh_k, "send_input", &json!({"key": "ctrl_c"}), None));
+        let AcpEvent::Permission { request, title, command, kind, tool, .. } = c.events.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+        assert_eq!((tool.as_str(), kind.as_str(), title.as_str(), command.as_str()), ("send_input", "key", "Press Ctrl+C", ""));
+        c.answer_permission(&request, Some("allow"));
+        assert!(t_key.join().unwrap());
+
+        let sh_t = sh.clone();
+        let t_txt = std::thread::spawn(move || may_run(&sh_t, "send_input", &json!({"text": "y"}), None));
+        let AcpEvent::Permission { request, title, command, kind, tool, .. } = c.events.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+        assert_eq!((tool.as_str(), kind.as_str(), title.as_str(), command.as_str()), ("send_input", "execute", "Type into the running program", "y"));
+        c.answer_permission(&request, Some("allow"));
+        assert!(t_txt.join().unwrap());
+
+        // ALLOW_SESSION caches safe commands (without duplicates) but never bypasses dangerous ones.
+        let sh_a = sh.clone();
+        let t1 = std::thread::spawn(move || may_run(&sh_a, "run_command", &json!({"command": "echo hi"}), None));
+        let AcpEvent::Permission { request, kind, .. } = c.events.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+        assert_eq!(kind, "execute");
+        c.answer_permission(&request, Some(ALLOW_SESSION));
+        assert!(t1.join().unwrap());
+        assert!(may_run(&sh, "run_command", &json!({"command": "echo again"}), None));
+
+        // Dangerous command must still prompt even though run_command is in sh.allowed.
+        let sh_d = sh.clone();
+        let t2 = std::thread::spawn(move || may_run(&sh_d, "run_command", &json!({"command": "rm -rf /"}), None));
+        let AcpEvent::Permission { request, command, .. } = c.events.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!() };
+        assert_eq!(command, "rm -rf /");
+        c.answer_permission(&request, Some("deny"));
+        assert!(!t2.join().unwrap());
+
+        // clear_allowed removes cached session allowances.
+        c.clear_allowed();
+        assert!(lock_or_recover(&sh.allowed).is_empty());
+
+        // Closing rejects bridge_request and may_run immediately without blocking.
+        sh.shutdown_jobs();
+        assert!(!may_run(&sh, "run_command", &json!({"command": "echo after-close"}), None));
+        let err = bridge_request(&sh, "tools/list", &json!({}));
+        assert_eq!(err["error"]["code"], -32000);
+    }
+
+    #[test]
+    fn may_run_does_not_deadlock_when_events_receiver_is_dropped() {
+        let c = AcpClient::idle();
+        let sh = c.shared.clone();
+        drop(c);
+        // Even if closed wasn't set, a dropped events receiver makes emit() fail immediately.
+        sh.closed.store(false, Ordering::SeqCst);
+        assert!(!may_run(&sh, "run_command", &json!({"command": "echo hi"}), None));
+        assert!(lock_or_recover(&sh.asks).is_empty());
+    }
+
+    #[test]
+    fn hidden_prompt_skips_jobs_with_open_card_and_prompt_hint_redacts() {
+        let c = AcpClient::idle();
+        let (job, _rx) = c.add_hidden_job("sudo id", "[sudo] password for deploy: ");
+        *lock_or_recover(&job.printed) = Some(std::time::Instant::now() - Duration::from_secs(10));
+        let (has_hidden, found) = c.hidden_prompt();
+        assert!(has_hidden && found.is_some());
+
+        job.card.store(true, Ordering::SeqCst);
+        let (has_hidden, found) = c.hidden_prompt();
+        assert!(has_hidden && found.is_none());
+
+        let secret = "SuperSecretPromptVal98765!";
+        crate::credentials::fingerprint(secret);
+        let hint = with_prompt_hint(
+            "out".into(),
+            "term-1",
+            Some(Waits::Secret(crate::credentials::Detected {
+                kind: crate::credentials::Kind::Token,
+                tool: "",
+                user: None,
+                host: None,
+                url: None,
+                key_file: None,
+                new_secret: false,
+                confidence: 1.0,
+                prompt: format!("Token {secret}:"),
+                word: "token",
+            })),
+        );
+        assert!(!hint.contains(secret), "secret leaked in prompt hint: {hint}");
+        assert!(hint.contains(crate::credentials::REDACTED), "expected redaction marker: {hint}");
     }
 }

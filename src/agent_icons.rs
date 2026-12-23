@@ -42,7 +42,7 @@ pub fn for_agent(id: &str, name: &str, command: &str) -> Option<Brand> {
     match id {
         "claude-code" => return Some(Brand::Claude),
         "codex" => return Some(Brand::OpenAi),
-        "gemini" => return Some(Brand::Gemini),
+        "gemini" | "antigravity" => return Some(Brand::Gemini),
         _ => {}
     }
     for_text(name).or_else(|| for_text(command))
@@ -55,7 +55,7 @@ pub fn for_text(text: &str) -> Option<Brand> {
         Some(Brand::Claude)
     } else if t.contains("codex") || t.contains("openai") || t.contains("chatgpt") {
         Some(Brand::OpenAi)
-    } else if t.contains("gemini") {
+    } else if t.contains("gemini") || t.contains("antigravity") {
         Some(Brand::Gemini)
     } else {
         None
@@ -106,6 +106,7 @@ mod tests {
         assert_eq!(for_agent("claude-code", "", ""), Some(Brand::Claude));
         assert_eq!(for_agent("x", "My agent", "npx -y @agentclientprotocol/codex-acp"), Some(Brand::OpenAi));
         assert_eq!(for_agent("x", "Gemini (work)", "/opt/g --acp"), Some(Brand::Gemini));
+        assert_eq!(for_agent("antigravity", "", ""), Some(Brand::Gemini));
         assert_eq!(for_agent("x", "Goose", "goose acp"), None);
         assert_eq!(for_text("@agentclientprotocol/claude-agent-acp"), Some(Brand::Claude));
     }

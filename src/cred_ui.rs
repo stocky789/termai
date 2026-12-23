@@ -217,7 +217,8 @@ pub fn card(ui: &mut egui::Ui, sid: u64, c: &mut Card, live: bool, acts: &mut Ve
             st::kbd(ui, "Enter");
             ui.label(RichText::new(if c.collect { "to continue" } else { "to submit" }).size(st::TS_MICRO).color(st::TEXT_TERTIARY));
         }
-        if !c.collect {
+        let hidden_job = matches!(&c.deliver, crate::credentials::Deliver::Job(j) if !j.in_shell.load(std::sync::atomic::Ordering::SeqCst));
+        if !c.collect && !hidden_job {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if text_link(ui, "Type in terminal instead") && live {
                     acts.push(Act::Cred(CredAct::Terminal));

@@ -608,7 +608,7 @@ fn nested_blocks(ctx: &egui::Context, s: &mut Session, env: &TermEnv, acts: &mut
         return;
     }
     // Never typed into a command the AI is running (it would read them as input).
-    if s.agent.as_ref().is_some_and(|a| a.running.is_some() || a.capturing.is_some()) {
+    if s.agent.as_ref().is_some_and(|a| a.running.is_some() || a.capturing.is_some()) || s.acp_shell.is_some() {
         return;
     }
     let last = s.term.recent_text(3);

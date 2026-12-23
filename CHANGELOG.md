@@ -21,6 +21,23 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+### Major Feature
+
+- **Coding agents can do what the built-in agent does**: Claude Code, Codex, Antigravity and other coding agents that accept TermAI's tools now show the secure password window when a command needs a password, such as `ssh` or `sudo`. It works on servers, in local terminals and for commands running in the background. What you type is never shown to the agent.
+
+### Minor Feature
+
+- **Antigravity is the Google agent**: it replaces Gemini CLI in the list of coding agents and uses your Google login. If you had Gemini CLI selected, TermAI switches to Antigravity. In an SSH session it works on the server only, never on your own computer.
+- **Coding agents work in your local terminal**: they can run commands in the terminal you are looking at, so you see everything and can step in.
+- **Coding agents can answer programs that ask questions**: they can reply to menus and yes/no prompts, and keep working inside an `ssh` login they opened.
+- **Coding agents can ask you a question**: they can show the same question card as the built-in agent.
+- **Check now for coding agents**: the **Check now** button also appears while a coding agent waits for a long command.
+
+### Bug Fixes
+
+- **Codex in Full auto can use your SSH session**: Codex no longer refuses to run commands on the server when Permissions is set to Full auto.
+- **Permissions apply from the first message**: a coding agent now uses your Permissions setting before it starts on your first message, not shortly after.
+
 ## [1.5.3] - 2026-12-22
 
 ### Bug Fixes

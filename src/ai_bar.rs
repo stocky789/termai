@@ -194,12 +194,13 @@ pub fn bar_status(ui: &mut egui::Ui, s: &Session, max_w: f32, acts: &mut Vec<Act
     if !s.chat_queue.is_empty() {
         t = format!("{t}  ·  {} queued", s.chat_queue.len());
     }
-    let w = (max_w - 70.0).max(40.0);
+    let watching = s.agent.as_ref().is_some_and(|a| a.capturing.is_some()) || s.acp.as_ref().is_some_and(|c| c.watching());
+    let w = (max_w - if watching { 145.0 } else { 70.0 }).max(40.0);
     ui.label(RichText::new(style::elide(ui, &t, style::ui_font(style::TS_MICRO), w)).size(style::TS_MICRO).color(if waiting { style::WARNING } else { style::TEXT_SECONDARY }));
     if busy(s) && quiet_link(ui, "Stop", "Stop the AI").clicked() {
         acts.push(Act::StopAgent);
     }
-    if s.agent.as_ref().is_some_and(|a| a.capturing.is_some()) && quiet_link(ui, "Check now", "Send the output so far to the agent now").clicked() {
+    if watching && quiet_link(ui, "Check now", "Send the output so far to the agent now").clicked() {
         acts.push(Act::CheckNow);
     }
     true

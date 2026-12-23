@@ -1059,9 +1059,9 @@ impl Store {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    /// Whether `text` holds one of the stored values.
+    /// Whether `text` holds one of the stored secret values (non-secret usernames are allowed).
     pub fn holds_value_in(&self, text: &str) -> bool {
-        self.entries.iter().any(|e| e.value.expose().len() >= FP_MIN && text.contains(e.value.expose()))
+        self.entries.iter().any(|e| e.kind.is_secret() && e.value.expose().len() >= FP_MIN && text.contains(e.value.expose()))
     }
 }
 
@@ -1303,6 +1303,7 @@ impl Card {
         c.fields = self.fields.iter().map(|f| Field::new(&f.id, f.kind, &f.label)).collect();
         c.step = self.step;
         c.collect = self.collect;
+        c.deliver = self.deliver.clone();
         c.awaiting = self.awaiting;
         c.show = self.show;
         c.remember = self.remember;
@@ -2129,6 +2130,16 @@ mod tests {
         s.put("x", Kind::Password, Secret::from_string("abcdef".into()), 0.0);
         s.clear();
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn store_holds_value_in_ignores_non_secret_usernames() {
+        let mut s = Store::default();
+        s.put("user", Kind::Username, Secret::from_string("deploy-bot".into()), 10.0);
+        s.put("token", Kind::Token, Secret::from_string("tok-Secr3t-99".into()), 10.0);
+        assert!(!s.holds_value_in("deploy-bot"));
+        assert!(!s.holds_value_in("docker login -u deploy-bot ghcr.io"));
+        assert!(s.holds_value_in("echo tok-Secr3t-99"));
     }
 
     #[test]

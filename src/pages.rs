@@ -2280,7 +2280,7 @@ impl App {
                 for (i, a) in ai.acp_agents.iter_mut().enumerate() {
                     style::divider(ui);
                     let sel = ai.agent_engine == a.id;
-                    let custom = !["claude-code", "codex", "gemini"].contains(&a.id.as_str());
+                    let custom = crate::agent_detect::known(&a.id).is_none();
                     let note = a.note.clone();
                     let name = if a.name.is_empty() { "Custom agent".to_string() } else { a.name.clone() };
                     let mut del = false;
@@ -3294,6 +3294,8 @@ fn agent_status_line(ui: &mut egui::Ui, status: &crate::agent_detect::Status) {
         lbl.on_hover_text(&text);
         if node_link {
             ui.hyperlink_to(RichText::new("Get Node.js").size(style::TS_SMALL), "https://nodejs.org/en/download");
+        } else if matches!(status, Status::Custom { found: false, program } if std::path::Path::new(program).file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy"))) {
+            ui.hyperlink_to(RichText::new("Get Antigravity").size(style::TS_SMALL), "https://antigravity.google");
         }
     });
     ui.add_space(style::SP_12);

@@ -234,7 +234,7 @@ pub struct AiSettings {
     pub context_lines: usize,
     pub max_agent_steps: usize,
     pub send_host_details: bool,
-    /// Coding agents that speak the Agent Client Protocol (Claude Code, Codex, Gemini CLI…).
+    /// Coding agents that speak the Agent Client Protocol (Claude Code, Codex, Antigravity…).
     pub acp_agents: Vec<AcpAgent>,
     /// Which engine Agent mode uses: "builtin" (the model above) or an ACP agent's id.
     pub agent_engine: String,
@@ -443,7 +443,7 @@ pub fn default_acp_agents() -> Vec<AcpAgent> {
     vec![
         a("claude-code", "Claude Code", "Anthropic's coding agent. Uses your Claude login."),
         a("codex", "Codex (ChatGPT)", "OpenAI's coding agent. Uses your ChatGPT login or OpenAI key."),
-        a("gemini", "Gemini CLI", "Google's agent. Uses your Google login or GEMINI_API_KEY."),
+        a("antigravity", "Antigravity", "Google's agent. Uses your Google login."),
     ]
 }
 
@@ -706,6 +706,20 @@ impl Vault {
         // names) become automatic, so TermAI picks how to start them. Their notes
         // follow the current wording.
         let defaults = default_acp_agents();
+        // Google's agent was Gemini CLI, now it is Antigravity. One with a command of the
+        // person's own stays as it is, as a custom agent.
+        if let Some(i) = st.ai.acp_agents.iter().position(|a| a.id == "gemini" && crate::agent_detect::is_stock_command(&a.id, &a.command)) {
+            st.ai.acp_agents.remove(i);
+            if !st.ai.acp_agents.iter().any(|a| a.id == "antigravity") {
+                st.ai.acp_agents.splice(i..i, defaults.iter().filter(|d| d.id == "antigravity").cloned());
+            }
+            if st.ai.agent_engine == "gemini" {
+                st.ai.agent_engine = "antigravity".into();
+            }
+            // Its models and modes have other names.
+            st.ai.acp_choices.retain(|k, _| !k.starts_with("gemini/"));
+            st.ai.acp_models.remove("gemini");
+        }
         for a in &mut st.ai.acp_agents {
             if crate::agent_detect::is_stock_command(&a.id, &a.command) {
                 a.command.clear();
@@ -1378,6 +1392,39 @@ mod migrate_tests {
         assert_eq!(v.settings.theme, "TermAI Dark");
         assert_eq!(v.settings.ai.acp_agents[0].command, "", "stock command becomes automatic");
         assert_eq!(v.settings.ai.enabled_models, ["claude-opus-5-5"]);
+    }
+
+    /// The Google agent of older vaults (Gemini CLI) becomes Antigravity.
+    #[test]
+    fn gemini_cli_becomes_antigravity() {
+        let google = |id: &str, command: &str| AcpAgent { id: id.into(), name: "Gemini CLI".into(), command: command.into(), note: String::new() };
+        let ids = |v: &Vault| v.settings.ai.acp_agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        for command in ["", "npx -y @google/gemini-cli --experimental-acp"] {
+            let mut v = Vault::default();
+            let ai = &mut v.settings.ai;
+            ai.acp_agents = vec![google("codex", ""), google("gemini", command), google("mine", "x")];
+            ai.agent_engine = "gemini".into();
+            ai.acp_choices.insert("gemini/model".into(), "old".into());
+            ai.acp_choices.insert("codex/model".into(), "kept".into());
+            ai.acp_models.insert("gemini".into(), vec![("gemini-2.5".into(), "Gemini 2.5".into(), String::new())]);
+            ai.acp_models.insert("codex".into(), vec![("gpt-5".into(), "GPT-5".into(), String::new())]);
+            v.migrate();
+            assert_eq!(ids(&v), ["codex", "antigravity", "mine"]);
+            let ai = &v.settings.ai;
+            assert_eq!((ai.agent_engine.as_str(), ai.acp_agents[1].name.as_str(), ai.acp_agents[1].command.as_str()), ("antigravity", "Antigravity", ""));
+            assert_eq!(ai.acp_choices.keys().collect::<Vec<_>>(), ["codex/model"]);
+            assert_eq!(ai.acp_models.keys().collect::<Vec<_>>(), ["codex"]);
+            assert_eq!(ai.acp_models["codex"][0].0, "gpt-5");
+        }
+        // Both listed: one is left. A command of the person's own stays.
+        let mut v = Vault::default();
+        v.settings.ai.acp_agents.push(google("gemini", ""));
+        v.migrate();
+        assert_eq!(ids(&v), ["claude-code", "codex", "antigravity"]);
+        v.settings.ai.acp_agents = vec![google("gemini", "C:/g/gemini.cmd --acp")];
+        v.settings.ai.agent_engine = "gemini".into();
+        v.migrate();
+        assert_eq!((ids(&v), v.settings.ai.agent_engine.as_str()), (vec!["gemini".to_string()], "gemini"));
     }
 
     const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\n";
