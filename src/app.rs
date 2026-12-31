@@ -2963,7 +2963,7 @@ impl App {
                         if matches!(s.status, Status::Connecting(_)) && s.is_local {
                             s.status = Status::Connected;
                         }
-                        s.term.feed(&b, now);
+                        s.feed_output(&b, now);
                         if !s.term.replies.is_empty() {
                             let _ = s.handle.cmd.send(SessionCmd::Data(std::mem::take(&mut s.term.replies)));
                         }
@@ -4560,6 +4560,15 @@ pub(crate) fn dead_handle() -> SessionHandle {
 }
 
 impl Session {
+    fn feed_output(&mut self, bytes: &[u8], now: f64) {
+        // Without OSC 133, only a command started here owns the shell, not a
+        // standalone wait or input capture.
+        self.term.ai_running = self.agent.as_ref().is_some_and(|a| a.running.is_some())
+            || self.acp_shell.is_some()
+            || self.remote.as_ref().is_some_and(|r| r.is_command());
+        self.term.feed(bytes, now);
+    }
+
     /// The first prompt already contains a full recap. Later prompts only need
     /// the Chat turns since the previous delivery.
     pub(crate) fn take_acp_gap(&mut self, first: bool, end: usize) -> (String, Option<usize>) {
@@ -6127,6 +6136,26 @@ mod acp_shell_tests {
         let job = Arc::new(crate::acp::Job::default());
         let (tx, rx) = tokio::sync::oneshot::channel();
         (crate::acp::ShellRun { terminal: "t1".into(), job: job.clone(), line: line.into(), hidden_line: line.into(), kill: rx }, job, tx)
+    }
+
+    #[test]
+    fn remote_clear_preserves_history_but_standalone_capture_does_not() {
+        let mut s = session();
+        s.feed_output(b"history\r\n$ ", 0.0);
+        let anchor = s.term.anchor_now();
+        s.remote = Some(crate::crosstalk::RemoteRun::demo(Default::default(), "clear", 1.0, None));
+        s.feed_output(b"clear\r\n\x1b[H\x1b[2J\x1b[3Jafter", 1.1);
+        assert!(s.term.anchor_alive(anchor));
+        assert_eq!(s.term.abs_text(0, 0), "history\n");
+        assert_eq!(s.term.parser.screen().contents(), "after");
+
+        s.remote = None;
+        let mut agent = AgentRun::new(String::new());
+        agent.capturing = Some(Capture { mark: s.term.mark(), began: 2.0, until: 5.0, item: 0 });
+        s.agent = Some(agent);
+        s.feed_output(b"\x1b[H\x1b[2J\x1b[3J", 2.1);
+        assert_eq!(s.term.parser.screen().scrollback_len(), 0);
+        assert!(!s.term.anchor_alive(anchor));
     }
 
     #[test]

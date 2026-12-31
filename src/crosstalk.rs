@@ -323,6 +323,11 @@ pub struct RemoteRun {
 }
 
 impl RemoteRun {
+    /// Sending input alone doesn't give the remote agent ownership of the command.
+    pub(crate) fn is_command(&self) -> bool {
+        !self.input
+    }
+
     /// The terminal block it runs in (shells with integration).
     pub fn block(&self) -> Option<u64> {
         self.block
