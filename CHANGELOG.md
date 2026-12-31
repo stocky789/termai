@@ -21,6 +21,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 > `Cargo.lock` follows, and leave `[Unreleased]` empty. Then open a pull request from `dev` to
 > `main`.
 
+## [1.5.4] - 2026-12-31
+
 ### Major Feature
 
 - **Coding agents can do what the built-in agent does**: Claude Code, Codex, Antigravity and other coding agents that accept TermAI's tools now show the secure password window when a command needs a password, such as `ssh` or `sudo`. It works on servers, in local terminals and for commands running in the background. What you type is never shown to the agent.
@@ -32,11 +34,16 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Coding agents can answer programs that ask questions**: they can reply to menus and yes/no prompts, and keep working inside an `ssh` login they opened.
 - **Coding agents can ask you a question**: they can show the same question card as the built-in agent.
 - **Check now for coding agents**: the **Check now** button also appears while a coding agent waits for a long command.
+- **Inspect running commands**: expand a command in the AI panel to see exactly what’s running, even before it prints anything. This also works for commands sent from another thread.
 
 ### Bug Fixes
 
 - **Codex in Full auto can use your SSH session**: Codex no longer refuses to run commands on the server when Permissions is set to Full auto.
 - **Permissions apply from the first message**: a coding agent now uses your Permissions setting before it starts on your first message, not shortly after.
+- **Agent commands preserve terminal history**: when an agent’s command clears the screen, you can still scroll back to earlier output and AI cards. Your own `clear` command still works as usual.
+- **Output after a clear stays with its command**: commands such as `clear; echo hello` no longer lose their output or show stray characters.
+- **Scroll to the start of the conversation**: the input box no longer prevents you from scrolling all the way up to the first lines of an AI card.
+- **Expand earlier commands**: you can open command cards from previous conversations in the terminal and click a pinned command header to fold or unfold its output.
 
 ## [1.5.3] - 2026-12-22
 
