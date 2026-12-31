@@ -2242,6 +2242,8 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 (text, 0, None, mono)
             };
             let summarised = is_cmd && (more > 0 || prefix.is_some() || subject.contains('\n'));
+            let working = matches!(st.state, S::Working | S::StillRunning);
+            let has_output = !st.output.trim().is_empty();
             let row = StepRow {
                 status,
                 verb,
@@ -2251,7 +2253,7 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
                 mono,
                 meta,
                 meta_tone: tone,
-                expandable: !st.output.trim().is_empty() || summarised,
+                expandable: has_output || summarised || (is_cmd && working),
                 link_up: cx.link_up,
                 link_down: cx.link_down,
                 reveal: (st.call.name == "run_command").then_some(i),
@@ -2259,13 +2261,15 @@ fn step_item(ui: &mut egui::Ui, note: &str, st: &crate::app::Step, cx: &ItemCx, 
             };
             if step_line(ui, ("step_open", i), &row, &subject, acts) {
                 row_body(ui, |ui| {
-                    if summarised {
+                    if summarised || (is_cmd && !has_output) {
                         full_command(ui, &subject);
                     }
                     if changes && st.state == S::Done {
                         diff_view(ui, &st.output);
-                    } else {
+                    } else if has_output {
                         capped_output(ui, ("step_out", i), &st.output, style::TEXT_SECONDARY);
+                    } else if working {
+                        ui.label(RichText::new("Waiting for output…").size(style::TS_SMALL).color(style::TEXT_DISABLED));
                     }
                 });
             }
@@ -2303,13 +2307,19 @@ fn remote_item(ui: &mut egui::Ui, r: &crate::crosstalk::Remote, cx: &ItemCx, act
         _ => (crate::app::secs_label(r.secs), Tone::Neutral),
     };
     let summarised = r.what == What::Run && (more > 0 || r.text.contains('\n'));
-    let row = StepRow { status, verb, prefix: None, text, suffix: more_suffix(more), mono, meta, meta_tone: tone, expandable: !r.output.trim().is_empty() || summarised, link_up: cx.link_up, link_down: cx.link_down, reveal: None, tag: None };
+    let working = r.state == RState::Working;
+    let has_output = !r.output.trim().is_empty();
+    let row = StepRow { status, verb, prefix: None, text, suffix: more_suffix(more), mono, meta, meta_tone: tone, expandable: has_output || summarised || (r.what == What::Run && working), link_up: cx.link_up, link_down: cx.link_down, reveal: None, tag: None };
     if step_line(ui, ("remote", cx.i), &row, &r.text, acts) {
         row_body(ui, |ui| {
-            if summarised {
+            if summarised || (r.what == What::Run && !has_output) {
                 full_command(ui, &r.text);
             }
-            capped_output(ui, ("remote_out", cx.i), &r.output, style::TEXT_SECONDARY);
+            if has_output {
+                capped_output(ui, ("remote_out", cx.i), &r.output, style::TEXT_SECONDARY);
+            } else if working {
+                ui.label(RichText::new("Waiting for output…").size(style::TS_SMALL).color(style::TEXT_DISABLED));
+            }
         });
     }
 }

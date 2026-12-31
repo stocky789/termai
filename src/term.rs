@@ -778,8 +778,8 @@ pub struct Terminal {
     /// How many command-finished markers arrived (7717 or OSC 133;D), and the last exit code.
     pub exits: u64,
     pub last_exit: Option<i32>,
+    /// Incomplete transcript bytes. Only a trailing clear prefix is also pending in the parser.
     text_carry: Vec<u8>,
-    clear_carry: Vec<u8>,
     /// Answers to send back to the program (DSR, DA1/DA2, XTVERSION, OSC 10/11).
     pub replies: Vec<u8>,
     /// Pending OSC 52 clipboard write, copied to the system clipboard on next draw.
@@ -833,6 +833,10 @@ pub struct Terminal {
     pub submitted: Option<f64>,
     /// The next command that starts was run by the AI.
     pub next_is_ai: bool,
+    /// True while an AI agent command is actively running in this terminal (even without OSC 133).
+    pub ai_running: bool,
+    /// Visible rows above the bottom dock (`reserve_bottom`), clamped to `1..=rows`.
+    vis_rows: u16,
     /// Rows from here on are hidden while TermAI's hooks are typed in (cleared at the next prompt).
     pub hide_from: Option<(i64, f64)>,
     /// The lowest row of the live screen holding anything (absolute), worked out after
@@ -1009,7 +1013,6 @@ impl Terminal {
             exits: 0,
             last_exit: None,
             text_carry: Vec::new(),
-            clear_carry: Vec::new(),
             replies: Vec::new(),
             pending_clipboard: None,
             osc8_links: Vec::new(),
@@ -1042,6 +1045,8 @@ impl Terminal {
             selected_block: None,
             submitted: None,
             next_is_ai: false,
+            ai_running: false,
+            vis_rows: rows.max(1),
             hide_from: None,
             ink_abs: 0,
             pending_size: None,
@@ -1390,64 +1395,122 @@ impl Terminal {
         self.ink_abs = ink;
     }
 
-    fn handle_clear_seq(&mut self, seq: &[u8], is_scrollback_clear: bool) {
-        let len0 = self.parser.screen().scrollback_len() as i64;
-        let ev0 = self.parser.callbacks().evicted;
-        self.parser.process(seq);
-        if !self.parser.screen().alternate_screen() {
-            if is_scrollback_clear {
-                let len1 = self.parser.screen().scrollback_len() as i64;
-                let dropped = (len0 - len1).max(0);
-                let already = self.parser.callbacks().evicted - ev0;
-                if dropped > already {
-                    self.parser.callbacks_mut().evicted += dropped - already;
-                }
-                self.search_scanned_until = None;
-            } else {
-                let top = self.base_abs();
-                self.blocks.retain(|b| b.prompt_abs < top);
-                self.osc8_links.retain(|l| l.end_abs < top);
-                self.clear_floor = top;
-                self.clears += 1;
-                self.search_scanned_until = None;
+    fn is_ai_running(&self) -> bool {
+        self.ai_running || self.blocks.last().is_some_and(|b| b.ai && !b.finished && b.output.is_some())
+    }
+
+    /// Lowest non-blank row on the visible screen (absolute), if any.
+    fn last_used_screen_row(&self) -> Option<i64> {
+        let screen = self.parser.screen();
+        let base = self.base_abs();
+        let cols = self.cols;
+        for r in (0..self.rows).rev() {
+            let blank = (0..cols).all(|c| {
+                screen.cell(r, c).is_none_or(|x| {
+                    let t = x.contents();
+                    (t.is_empty() || t == " ") && x.bgcolor() == vt100::Color::Default && !x.inverse()
+                })
+            });
+            if !blank {
+                return Some(base + r as i64);
             }
         }
+        None
+    }
+
+    fn handle_clear_seq(&mut self, seq: &[u8]) {
+        if self.parser.screen().alternate_screen() {
+            self.parser.process(seq);
+            return;
+        }
+        if seq == b"\x1b[3J" {
+            // An AI command running `clear` (which emits CSI 3 J on Linux) must not wipe
+            // the user's scrollback history and drop all earlier AI cards from the timeline.
+            if self.is_ai_running() {
+                return;
+            }
+            let len0 = self.parser.screen().scrollback_len() as i64;
+            let ev0 = self.parser.callbacks().evicted;
+            self.parser.process(seq);
+            let len1 = self.parser.screen().scrollback_len() as i64;
+            let dropped = (len0 - len1).max(0);
+            let already = self.parser.callbacks().evicted - ev0;
+            if dropped > already {
+                self.parser.callbacks_mut().evicted += dropped - already;
+            }
+            self.search_scanned_until = None;
+            return;
+        }
+        if self.is_ai_running() {
+            // Push existing on-screen rows into scrollback before clearing so earlier blocks
+            // and AI cards keep their exact absolute row positions instead of vanishing or
+            // being overwritten by subsequent command output.
+            let top = self.base_abs();
+            let (cr, cc) = self.parser.screen().cursor_position();
+            let card_last = self.cards.iter().filter_map(|c| self.anchor_row(c.anchor, self.end_abs())).filter(|&r| r >= top).max();
+            let last_used = self.last_used_screen_row().into_iter().chain(card_last).max();
+            if let Some(last) = last_used {
+                let push = (last - top + 1).clamp(0, self.rows as i64) as usize;
+                if push > 0 && self.rows > 0 {
+                    let bottom_cmd = format!("\x1b[{};1H", self.rows);
+                    self.parser.process(bottom_cmd.as_bytes());
+                    let nl = vec![b'\n'; push];
+                    self.parser.process(&nl);
+                    let restore_cmd = format!("\x1b[{};{}H", cr as usize + 1, cc as usize + 1);
+                    self.parser.process(restore_cmd.as_bytes());
+                }
+            }
+            self.parser.process(seq);
+            self.search_scanned_until = None;
+            return;
+        }
+        self.parser.process(seq);
+        let top = self.base_abs();
+        let cursor = self.cursor_abs();
+        // Keep finished blocks above the cleared screen, plus any command currently running
+        // so output printed after `clear; …` still lands inside its block.
+        self.blocks.retain(|b| b.prompt_abs < top || (!b.finished && b.output.is_some()));
+        for b in &mut self.blocks {
+            if !b.finished && b.output.is_some() && b.prompt_abs >= top {
+                let start = cursor.min(b.prompt_abs);
+                b.prompt_abs = start;
+                if let Some((r, _)) = b.input {
+                    if r > start {
+                        b.input = Some((start, 0));
+                    }
+                }
+                if let Some((r, _)) = b.output {
+                    if r > start {
+                        b.output = Some((start, 0));
+                    }
+                }
+            }
+        }
+        self.osc8_links.retain(|l| l.end_abs < top);
+        self.clear_floor = top;
+        self.clears += 1;
+        self.search_scanned_until = None;
     }
 
     pub fn feed(&mut self, bytes: &[u8], now: f64) {
-        // Clearing the scrollback (CSI 3 J) drops rows without the scroll callback, and
-        // clearing the screen (CSI 2 J) blanks the blocks on it: handle both exactly
-        // where they happen, including when split across read chunk boundaries.
-        let mut rest = bytes;
-        if !self.clear_carry.is_empty() && !rest.is_empty() {
-            let need = 4 - self.clear_carry.len();
-            let take = need.min(rest.len());
-            let mut combined = self.clear_carry.clone();
-            combined.extend_from_slice(&rest[..take]);
-            if combined == b"\x1b[3J" || combined == b"\x1b[2J" {
-                let is_3j = combined == b"\x1b[3J";
-                self.clear_carry.clear();
-                self.handle_clear_seq(&rest[..take], is_3j);
-                rest = &rest[take..];
-            } else if is_clear_prefix(&combined) {
-                self.parser.process(rest);
-                self.clear_carry = combined;
-                rest = &[];
-            } else {
-                self.clear_carry.clear();
-            }
-        }
+        // A clear may be suppressed or preceded by synthetic cursor moves. Never send
+        // part of it to vt100. `incomplete_tail` already saves these prefixes for the
+        // transcript; all other carried bytes have already gone through vt100.
+        let mut data = std::mem::take(&mut self.text_carry);
+        let parser_start = data.len() - trailing_clear_prefix(&data).len();
+        data.extend_from_slice(bytes);
+        let mut rest = &data[parser_start..];
         while let Some(p) = find_clear(rest) {
             let (head, tail) = rest.split_at(p);
             self.parser.process(head);
-            let seq = &tail[..4];
-            self.handle_clear_seq(seq, seq == b"\x1b[3J");
+            // OSC 133 may have started or finished a command in this same read.
+            // Capture its text and ownership before clearing the screen.
+            self.apply_marks(now);
+            self.handle_clear_seq(&tail[..4]);
             rest = &tail[4..];
         }
-        if !rest.is_empty() {
-            self.parser.process(rest);
-            self.clear_carry = trailing_clear_prefix(rest).to_vec();
-        }
+        let pending = trailing_clear_prefix(rest).len();
+        self.parser.process(&rest[..rest.len() - pending]);
         // Drain in-stream terminal replies, OSC 52 clipboard writes, and OSC 8 hyperlinks.
         {
             let cb = self.parser.callbacks_mut();
@@ -1462,8 +1525,6 @@ impl Terminal {
             }
         }
         self.apply_marks(now);
-        let mut data = std::mem::take(&mut self.text_carry);
-        data.extend_from_slice(bytes);
         let keep = incomplete_tail(&data);
         self.text_carry = data.split_off(data.len() - keep);
         self.transcript.push_str(&strip_ansi(&data));
@@ -1942,13 +2003,13 @@ impl Terminal {
             return;
         }
         let ev = self.parser.callbacks().evicted;
-        let rows = self.rows as i64;
+        let page = self.page_rows() as i64;
         let cursor = self.end_abs();
         let folds = self.folds(cursor);
         let placed = self.placed(&folds, cursor);
         // The block's first row (and the one above it) a third of the way down the view.
         let start = (self.blocks[i].prompt_abs - 1).max(ev);
-        let bottom = step_pos(&folds, &placed, (start, Some(0)), -((rows * 2 / 3).max(1) as i32));
+        let bottom = step_pos(&folds, &placed, (start, Some(0)), -((page * 2 / 3).max(1) as i32));
         self.set_pos(bottom, &folds, &placed);
     }
 
@@ -1990,17 +2051,23 @@ impl Terminal {
         self.at.unwrap_or_else(|| (self.live_row(placed, cursor_abs), None))
     }
 
+    /// Whole rows visible above the bottom dock (`reserve_bottom`).
+    fn page_rows(&self) -> usize {
+        (self.vis_rows as usize).clamp(1, (self.rows as usize).max(1))
+    }
+
     /// Scrolls so the view ends at `pos` (clamped to the history; at its very top
     /// the view shows the first lines).
     fn set_pos(&mut self, pos: Pos, folds: &[Fold], placed: &[Placed]) {
         let ev = self.parser.callbacks().evicted;
         let len = self.parser.screen().scrollback_len() as i64;
         let rows = self.rows as i64;
+        let page = self.page_rows();
         let ceil = ev + len + rows - 1;
         let cursor = self.end_abs();
         let live = (self.live_row(placed, cursor), None);
-        // The view at the very top ends with the last of the first `rows` lines.
-        let top_last = lines_from_top(folds, placed, ev, ceil, rows as usize).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
+        // The view at the very top ends with the last of the first `page` visible lines.
+        let top_last = lines_from_top(folds, placed, ev, ceil, page).last().map(|l| line_pos(folds, placed, l)).unwrap_or((ceil, None));
         let pos = if pos_key(placed, pos) <= pos_key(placed, top_last) { top_last } else { pos };
         if pos_key(placed, live) <= pos_key(placed, pos) {
             // At (or past) the live end, or the whole timeline fits in the view.
@@ -2141,7 +2208,7 @@ impl Terminal {
         }
         // The block's end and the next prompt row (the latest block: down to the cursor).
         let end: Pos = if end + 2 >= cursor_abs { (i64::MAX, None) } else { (end + 1, Some(0)) };
-        let most = step_pos(&folds, &placed, (start, Some(0)), -(self.rows as i32 - 3).max(1));
+        let most = step_pos(&folds, &placed, (start, Some(0)), -(self.page_rows() as i32 - 3).max(1));
         let lo = if pos_key(&placed, end) <= pos_key(&placed, most) { end } else { most };
         let target = if pos_key(&placed, keep) >= pos_key(&placed, lo) { keep } else { lo };
         if target.0 == i64::MAX {
@@ -2408,9 +2475,13 @@ impl Terminal {
             tail.extend_from_slice(b"\x1b[?25l");
         }
         p.process(&tail);
+        let old_rows = self.rows;
         self.parser = p;
         self.cols = cols;
         self.rows = rows;
+        if self.vis_rows == old_rows || self.vis_rows > rows {
+            self.vis_rows = rows.max(1);
+        }
         // Everything that points at rows follows its text.
         for b in &mut self.blocks {
             b.prompt_abs = map.row(b.prompt_abs);
@@ -2565,6 +2636,9 @@ impl Terminal {
 
         // ---- Layout: which row goes where (blocks add padding around each command).
         let view_bottom = if o.reserve_bottom > 0.0 { rect.bottom() - o.reserve_bottom - 4.0 } else { inner.bottom() };
+        let vis_avail = (view_bottom - inner.top()).max(rh);
+        self.vis_rows = (vis_avail / rh).floor().clamp(1.0, (rows as f32).max(1.0)) as u16;
+        let page = self.page_rows();
         let ev = self.parser.callbacks().evicted;
         let len = self.parser.screen().scrollback_len() as i64;
         // The view's position is `self.at`; the parser's own window stays at the live screen.
@@ -2594,19 +2668,23 @@ impl Terminal {
         let mut top_mode = false;
         if scrolled || !folds.is_empty() || !placed.is_empty() {
             let floor = if scrolled { ev } else { ev.max(self.clear_floor) };
-            lines = lines_up(&folds, &placed, self.bottom_pos(&placed, end_abs), floor, rows as usize);
-            // At the very top, lines_up runs out of history before the view is full (or
-            // the rows it stood on dropped off the history): show the first lines. (Not
-            // "the first line is at the top row": a card after that row can be taller
+            let bottom = self.bottom_pos(&placed, end_abs);
+            lines = lines_up(&folds, &placed, bottom, floor, rows as usize);
+            // At the very top, lines_up runs out of history before the visible viewport is
+            // full (or the rows it stood on dropped off the history): show the first lines.
+            // (Not "the first line is at the top row": a card after that row can be taller
             // than the view, and its rows must stay reachable one by one.)
-            if scrolled && lines.len() < rows as usize {
-                lines = lines_from_top(&folds, &placed, ev, ceil, rows as usize);
-                top_mode = true;
-                // The view now ends on its last line (the rows it stood on may be gone).
-                if let Some(l) = lines.last() {
-                    let end = line_pos(&folds, &placed, l);
-                    let live = (self.live_row(&placed, end_abs), None);
-                    self.at = (pos_key(&placed, end) < pos_key(&placed, live)).then_some(end);
+            if scrolled {
+                let top_last = lines_from_top(&folds, &placed, ev, ceil, page).last().map(|l| line_pos(&folds, &placed, l)).unwrap_or((ceil, None));
+                if lines.len() < page || pos_key(&placed, bottom) <= pos_key(&placed, top_last) {
+                    lines = lines_from_top(&folds, &placed, ev, ceil, page);
+                    top_mode = true;
+                    // The view now ends on its last line (the rows it stood on may be gone).
+                    if let Some(l) = lines.last() {
+                        let end = line_pos(&folds, &placed, l);
+                        let live = (self.live_row(&placed, end_abs), None);
+                        self.at = (pos_key(&placed, end) < pos_key(&placed, live)).then_some(end);
+                    }
                 }
             }
         }
@@ -2806,7 +2884,8 @@ impl Terminal {
             if sticky(head, card) {
                 if b.ai || b.is_collapsed() || hovered == Some(*bi) {
                     let first = (0..nl).find(|d| ys[*d].is_some() && !is_card(*d) && lf(*d) >= b.prompt_abs).unwrap_or(0);
-                    toggles.push((gutter(clip.top(), clip.top() + rh + 8.0), *bi, first, clip.top() + 4.0 + rh / 2.0));
+                    let bar = Rect::from_min_max(egui::pos2(card.left(), clip.top()), egui::pos2(card.right(), clip.top() + rh + 8.0));
+                    toggles.push((bar, *bi, first, clip.top() + 4.0 + rh / 2.0));
                 }
                 continue;
             }
@@ -3604,11 +3683,11 @@ impl Terminal {
         if !alt && (scrolled || ui.rect_contains_pointer(clip) || wide) {
             let live = self.live_row(&placed, end_abs);
             let (total, below) = (count_from_top(&folds, &placed, ev, live, i64::MAX), self.lines_below(&folds, &placed, end_abs));
-            let range = total.saturating_sub(rows as usize);
+            let range = total.saturating_sub(page);
             if range > 0 {
                 let tw = if wide { 10.0 } else { 6.0 };
                 let tr = Rect::from_min_max(Pos2::new(track.right() - tw, track.top()), track.max);
-                let h = (tr.height() * rows as f32 / total as f32).max(28.0).min(tr.height());
+                let h = (tr.height() * page as f32 / total as f32).max(28.0).min(tr.height());
                 let frac_from_bottom = (below.min(range)) as f32 / range as f32;
                 let bottom = tr.bottom() - (tr.height() - h) * frac_from_bottom;
                 let thumb = Rect::from_min_max(Pos2::new(tr.left(), bottom - h), Pos2::new(tr.right(), bottom));
@@ -5818,6 +5897,162 @@ mod tests {
         }
         assert_eq!(t2.parser.screen().scrollback_len(), 0);
         assert_eq!(t2.parser.callbacks().evicted, sb_before);
+    }
+
+    #[test]
+    fn split_ai_clears_preserve_history_and_parse_following_text() {
+        for split in 1..4 {
+            let mut t = Terminal::new(40, 6, 100);
+            t.ai_running = true;
+            t.feed(b"history\r\nold screen\x1b[H", 0.0);
+            for seq in [b"\x1b[2J", b"\x1b[3J"] {
+                t.feed(&seq[..split], 1.0);
+                t.feed(&seq[split..], 1.1);
+            }
+            t.feed(b"after", 1.2);
+            assert_eq!(t.parser.screen().contents(), "after", "split at {split}");
+            assert_eq!(t.abs_text(0, 1), "history\nold screen\n", "split at {split}");
+        }
+    }
+
+    #[test]
+    fn split_clear_prefix_that_becomes_a_cursor_move_is_processed_once() {
+        let mut t = Terminal::new(40, 6, 100);
+        for byte in b"first\x1b[2;3Hsecond" {
+            t.feed(&[*byte], 0.0);
+        }
+        assert_eq!(t.parser.screen().contents(), "first\n  second");
+    }
+
+    #[test]
+    fn clear_in_same_read_as_output_start_keeps_command_and_output() {
+        for ai in [false, true] {
+            let mut t = Terminal::new(40, 8, 100);
+            t.feed(b"history\r\n\x1b]133;A\x07$ \x1b]133;B\x07", 0.0);
+            let id = t.blocks[0].id;
+            t.next_is_ai = ai;
+            t.feed(b"clear; echo hi\r\n\x1b]133;C\x07\x1b[H\x1b[2J\x1b[3Jhi\r\n\x1b]133;D;0\x07", 1.0);
+            let b = t.blocks.iter().find(|b| b.id == id).expect("lost the running block");
+            assert_eq!(b.command, "clear; echo hi");
+            assert_eq!(b.ai, ai);
+            assert!(b.finished);
+            assert_eq!(b.output_text.as_deref(), Some("hi"));
+            assert_eq!(t.parser.screen().scrollback_len() > 0, ai);
+        }
+    }
+
+    #[test]
+    fn ai_command_clear_preserves_scrollback_blocks_and_cards() {
+        // Prior finished AI block + anchored AI card + scrollback, then a running AI
+        // command emits `clear` (CSI H, CSI 2 J, CSI 3 J) followed by output.
+        let mut t = Terminal::new(40, 8, 200);
+        for i in 0..10 {
+            t.feed(format!("history {i}\r\n").as_bytes(), 0.0);
+        }
+        t.next_is_ai = true;
+        t.feed(prompt("echo first").as_bytes(), 1.0);
+        t.feed(b"first output\r\n\x1b]133;D;0\x07", 1.2);
+        let first_block = t.blocks[0].id;
+        let card1 = card(&t, 1, 3);
+        t.cards = vec![card1];
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 1.3);
+
+        // Start a second AI command that runs `clear; echo after`.
+        t.next_is_ai = true;
+        t.feed(b"clear; echo after\r\n\x1b]133;C\x07", 2.0);
+        let running_id = t.blocks.last().unwrap().id;
+        let sb_before = t.parser.screen().scrollback_len();
+        assert!(sb_before > 0);
+
+        t.feed(b"\x1b[H\x1b[2J\x1b[3J", 2.1);
+        t.feed(b"after output\r\n\x1b]133;D;0\x07", 2.2);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 2.3);
+
+        // Scrollback was preserved (not wiped by 3J), prior block and card survive,
+        // and the running AI block stayed intact with its post-clear output.
+        assert!(t.parser.screen().scrollback_len() >= sb_before, "scrollback should not shrink");
+        assert!(t.blocks.iter().any(|b| b.id == first_block), "first block vanished");
+        assert!(t.anchor_alive(card1.anchor), "card anchor vanished after AI clear");
+        let second = t.blocks.iter().find(|b| b.id == running_id).expect("running AI block vanished");
+        assert!(second.finished);
+        assert!(second.output_text.as_deref().unwrap_or("").contains("after output"), "post-clear output missing: {:?}", second.output_text);
+
+        // Also works without OSC 133 when `ai_running` is set.
+        let mut t2 = Terminal::new(40, 6, 200);
+        t2.feed(b"$ ls\r\na\r\nb\r\n$ ", 0.0);
+        let row_card = card(&t2, 2, 2);
+        t2.cards = vec![row_card];
+        t2.ai_running = true;
+        t2.feed(b"clear; echo ok\r\n\x1b[H\x1b[2J\x1b[3Jok\r\n", 1.0);
+        assert!(t2.anchor_alive(row_card.anchor), "row-anchored card vanished during ai_running clear");
+        assert!(t2.parser.screen().scrollback_len() > 0, "scrollback wiped during ai_running clear");
+    }
+
+    #[test]
+    fn user_command_clear_preserves_running_block() {
+        let mut t = Terminal::new(40, 8, 100);
+        t.feed(prompt("clear; echo hi").as_bytes(), 0.0);
+        let id = t.blocks[0].id;
+        t.feed(b"\x1b[H\x1b[2Jhi\r\n\x1b]133;D;0\x07", 0.5);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.6);
+        let b = t.blocks.iter().find(|b| b.id == id).expect("running block dropped on 2J");
+        assert!(b.finished);
+        assert!(b.output_text.as_deref().unwrap_or("").contains("hi"), "output lost: {:?}", b.output_text);
+    }
+
+    #[test]
+    fn scroll_up_works_when_dock_reserves_bottom_space() {
+        let ctx = egui::Context::default();
+        // Terminal height ~30 rows, dock reserves ~14 rows (~16 visible rows).
+        // Cards total 22 rows: taller than the visible viewport, shorter than `self.rows`.
+        let mut t = Terminal::new(60, 30, 1000);
+        t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07", 0.0);
+        let a = t.anchor_now();
+        t.cards = vec![Card { key: 1, anchor: a, rows: 10 }, Card { key: 2, anchor: a, rows: 12 }];
+
+        let theme = theme_by_name(DEFAULT_THEME);
+        let run_frame = |t: &mut Terminal, events: Vec<egui::Event>, now: f64| -> TermOutput {
+            let mut out = TermOutput::default();
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 560.0))), time: Some(now), ..Default::default() };
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 120.0)));
+            raw.events.extend(events);
+            let mut full = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let o = ViewOpts { theme: &theme, font_size: 14.0, line_height: 1.2, blink: false, now, reserve_bottom: 240.0, hide_live_prompt: true, keys_to_editor: false, error_hint: None, force_hover: None, active: true, osc52_clipboard: false, attention: None, ai: true, remote_block: None };
+                    out = t.show(ui, egui::Id::unique("term_dock_scroll"), ui.available_rect_before_wrap(), &o);
+                });
+            });
+            full.textures_delta.clear();
+            out
+        };
+
+        let mut now = 0.0;
+        let mut out = TermOutput::default();
+        for _ in 0..4 {
+            out = run_frame(&mut t, vec![], now);
+            now += 0.1;
+        }
+        let clip = out.clip.unwrap();
+        let first_top = |o: &TermOutput| o.cards.iter().find(|c| c.0 == 1).map(|c| c.1.top());
+        // Live: card 1 is pushed above the top of the viewport because of the bottom dock.
+        assert!(first_top(&out).is_none_or(|top| top < clip.top()), "expected card 1 clipped above top: {:?} in {clip:?}", first_top(&out));
+        assert!(t.rows as usize > t.page_rows(), "rows {} should exceed vis_rows {}", t.rows, t.page_rows());
+
+        let wheel = |dy: f32| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+        for _ in 0..20 {
+            out = run_frame(&mut t, vec![wheel(50.0)], now);
+            now += 0.1;
+        }
+        assert!(t.scrolled(), "scrolling up should stay scrolled when dock hides top lines");
+        let top = first_top(&out).expect("card 1 should scroll into view");
+        assert!(top >= clip.top() - 1.0, "card 1 top {top} should reach clip.top() {}", clip.top());
+
+        // Scrolling back down returns to live.
+        for _ in 0..25 {
+            run_frame(&mut t, vec![wheel(-50.0)], now);
+            now += 0.1;
+        }
+        assert!(!t.scrolled(), "scrolling back down should return to live");
     }
 
     #[test]

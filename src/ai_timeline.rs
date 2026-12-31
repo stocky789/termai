@@ -786,7 +786,8 @@ pub fn block_card(ui: &mut egui::Ui, sid: u64, b: &Block, live: bool) {
             p.galley(pos2(cx + gw + 8.0, cy - mg.size().y / 2.0), mg, st::TEXT_TERTIARY);
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&b.command);
-        if live && resp.clicked() {
+        let _ = live;
+        if resp.clicked() {
             ui.data_mut(|d| d.insert_temp(open_id, !open));
         }
         resp.context_menu(|ui| {
